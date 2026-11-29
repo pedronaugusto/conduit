@@ -131,15 +131,20 @@ pub const close_from_action = available and builtin.target.os.tag == .linux and 
 /// be trusted: Darwin's `posix_spawn_file_actions_addchdir_np`.
 pub const chdir_action = available and is_darwin;
 
+/// Whether a spawn that asks for nothing between a fork and an exec takes
+/// `posix_spawn` in this build: where the interface is, and on Linux where a
+/// file action closes the descriptors above the child's (`close_from_action`);
+/// musl and a glibc before 2.34 have none, and fork every child.
+pub const plain_spawns = available and (builtin.target.os.tag != .linux or close_from_action);
+
 /// Whether the options ask for anything that has to happen between a fork and
 /// an exec.
 ///
 /// The descriptors are the other half of the question and are asked about in
 /// `spawn`, which has the plan.
 pub fn suits(options: SpawnOptions) bool {
-    if (!available) return false;
+    if (!plain_spawns) return false;
     if (builtin.is_test and testing_hook.fork.load(.monotonic)) return false;
-    if (builtin.target.os.tag == .linux and !close_from_action) return false;
     if (builtin.target.os.tag == .linux and options.descendants == .contain) return false;
     if (tree.Forks.supported and options.descendants == .contain) return false;
     // A terminal of the child's own session only where opening it makes it

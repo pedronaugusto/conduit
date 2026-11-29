@@ -3558,8 +3558,9 @@ extern "c" fn getpgid(pid: posix.pid_t) posix.pid_t;
 // The two spawn paths.
 //======================================================================
 
-/// Whether `Child.spawn` has a `posix_spawn` path in this build.
-const fast_path = if (is_windows) false else spawn_path.available;
+/// Whether `Child.spawn` takes `posix_spawn` for a plain spawn in this build:
+/// not on musl or a glibc before 2.34, which fork every child.
+const fast_path = if (is_windows) false else spawn_path.plain_spawns;
 
 /// The forks this process makes, seen from outside conduit: libc runs a fork
 /// handler in the parent before every `fork`, and none for a `posix_spawn` on
@@ -4669,7 +4670,7 @@ test "a detached child on a pty takes posix_spawn where the platform can give it
 test "a spawn with a parent death signal takes the fork, where the signal is set" {
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     try testing.expect(!spawn_path.suits(.{ .argv = &script.greeting, .parent_death_signal = .kill }));
-    try testing.expectEqual(spawn_path.available, spawn_path.suits(.{ .argv = &script.greeting }));
+    try testing.expectEqual(spawn_path.plain_spawns, spawn_path.suits(.{ .argv = &script.greeting }));
 }
 
 test "blocking waits and Reaper report status reaped elsewhere" {
