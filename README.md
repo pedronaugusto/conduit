@@ -625,13 +625,13 @@ library; `conduit` itself imports it.
 | Linux (musl) | the same | `ubuntu-latest`, built for `x86_64-linux-musl` against Zig's own musl |
 | macOS | the same | `macos-latest` |
 | Windows | `CreatePseudoConsole` and `CreateProcessW` | `windows-latest` |
-| FreeBSD (amd64) | as Linux, but the cgroup: a private reaper supervisor per contained child (`procctl`), and a process's start time, memory and children from `sysctl kern.proc` | `x86_64-freebsd` on its kernel under KVM (release tier) |
+| FreeBSD (amd64) | as Linux, but the cgroup: a private reaper supervisor per contained child (`procctl`), and a process's start time, memory and children from `sysctl kern.proc` | `x86_64-freebsd` on its kernel under KVM (nightly tier) |
 | NetBSD | as Linux | cross-compiled only |
 
 Windows 10 version 1809 is the floor: `CreatePseudoConsole` is imported
 statically rather than looked up. NetBSD is compiled and never run, so what
 holds there is what the sources say and not what a suite has shown. FreeBSD's
-suite runs on FreeBSD's own kernel under KVM in the release tier; the limits
+suite runs on FreeBSD's own kernel under KVM in the nightly tier; the limits
 it keeps are its own defaults (a soft resource limit above the hard one is
 lowered, not refused; a host name may be empty; `/dev/fd` lists three
 descriptors without fdescfs).
