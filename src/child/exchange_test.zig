@@ -126,7 +126,11 @@ test "exchangeInto reads into a small writer's buffer, which drains as it fills 
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "out", .{});
     defer file.close(io);
-    var buffer: [16]u8 = undefined;
+    // Far smaller than the megabyte and than one read from the pipe, so it fills and drains
+    // hundreds of times, and the output's last 3 bytes are left for the flush. A buffer of a few
+    // bytes makes the same claim at a hundred thousand system calls, which an emulated machine
+    // does not finish within the budget.
+    var buffer: [4096]u8 = undefined;
     var out = file.writer(io, &buffer);
     var err = std.Io.Writer.Discarding.init(&.{});
     var child = try spawn("end");
