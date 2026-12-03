@@ -15,6 +15,7 @@
 //! child may inherit.
 
 const std = @import("std");
+const door = @import("door");
 
 const Child = @import("contract.zig");
 const held = @import("conduit.tty").held;
@@ -49,15 +50,16 @@ pub const Target = union(enum) {
     stdout,
 };
 
-/// Builds a `Plan` with `system`'s handles.
+/// Builds a `Plan` with `platform`'s handles.
 ///
-/// `system` is a namespace with three declarations:
+/// `platform` is a namespace with three declarations, its calls made on the
+/// spawn's leave:
 ///
 /// * `Error`, the error set its two calls may fail with;
-/// * `openNull() Error!Handle`, the null device, opened for both directions so
+/// * `openNull(sys) Error!Handle`, the null device, opened for both directions so
 ///   that one handle can serve any of the three streams;
-/// * `openPipe(child_reads: bool) Error!Pipe`.
-pub fn Plan(comptime system: type) type {
+/// * `openPipe(sys, child_reads: bool) Error!Pipe`.
+pub fn Plan(comptime platform: type) type {
     return struct {
         /// What the child gets, by stream: standard input, output, error.
         child: [3]Target = @splat(.inherit),
@@ -75,7 +77,7 @@ pub fn Plan(comptime system: type) type {
         /// streams is a pseudo-terminal, and `null` for every other spawn --
         /// including a pseudoconsole, which a child is attached to rather than
         /// handed on a stream, and whose `Plan` is therefore empty.
-        pub fn init(io: std.Io, options: Child.SpawnOptions, on_pty: ?Handle) system.Error!Self {
+        pub fn init(io: std.Io, sys: door.System, options: Child.SpawnOptions, on_pty: ?Handle) platform.Error!Self {
             var plan: Self = .{};
             errdefer plan.closeAll(io);
 
@@ -94,7 +96,7 @@ pub fn Plan(comptime system: type) type {
                         .file => |f| plan.child[slot] = .{ .place = f.get().handle },
                         .ignore => {
                             const handle = null_device orelse opened: {
-                                const device = try system.openNull();
+                                const device = try platform.openNull(sys);
                                 plan.owned[slot] = device;
                                 null_device = device;
                                 break :opened device;
@@ -103,7 +105,7 @@ pub fn Plan(comptime system: type) type {
                         },
                         .pipe => {
                             // Standard input is the one the child reads.
-                            const ends = try system.openPipe(slot == 0);
+                            const ends = try platform.openPipe(sys, slot == 0);
                             plan.child[slot] = .{ .place = ends.child };
                             plan.owned[slot] = ends.child;
                             plan.parent[slot] = .init(.{ .handle = ends.parent, .flags = .{ .nonblocking = ends.parent_overlapped } });

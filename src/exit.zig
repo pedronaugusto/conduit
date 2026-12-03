@@ -20,6 +20,8 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
+const libc = @import("libc");
 const posix = std.posix;
 const c = std.c;
 const reactor = @import("reactor");
@@ -110,15 +112,15 @@ pub const Ended = enum {
 /// On Darwin a child that ended before a kqueue could watch it is refused by
 /// that kqueue with `ESRCH`; this is how a caller that holds the reap tells that
 /// case apart from a child that is running.
-pub fn ask(pid: posix.pid_t) Ended {
+pub fn ask(sys: door.System, pid: posix.pid_t) Ended {
     const flags = waitid_flags orelse return .unknown;
     while (true) {
         var info = std.mem.zeroes(c.siginfo_t);
-        if (waitid(p_pid, @intCast(pid), &info, flags) == 0) {
+        if (sys.call(libc.waitid, .{ p_pid, @intCast(pid), &info, flags }) == 0) {
             // With `WNOHANG` and nothing to report, the fields stay zero.
             return if (infoPid(&info) == 0) .running else .ended;
         }
-        switch (posix.errno(@as(c_int, -1))) {
+        switch (door.errno(@as(c_int, -1))) {
             .INTR => continue,
             else => return .unknown,
         }
@@ -133,11 +135,6 @@ const p_pid: c_uint = switch (builtin.target.os.tag) {
     .openbsd => 2,
     else => 1,
 };
-const WaitId = switch (builtin.target.os.tag) {
-    .freebsd, .dragonfly => i64,
-    .illumos => i32,
-    else => c_uint,
-};
 
 /// `WEXITED | WNOHANG | WNOWAIT`, spelled per system, where it is known to
 /// be right; `null` elsewhere.
@@ -150,8 +147,6 @@ const waitid_flags: ?c_int = switch (builtin.target.os.tag) {
     .openbsd => 0x4 | 0x1 | 0x10,
     else => null,
 };
-
-extern "c" fn waitid(idtype: c_uint, id: WaitId, info: *c.siginfo_t, options: c_int) c_int;
 
 fn infoPid(info: *const c.siginfo_t) posix.pid_t {
     return switch (builtin.target.os.tag) {

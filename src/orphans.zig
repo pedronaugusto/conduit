@@ -92,6 +92,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const aegis = @import("aegis");
 const Pin = @import("pin.zig").Pin;
 const spin = @import("spin.zig");
@@ -145,6 +146,9 @@ pub const Orphans = struct {
     /// Private: in safe builds, where this was when `start` made it the
     /// process's scope.
     pin: Pin = .{},
+    /// Private: the leave `start` was given, for every call a running scope
+    /// makes; null while it is not running.
+    sys: ?door.System = null,
 
     /// Whether this system has what `start` needs. Linux: the subreaper attribute
     /// (3.4), `pidfd_open` (5.3), `waitid` on a pidfd (5.4), and the `children`
@@ -194,8 +198,9 @@ pub const Orphans = struct {
     } || std.Io.UnexpectedError;
 
     pub const StartError = error{
-        /// Not Linux, or a kernel without `waitid` on a pidfd (5.4) or without
-        /// the `children` files in `/proc`.
+        /// Not Linux, a kernel without `waitid` on a pidfd (5.4) or without
+        /// the `children` files in `/proc`, or `conduit.testing`'s `Io`, a
+        /// simulation, whose processes are none of the system's.
         Unsupported,
         /// This `Orphans`, or another, is already running in this process.
         AlreadyStarted,
@@ -207,32 +212,34 @@ pub const Orphans = struct {
     /// them, and are never reaped here. From here on, every child is started
     /// through conduit: that is the contract the file's documentation spells out.
     /// Starts nothing: no task, no timer.
-    pub fn start(orphans: *Orphans) StartError!void {
+    pub fn start(orphans: *Orphans, io: std.Io) StartError!void {
         if (!supported) return error.Unsupported;
         if (orphans.running) return error.AlreadyStarted;
-        try probe();
+        const sys = door.of(io) orelse return error.Unsupported;
+        try probe(sys);
 
         gate.lock();
         defer gate.unlock();
         if (current != null) return error.AlreadyStarted;
 
-        orphans.was_subreaper = subreaper();
-        if (!orphans.was_subreaper) try setSubreaper(true);
+        orphans.was_subreaper = subreaper(sys);
+        if (!orphans.was_subreaper) try setSubreaper(sys, true);
         // `start` returns its own error. A flag that cannot be put back leaves
         // orphans reparenting to this process, with nothing to reap them, and
         // goes to the program's log; the next start reads the flag again.
-        errdefer if (!orphans.was_subreaper) setSubreaper(false) catch |err|
+        errdefer if (!orphans.was_subreaper) setSubreaper(sys, false) catch |err|
             log.warn("the subreaper flag could not be put back ({t}): orphans still come to this process", .{err});
 
         // Whatever this process has now was started before the contract: it is
         // somebody's, and not an orphan's.
         errdefer {
-            orphans.releaseAll();
+            orphans.releaseAll(sys);
             orphans.own.deinit(orphans.gpa);
             orphans.own = .empty;
         }
-        try forEachChild(orphans, claim);
+        try forEachChild(orphans, sys, claim);
 
+        orphans.sys = sys;
         orphans.running = true;
         orphans.pin.set(orphans);
         current = orphans;
@@ -277,10 +284,10 @@ pub const Orphans = struct {
                     defer gate.unlock();
                     try orphans.look(io);
                 }
-                orphans.reapEnded();
+                orphans.reapEnded(orphans.sys.?);
                 const insisting = grace.eql(.fromRaw(0)) or deadline.remainingMs(io) == 0;
                 for (orphans.adopted.items) |*held| {
-                    held.ask(if (insisting) .kill else .terminate);
+                    held.ask(orphans.sys.?, if (insisting) .kill else .terminate);
                     if (watched == ending.len) continue;
                     ending[watched] = .{ .readable = held.pidfd };
                     watched += 1;
@@ -323,7 +330,7 @@ pub const Orphans = struct {
             defer gate.unlock();
             try orphans.look(io);
         }
-        orphans.reapEnded();
+        orphans.reapEnded(orphans.sys.?);
         return orphans.adopted.items.len;
     }
 
@@ -351,7 +358,7 @@ pub const Orphans = struct {
             defer gate.unlock();
             try orphans.look(io);
         }
-        orphans.reapEnded();
+        orphans.reapEnded(orphans.sys.?);
         const n = @min(out.len, orphans.adopted.items.len);
         for (orphans.adopted.items[0..n], out[0..n]) |held, *record| {
             record.* = held.record orelse return error.IdentityUnavailable;
@@ -374,10 +381,10 @@ pub const Orphans = struct {
         orphans.lock.lock();
         defer orphans.lock.unlock();
         try orphans.look(io);
-        orphans.reapEnded();
+        orphans.reapEnded(orphans.sys.?);
         if (orphans.own.items.len != 0) return error.DirectChildrenRemain;
         if (orphans.adopted.items.len != 0) return error.OrphansRemain;
-        if (!orphans.was_subreaper) try setSubreaper(false);
+        if (!orphans.was_subreaper) try setSubreaper(orphans.sys.?, false);
         orphans.release();
     }
 
@@ -387,7 +394,8 @@ pub const Orphans = struct {
         active.store(.idle, .release);
         current = null;
         orphans.running = false;
-        orphans.releaseAll();
+        orphans.releaseAll(orphans.sys.?);
+        orphans.sys = null;
         orphans.own.deinit(orphans.gpa);
         orphans.adopted.deinit(orphans.gpa);
         orphans.own = .empty;
@@ -411,7 +419,7 @@ pub const Orphans = struct {
             defer orphans.lock.unlock();
             // `stop` is the call that reports a scope that would not end;
             // `deinit` has no caller to tell, so the program's log is.
-            if (!orphans.was_subreaper) setSubreaper(false) catch |err|
+            if (!orphans.was_subreaper) setSubreaper(orphans.sys.?, false) catch |err|
                 log.warn("the subreaper flag could not be put back ({t}): orphans still come to this process", .{err});
             orphans.release();
         }
@@ -452,7 +460,7 @@ pub const Orphans = struct {
         // An event has no caller to tell, and what this look missed the next
         // one, or `count` or `killAll`, finds and reports: the trace says so.
         orphans.look(io) catch |err| log.debug("orphans: a look after an event failed ({t}); the next one looks again", .{err});
-        orphans.reapEnded();
+        orphans.reapEnded(orphans.sys.?);
     }
 
     pub const OwnError = error{
@@ -494,7 +502,8 @@ pub const Orphans = struct {
                 return;
             }
             const orphans = state.orphans.?;
-            const held = Held.open(pid) catch |err| switch (err) {
+            const sys = orphans.sys.?;
+            const held = Held.open(sys, pid) catch |err| switch (err) {
                 // An unreaped child of this process has a pidfd to open.
                 error.Gone => return error.Unexpected,
                 else => |e| return e,
@@ -502,7 +511,7 @@ pub const Orphans = struct {
             orphans.own_lock.lock();
             defer orphans.own_lock.unlock();
             orphans.own.append(orphans.gpa, held) catch {
-                held.close();
+                held.close(sys);
                 return error.OutOfMemory;
             };
             state.lifetime = .registered;
@@ -622,9 +631,9 @@ pub const Orphans = struct {
 
         const OpenError = LookError || error{Gone};
 
-        fn open(pid: posix.pid_t) OpenError!Held {
-            const rc = linux.pidfd_open(pid, 0);
-            return switch (linux.errno(rc)) {
+        fn open(sys: door.System, pid: posix.pid_t) OpenError!Held {
+            const rc = sys.call(linux.pidfd_open, .{ pid, 0 });
+            return switch (door.linuxErrno(rc)) {
                 .SUCCESS => .{ .pid = pid, .pidfd = @intCast(rc) },
                 // Reaped and gone, or a number that names a thread: nothing to
                 // hold either way.
@@ -632,67 +641,67 @@ pub const Orphans = struct {
                 .MFILE => error.ProcessFdQuotaExceeded,
                 .NFILE => error.SystemFdQuotaExceeded,
                 .NOMEM => error.SystemResources,
-                else => |err| posix.unexpectedErrno(err),
+                else => |err| door.unexpectedErrno(err),
             };
         }
 
         /// A new reap owner needs a positive kernel answer. The pidfd is
         /// released on both an unrelated identity and an unknown answer.
-        fn openChild(pid: posix.pid_t) OpenError!Held {
-            const held = try Held.open(pid);
-            errdefer held.close();
-            if (!try held.isChild()) return error.Gone;
+        fn openChild(sys: door.System, pid: posix.pid_t) OpenError!Held {
+            const held = try Held.open(sys, pid);
+            errdefer held.close(sys);
+            if (!try held.isChild(sys)) return error.Gone;
             return held;
         }
 
-        fn openAdopted(pid: posix.pid_t) OpenError!Held {
-            return openAdoptedWith(PidfdWait, pid);
+        fn openAdopted(sys: door.System, pid: posix.pid_t) OpenError!Held {
+            return openAdoptedWith(PidfdWait, sys, pid);
         }
 
-        fn openAdoptedWith(comptime System: type, pid: posix.pid_t) OpenError!Held {
-            var held = try System.open(pid);
-            errdefer System.close(held.pidfd);
-            if (!try isChildWith(System, held)) return error.Gone;
-            held.record = System.record(pid);
+        fn openAdoptedWith(comptime System: type, sys: door.System, pid: posix.pid_t) OpenError!Held {
+            var held = try System.open(sys, pid);
+            errdefer System.close(sys, held.pidfd);
+            if (!try isChildWith(System, sys, held)) return error.Gone;
+            held.record = System.record(sys, pid);
             // A by-number lookup may have met a replacement if another
             // reaper broke the contract. The pidfd must still prove that
             // this owner holds the original identity after that lookup.
-            if (!try isChildWith(System, held)) return error.Gone;
+            if (!try isChildWith(System, sys, held)) return error.Gone;
             return held;
         }
 
-        fn close(held: Held) void {
-            _ = c.close(held.pidfd);
+        fn close(held: Held, sys: door.System) void {
+            _ = sys.call(c.close, .{held.pidfd});
         }
 
         /// Whether the process is a child of this one, reaped by nobody yet. Asked
         /// of the pidfd, so it is about this process and no other given its pid.
-        fn isChild(held: Held) LookError!bool {
-            return isChildWith(PidfdWait, held);
+        fn isChild(held: Held, sys: door.System) LookError!bool {
+            return isChildWith(PidfdWait, sys, held);
         }
 
         const PidfdWait = struct {
-            fn open(pid: posix.pid_t) OpenError!Held {
-                return Held.open(pid);
+            fn open(sys: door.System, pid: posix.pid_t) OpenError!Held {
+                return Held.open(sys, pid);
             }
 
-            fn record(pid: posix.pid_t) ?Record {
-                return tree.adoptionRecord(pid);
+            fn record(sys: door.System, pid: posix.pid_t) ?Record {
+                return tree.adoptionRecord(sys, pid);
             }
 
-            fn close(pidfd: posix.fd_t) void {
-                _ = c.close(pidfd);
+            fn close(sys: door.System, pidfd: posix.fd_t) void {
+                _ = sys.call(c.close, .{pidfd});
             }
 
-            fn child(pidfd: posix.fd_t, info: *linux.siginfo_t) linux.E {
-                return linux.errno(linux.waitid(.PIDFD, pidfd, info, wait_exited | wait_no_hang | wait_no_wait | wait_all, null));
+            fn child(sys: door.System, pidfd: posix.fd_t, info: *linux.siginfo_t) linux.E {
+                return door.linuxErrno(sys.call(linux.waitid, .{ .PIDFD, pidfd, info, wait_exited | wait_no_hang | wait_no_wait | wait_all, null }));
             }
         };
 
-        fn isChildWith(comptime System: type, held: Held) LookError!bool {
+        fn isChildWith(comptime System: type, sys: door.System, held: Held) LookError!bool {
             var info = std.mem.zeroes(linux.siginfo_t);
             while (true) {
-                switch (System.child(held.pidfd, &info)) {
+                switch (System.child(sys, held.pidfd, &info)) {
                     .SUCCESS => return true,
                     .INTR => continue,
                     // Not a child of this process: its own parent's, or reaped.
@@ -706,11 +715,11 @@ pub const Orphans = struct {
         const Reaped = enum { reaped, running, gone };
 
         /// Reaps the process if it has ended.
-        fn reap(held: Held) Reaped {
+        fn reap(held: Held, sys: door.System) Reaped {
             var info = std.mem.zeroes(linux.siginfo_t);
             while (true) {
-                const rc = linux.waitid(.PIDFD, held.pidfd, &info, wait_exited | wait_no_hang | wait_all, null);
-                switch (linux.errno(rc)) {
+                const rc = sys.call(linux.waitid, .{ .PIDFD, held.pidfd, &info, wait_exited | wait_no_hang | wait_all, null });
+                switch (door.linuxErrno(rc)) {
                     // With `WNOHANG` and nothing to report, the pid stays zero.
                     .SUCCESS => return if (info.fields.common.first.piduid.pid == 0) .running else .reaped,
                     .INTR => continue,
@@ -725,15 +734,15 @@ pub const Orphans = struct {
         /// Sends `what` to the process and what it started, deepest first, once:
         /// a request already made is not made again, and `.kill` follows
         /// `.terminate`.
-        fn ask(held: *Held, what: Asked) void {
+        fn ask(held: *Held, sys: door.System, what: Asked) void {
             if (@backingInt(held.asked) >= @backingInt(what)) return;
             held.asked = what;
             const sig: posix.SIG = if (what == .kill) .KILL else .TERM;
             // Its pid is its own: it is this process's child, and nobody but this
             // process reaps it. A walk that could not be made leaves its
             // descendants to be adopted when it ends, and asked then.
-            _ = tree.signalDescendants(held.pid, sig, null) catch 0;
-            _ = linux.pidfd_send_signal(held.pidfd, sig, null, 0);
+            _ = tree.signalDescendants(sys, held.pid, sig, null) catch 0;
+            _ = sys.call(linux.pidfd_send_signal, .{ held.pidfd, sig, null, 0 });
         }
     };
 
@@ -749,6 +758,7 @@ pub const Orphans = struct {
     /// adopted already, and adopts it. The caller holds `gate` alone and `lock`.
     /// An adoption sets the owner's event through `io`, the caller's own.
     fn look(orphans: *Orphans, io: std.Io) LookError!void {
+        const sys = orphans.sys.?;
         if (builtin.is_test) _ = looks.fetchAddWrapping(.fromRaw(1), .monotonic);
         // A child of conduit's own that its owner has reaped is no longer a child
         // at all, and its pid may be given to a process this one should adopt.
@@ -758,94 +768,94 @@ pub const Orphans = struct {
             // Keep an existing hold until the kernel proves it was reaped.
             // Unknown ownership only refuses a new claim; it never releases
             // a pidfd that a later successful look may still need.
-            if (held.isChild() catch true) {
+            if (held.isChild(sys) catch true) {
                 i += 1;
                 continue;
             }
-            held.close();
+            held.close(sys);
             _ = orphans.own.swapRemove(i);
         }
         const before = orphans.adoptions.load(.monotonic);
         // An adoption made before an error is announced all the same.
         defer if (!orphans.adoptions.load(.monotonic).eql(before)) orphans.adoption_pulse.bump(io);
-        try forEachChild(orphans, consider);
+        try forEachChild(orphans, sys, consider);
     }
 
-    fn consider(orphans: *Orphans, pid: posix.pid_t) LookError!void {
+    fn consider(orphans: *Orphans, sys: door.System, pid: posix.pid_t) LookError!void {
         for (orphans.own.items) |held| if (held.pid == pid) return;
         for (orphans.adopted.items) |held| if (held.pid == pid) return;
-        const held = Held.openAdopted(pid) catch |err| switch (err) {
+        const held = Held.openAdopted(sys, pid) catch |err| switch (err) {
             error.Gone => return,
             else => |e| return e,
         };
         orphans.adopted.append(orphans.gpa, held) catch {
-            held.close();
+            held.close(sys);
             return error.OutOfMemory;
         };
         _ = orphans.adoptions.fetchAddWrapping(.fromRaw(1), .release);
     }
 
     /// `start`'s look: every child there is is somebody's.
-    fn claim(orphans: *Orphans, pid: posix.pid_t) LookError!void {
-        const held = Held.openChild(pid) catch |err| switch (err) {
+    fn claim(orphans: *Orphans, sys: door.System, pid: posix.pid_t) LookError!void {
+        const held = Held.openChild(sys, pid) catch |err| switch (err) {
             error.Gone => return,
             else => |e| return e,
         };
         orphans.own.append(orphans.gpa, held) catch {
-            held.close();
+            held.close(sys);
             return error.OutOfMemory;
         };
     }
 
     /// Reaps every adopted process that has ended. The caller holds `lock`.
-    fn reapEnded(orphans: *Orphans) void {
+    fn reapEnded(orphans: *Orphans, sys: door.System) void {
         var i: usize = 0;
         while (i < orphans.adopted.items.len) {
             const held = orphans.adopted.items[i];
-            switch (held.reap()) {
+            switch (held.reap(sys)) {
                 .running => i += 1,
                 .reaped, .gone => {
-                    held.close();
+                    held.close(sys);
                     _ = orphans.adopted.swapRemove(i);
                 },
             }
         }
     }
 
-    fn releaseAll(orphans: *Orphans) void {
-        for (orphans.own.items) |held| held.close();
-        for (orphans.adopted.items) |held| held.close();
+    fn releaseAll(orphans: *Orphans, sys: door.System) void {
+        for (orphans.own.items) |held| held.close(sys);
+        for (orphans.adopted.items) |held| held.close(sys);
         orphans.own.clearRetainingCapacity();
         orphans.adopted.clearRetainingCapacity();
     }
 
     /// Whether the running kernel has what this needs, asked of this process.
-    fn probe() StartError!void {
-        const self = Held.open(linux.getpid()) catch return error.Unsupported;
-        defer self.close();
+    fn probe(sys: door.System) StartError!void {
+        const self = Held.open(sys, sys.call(linux.getpid, .{})) catch return error.Unsupported;
+        defer self.close(sys);
         var info = std.mem.zeroes(linux.siginfo_t);
-        const rc = linux.waitid(.PIDFD, self.pidfd, &info, wait_exited | wait_no_hang, null);
+        const rc = sys.call(linux.waitid, .{ .PIDFD, self.pidfd, &info, wait_exited | wait_no_hang, null });
         // This process is not its own child: a kernel that can wait on a pidfd
         // says so, and one that cannot (before 5.4) calls the id type invalid.
-        if (linux.errno(rc) != .CHILD) return error.Unsupported;
+        if (door.linuxErrno(rc) != .CHILD) return error.Unsupported;
         var path_buffer: [64]u8 = undefined;
-        const path = std.mem.printSentinel(&path_buffer, "/proc/self/task/{d}/children", .{linux.gettid()}, 0) catch return error.Unsupported;
-        const children = c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        const path = std.mem.printSentinel(&path_buffer, "/proc/self/task/{d}/children", .{sys.call(linux.gettid, .{})}, 0) catch return error.Unsupported;
+        const children = sys.callVariadic(c.open, .{ path, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
         if (children < 0) return error.Unsupported;
-        _ = c.close(children);
+        _ = sys.call(c.close, .{children});
     }
 
-    fn subreaper() bool {
+    fn subreaper(sys: door.System) bool {
         var flag: c_int = 0;
-        const rc = linux.prctl(@backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&flag), 0, 0, 0); // safe: the address of a local the call writes one int to, alive across it
-        return linux.errno(rc) == .SUCCESS and flag != 0;
+        const rc = sys.call(linux.prctl, .{ @backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&flag), 0, 0, 0 }); // safe: the address of a local the call writes one int to, alive across it
+        return door.linuxErrno(rc) == .SUCCESS and flag != 0;
     }
 
-    fn setSubreaper(on: bool) std.Io.UnexpectedError!void {
-        const rc = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), @intFromBool(on), 0, 0, 0);
-        switch (linux.errno(rc)) {
+    fn setSubreaper(sys: door.System, on: bool) std.Io.UnexpectedError!void {
+        const rc = sys.call(linux.prctl, .{ @backingInt(linux.PR.SET_CHILD_SUBREAPER), @intFromBool(on), 0, 0, 0 });
+        switch (door.linuxErrno(rc)) {
             .SUCCESS => {},
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return door.unexpectedErrno(err),
         }
     }
 
@@ -855,24 +865,25 @@ pub const Orphans = struct {
     /// this process's next time round.
     fn forEachChild(
         orphans: *Orphans,
-        comptime each: fn (*Orphans, posix.pid_t) LookError!void,
+        sys: door.System,
+        comptime each: fn (*Orphans, door.System, posix.pid_t) LookError!void,
     ) LookError!void {
-        const dir = c.open("/proc/self/task", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
-        if (dir < 0) return switch (c.errno(@as(c_int, -1))) {
+        const dir = sys.callVariadic(c.open, .{ "/proc/self/task", std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
+        if (dir < 0) return switch (door.cErrno(@as(c_int, -1))) {
             .MFILE => error.ProcessFdQuotaExceeded,
             .NFILE => error.SystemFdQuotaExceeded,
             .NOMEM => error.SystemResources,
-            else => |err| posix.unexpectedErrno(err),
+            else => |err| door.unexpectedErrno(err),
         };
-        defer _ = c.close(dir);
+        defer _ = sys.call(c.close, .{dir});
 
         var entries: [1024]u8 align(@alignOf(linux.dirent64)) = undefined;
         while (true) {
-            const rc = linux.getdents64(dir, &entries, entries.len);
-            switch (linux.errno(rc)) {
+            const rc = sys.call(linux.getdents64, .{ dir, &entries, entries.len });
+            switch (door.linuxErrno(rc)) {
                 .SUCCESS => {},
                 .INTR => continue,
-                else => |err| return posix.unexpectedErrno(err),
+                else => |err| return door.unexpectedErrno(err),
             }
             if (rc == 0) return;
             var names: tree.Dirents = .{ .bytes = entries[0..rc] };
@@ -880,10 +891,10 @@ pub const Orphans = struct {
                 const tid = tree.pidOf(name) orelse continue;
                 var file_buffer: [tree.children_path_max + 1]u8 = undefined;
                 const file = tree.childrenPath(&file_buffer, tid);
-                const fd = c.openat(dir, file, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+                const fd = sys.callVariadic(c.openat, .{ dir, file, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
                 if (fd < 0) continue;
-                defer _ = c.close(fd);
-                try eachListed(orphans, each, fd);
+                defer _ = sys.call(c.close, .{fd});
+                try eachListed(orphans, sys, each, fd);
             }
         }
     }
@@ -891,16 +902,17 @@ pub const Orphans = struct {
     /// The pids a `children` file lists, space-separated, each handed to `each`.
     fn eachListed(
         orphans: *Orphans,
-        comptime each: fn (*Orphans, posix.pid_t) LookError!void,
+        sys: door.System,
+        comptime each: fn (*Orphans, door.System, posix.pid_t) LookError!void,
         fd: posix.fd_t,
     ) LookError!void {
         var buffer: [4096]u8 = undefined;
         var number: posix.pid_t = 0;
         var digits: usize = 0;
         while (true) {
-            const n = c.read(fd, &buffer, buffer.len);
+            const n = sys.call(c.read, .{ fd, &buffer, buffer.len });
             if (n < 0) {
-                if (c.errno(@as(c_int, -1)) == .INTR) continue;
+                if (door.cErrno(@as(c_int, -1)) == .INTR) continue;
                 break;
             }
             if (n == 0) break;
@@ -910,12 +922,12 @@ pub const Orphans = struct {
                     digits += 1;
                     continue;
                 }
-                if (digits > 0) try each(orphans, number);
+                if (digits > 0) try each(orphans, sys, number);
                 number = 0;
                 digits = 0;
             }
         }
-        if (digits > 0) try each(orphans, number);
+        if (digits > 0) try each(orphans, sys, number);
     }
 };
 
@@ -928,12 +940,12 @@ test "orphan records retain a pid and its captured start time" {
 
 test "an unknown pidfd wait does not prove reap ownership" {
     const Refused = struct {
-        fn child(_: posix.fd_t, _: *linux.siginfo_t) linux.E {
+        fn child(_: door.System, _: posix.fd_t, _: *linux.siginfo_t) linux.E {
             return .PERM;
         }
     };
     const held: Orphans.Held = .{ .pid = if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else 1, .pidfd = if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1 };
-    try std.testing.expectError(error.Unexpected, Orphans.Held.isChildWith(Refused, held));
+    try std.testing.expectError(error.Unexpected, Orphans.Held.isChildWith(Refused, door.of(std.testing.io).?, held));
 }
 
 test "orphan identity capture refuses a pid recycled during its start-time lookup" {
@@ -942,32 +954,32 @@ test "orphan identity capture refuses a pid recycled during its start-time looku
         var closes: usize = 0;
         var checks: usize = 0;
 
-        fn open(pid: posix.pid_t) Orphans.Held.OpenError!Orphans.Held {
+        fn open(_: door.System, pid: posix.pid_t) Orphans.Held.OpenError!Orphans.Held {
             return .{ .pid = pid, .pidfd = if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else 7 };
         }
 
-        fn child(_: posix.fd_t, _: *linux.siginfo_t) linux.E {
+        fn child(_: door.System, _: posix.fd_t, _: *linux.siginfo_t) linux.E {
             checks += 1;
             // The pidfd remains bound to the original process after the
             // number has been reused. Only that process can be ours to reap.
             return if (retired) .CHILD else .SUCCESS;
         }
 
-        fn record(pid: posix.pid_t) ?Orphans.Record {
+        fn record(_: door.System, pid: posix.pid_t) ?Orphans.Record {
             // Force another reaper to retire the held process and let a
             // replacement occupy its pid before the by-number lookup returns.
             retired = true;
             return .{ .pid = pid, .start = 900, .group = pid, .session = pid };
         }
 
-        fn close(_: posix.fd_t) void {
+        fn close(_: door.System, _: posix.fd_t) void {
             closes += 1;
         }
     };
     Reuse.retired = false;
     Reuse.closes = 0;
     Reuse.checks = 0;
-    try std.testing.expectError(error.Gone, Orphans.Held.openAdoptedWith(Reuse, if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else 123));
+    try std.testing.expectError(error.Gone, Orphans.Held.openAdoptedWith(Reuse, door.of(std.testing.io).?, if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else 123));
     try std.testing.expectEqual(@as(usize, 2), Reuse.checks);
     try std.testing.expectEqual(@as(usize, 1), Reuse.closes);
 }
@@ -978,7 +990,8 @@ test "orphan records copy group and session from the held adoption" {
 }
 
 test "an adoption spawn refuses registration after releasing its gate" {
+    const sys = door.of(std.testing.io).?;
     var spawn = Orphans.Spawn.begin();
     spawn.finish(std.testing.io);
-    try std.testing.expectError(error.Unexpected, spawn.started(if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else c.getpid()));
+    try std.testing.expectError(error.Unexpected, spawn.started(if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else sys.call(c.getpid, .{})));
 }

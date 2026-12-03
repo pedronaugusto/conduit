@@ -245,7 +245,7 @@ fn forwardSize(io: std.Io, resize: Resize) std.Io.Cancelable!void {
     var last: ?tty.Size = null;
 
     while (true) {
-        const size: ?tty.Size = tty.winSize(resize.source) catch |err| switch (err) {
+        const size: ?tty.Size = tty.winSize(io, resize.source) catch |err| switch (err) {
             // A source that is not a terminal, or is gone, has no size to forward.
             error.NotATerminal, error.Unexpected => null,
         };

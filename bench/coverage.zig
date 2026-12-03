@@ -191,7 +191,7 @@ fn expectSetup(x: *Context) !void {
     const io = x.io();
     x.pty = try conduit.Pty.open(x.gpa(), x.io(), .{ .rows = 24, .cols = 80 });
     errdefer x.pty.close(io);
-    _ = try conduit.rawMode(x.pty.readHandle().?);
+    _ = try conduit.rawMode(io, x.pty.readHandle().?);
     try x.spawn(.{ .argv = &.{x.cat}, .stdio = .{ .pty = &x.pty }, .detach = true });
     errdefer x.release();
     x.pty.closeSlave(io);
@@ -352,7 +352,7 @@ fn ttySetup(x: *Context) !void {
     x.slave = x.pty.slaveHandle().?;
     x.pid = x.child.processId().?;
     for (0..1000) |_| {
-        if ((conduit.foregroundGroup(x.master) catch 0) == x.pid) break;
+        if ((conduit.foregroundGroup(x.io(), x.master) catch 0) == x.pid) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     } else return error.NoForegroundGroup;
 }
@@ -363,15 +363,15 @@ fn ttyTeardown(x: *Context) !void {
 }
 
 fn rawRestore(x: *Context, units: u64) !void {
-    for (0..units) |_| try conduit.restore(x.master, try conduit.rawMode(x.master));
+    for (0..units) |_| try conduit.restore(x.io(), x.master, try conduit.rawMode(x.io(), x.master));
 }
 
 fn winSize(x: *Context, units: u64) !void {
-    for (0..units) |_| if ((try conduit.winSize(x.master)).rows != 24) return error.BadSize;
+    for (0..units) |_| if ((try conduit.winSize(x.io(), x.master)).rows != 24) return error.BadSize;
 }
 
 fn setWinSize(x: *Context, units: u64) !void {
-    for (0..units) |_| try conduit.setWinSize(x.master, size);
+    for (0..units) |_| try conduit.setWinSize(x.io(), x.master, size);
 }
 
 fn ptySize(x: *Context, units: u64) !void {
@@ -383,16 +383,16 @@ fn ptyResize(x: *Context, units: u64) !void {
 }
 
 fn isTty(x: *Context, units: u64) !void {
-    for (0..units) |_| if (!conduit.isTty(x.master)) return error.NotATerminal;
+    for (0..units) |_| if (!conduit.isTty(x.io(), x.master)) return error.NotATerminal;
 }
 
 fn ttyName(x: *Context, units: u64) !void {
     var name_buffer: [256]u8 = undefined;
-    for (0..units) |_| if (!std.mem.startsWith(u8, try conduit.ttyName(x.slave, &name_buffer), "/dev/")) return error.BadName;
+    for (0..units) |_| if (!std.mem.startsWith(u8, try conduit.ttyName(x.io(), x.slave, &name_buffer), "/dev/")) return error.BadName;
 }
 
 fn foregroundGroup(x: *Context, units: u64) !void {
-    for (0..units) |_| if (try conduit.foregroundGroup(x.master) != x.pid) return error.BadGroup;
+    for (0..units) |_| if (try conduit.foregroundGroup(x.io(), x.master) != x.pid) return error.BadGroup;
 }
 
 // ------------------------------------------------------------ find program
@@ -467,20 +467,20 @@ fn identitySetup(x: *Context) !void {
     try sleeperSetup(x);
     errdefer x.release();
     x.pid = x.child.processId().?;
-    x.started = (try conduit.startTime(x.pid)) orelse return error.NoStartTime;
+    x.started = (try conduit.startTime(x.io(), x.pid)) orelse return error.NoStartTime;
 }
 
 fn identityExists(x: *Context, units: u64) !void {
-    for (0..units) |_| if (!(conduit.processExists(x.pid) orelse false)) return error.Gone;
+    for (0..units) |_| if (!((conduit.processExists(x.io(), x.pid) catch null) orelse false)) return error.Gone;
 }
 
 fn identityStartTime(x: *Context, units: u64) !void {
-    for (0..units) |_| if ((try conduit.startTime(x.pid)) != x.started) return error.Unstable;
+    for (0..units) |_| if ((try conduit.startTime(x.io(), x.pid)) != x.started) return error.Unstable;
 }
 
 fn identityCapture(x: *Context, units: u64) !void {
     for (0..units) |_| {
-        var captured = (try conduit.captureStarted(x.pid, x.started)) orelse return error.NotCaptured;
+        var captured = (try conduit.captureStarted(x.io(), x.pid, x.started)) orelse return error.NotCaptured;
         captured.deinit();
     }
 }

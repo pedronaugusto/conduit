@@ -1,4 +1,5 @@
 const std = @import("std");
+const door = @import("door");
 const reap = @import("testing/support.zig").reap;
 const builtin = @import("builtin");
 const c = std.c;
@@ -128,12 +129,12 @@ test "asking whether a child has ended leaves it unreaped" {
     // The owned wait identity is the private supervisor on Linux. The root
     // belongs to that supervisor; waitid in this process cannot observe it.
     const pid = child.state.id;
-    try testing.expectEqual(exit.Ended.running, exit.ask(pid));
+    try testing.expectEqual(exit.Ended.running, exit.ask(door.of(std.testing.io).?, pid));
     child.closeStdin(io);
     const deadline: Deadline = .in(io, .fromMilliseconds(5000));
-    while (exit.ask(pid) == .running and deadline.remainingMs(io) > 0)
+    while (exit.ask(door.of(std.testing.io).?, pid) == .running and deadline.remainingMs(io) > 0)
         try io.sleep(.fromMilliseconds(1), .awake);
-    try testing.expectEqual(exit.Ended.ended, exit.ask(pid));
+    try testing.expectEqual(exit.Ended.ended, exit.ask(door.of(std.testing.io).?, pid));
     // Asking left the wait identity unreaped and the root label intact.
     try testing.expectEqual(root, child.processId().?);
     try testing.expectEqual(@as(c_int, 0), c.kill(pid, @fromBackingInt(@intCast(0))));

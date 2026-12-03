@@ -78,6 +78,8 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
+const libc = @import("libc");
 const posix = std.posix;
 const c = std.c;
 
@@ -194,6 +196,7 @@ pub const Started = struct {
 /// `SIGCHLD`.
 pub fn spawn(
     io: std.Io,
+    sys: door.System,
     plan: [3]PlanTarget,
     extras: []const posix.fd_t,
     candidates: []const [*:0]const u8,
@@ -206,8 +209,8 @@ pub fn spawn(
     aegis.assert.invariant(cwd == null or chdir_action, "cwd == null or chdir_action");
     aegis.assert.invariant(into == null or into_cgroup, "into == null or into_cgroup");
     var actions: FileActions = undefined;
-    if (posix_spawn_file_actions_init(&actions) != 0) return error.SystemResources;
-    defer _ = posix_spawn_file_actions_destroy(&actions);
+    if (sys.call(libc.posix_spawn_file_actions_init, .{&actions}) != 0) return error.SystemResources;
+    defer _ = sys.call(libc.posix_spawn_file_actions_destroy, .{&actions});
 
     // A detached child on a terminal opens it by name, in the session made
     // for it, so that the terminal is its controlling one; the other
@@ -218,7 +221,7 @@ pub fn spawn(
     if (session) {
         const slave = options.stdio.pty.slaveHandle().?;
         // ttyname_r(3) writes the terminal's name, NUL-terminated, where it answers 0
-        if (ttyname_r(slave, &terminal_name, terminal_name.len) != 0) return null;
+        if (sys.call(libc.ttyname_r, .{ slave, &terminal_name, terminal_name.len }) != 0) return null;
     }
 
     for (plan, 0..) |target, slot| switch (target) {
@@ -227,22 +230,22 @@ pub fn spawn(
         // way that means the same thing on both systems.
         .close => return null,
         // The actions run in order, so standard output is in place by now.
-        .stdout => if (posix_spawn_file_actions_adddup2(&actions, posix.STDOUT_FILENO, @intCast(slot)) != 0) {
+        .stdout => if (sys.call(libc.posix_spawn_file_actions_adddup2, .{ &actions, posix.STDOUT_FILENO, @intCast(slot) }) != 0) {
             return error.SystemResources;
         },
         .place => |fd| {
             if (session and fd == options.stdio.pty.slaveHandle().?) {
                 if (terminal_slot) |first| {
-                    if (posix_spawn_file_actions_adddup2(&actions, first, @intCast(slot)) != 0) return error.SystemResources;
+                    if (sys.call(libc.posix_spawn_file_actions_adddup2, .{ &actions, first, @intCast(slot) }) != 0) return error.SystemResources;
                 } else {
                     const name: [*:0]const u8 = &terminal_name;
-                    if (posix_spawn_file_actions_addopen(&actions, @intCast(slot), name, .{ .ACCMODE = .RDWR }, 0) != 0) return error.SystemResources;
+                    if (sys.call(libc.posix_spawn_file_actions_addopen, .{ &actions, @intCast(slot), name, .{ .ACCMODE = .RDWR }, 0 }) != 0) return error.SystemResources;
                     terminal_slot = @intCast(slot);
                 }
                 continue;
             }
             if (fd < 3) return null;
-            if (posix_spawn_file_actions_adddup2(&actions, fd, @intCast(slot)) != 0) {
+            if (sys.call(libc.posix_spawn_file_actions_adddup2, .{ &actions, fd, @intCast(slot) }) != 0) {
                 return error.SystemResources;
             }
         },
@@ -252,27 +255,27 @@ pub fn spawn(
     // its turn comes.
     for (extras, 3..) |fd, slot| {
         if (fd < 3 + extras.len) return null;
-        if (posix_spawn_file_actions_adddup2(&actions, fd, @intCast(slot)) != 0) return error.SystemResources;
+        if (sys.call(libc.posix_spawn_file_actions_adddup2, .{ &actions, fd, @intCast(slot) }) != 0) return error.SystemResources;
     }
     // Nothing else of this process's: see "The descriptors a child gets".
     // Darwin closes every descriptor no action names, so an inherited
     // standard stream is named; one this process does not have open is left
     // out, and the child does not have it either, as a fork child would not.
     if (comptime is_darwin) {
-        for (plan, 0..) |target, slot| if (target == .inherit and isOpen(@intCast(slot))) {
-            if (posix_spawn_file_actions_addinherit_np(&actions, @intCast(slot)) != 0) return error.SystemResources;
+        for (plan, 0..) |target, slot| if (target == .inherit and isOpen(sys, @intCast(slot))) {
+            if (sys.call(libc.posix_spawn_file_actions_addinherit_np, .{ &actions, @intCast(slot) }) != 0) return error.SystemResources;
         };
-        if (cwd) |dir| if (posix_spawn_file_actions_addchdir_np(&actions, dir) != 0) return error.SystemResources;
+        if (cwd) |dir| if (sys.call(libc.posix_spawn_file_actions_addchdir_np, .{ &actions, dir }) != 0) return error.SystemResources;
     }
     if (comptime close_from_action) {
-        if (posix_spawn_file_actions_addclosefrom_np(&actions, @intCast(3 + extras.len)) != 0) return error.SystemResources;
+        if (sys.call(libc.posix_spawn_file_actions_addclosefrom_np, .{ &actions, @intCast(3 + extras.len) }) != 0) return error.SystemResources;
     }
 
     var attr: Attr = undefined;
-    if (posix_spawnattr_init(&attr) != 0) return error.SystemResources;
-    defer _ = posix_spawnattr_destroy(&attr);
+    if (sys.call(libc.posix_spawnattr_init, .{&attr}) != 0) return error.SystemResources;
+    defer _ = sys.call(libc.posix_spawnattr_destroy, .{&attr});
 
-    try describe(&attr, options, session, into);
+    try describe(sys, &attr, options, session, into);
 
     // Every candidate in turn, and the error worth reporting is the one from
     // the last attempt that got past "no such file" -- the same rule the fork
@@ -284,11 +287,11 @@ pub fn spawn(
     for (candidates) |candidate| {
         // A relative candidate is looked for in the child's working
         // directory, which the file actions change: left to `posix_spawn`.
-        if ((cwd == null or candidate[0] == '/') and absent(candidate)) continue;
+        if ((cwd == null or candidate[0] == '/') and absent(sys, candidate)) continue;
         var pid: posix.pid_t = undefined;
-        const rc = posix_spawn(&pid, candidate, &actions, &attr, argv, envp);
+        const rc = sys.call(libc.posix_spawn, .{ &pid, candidate, &actions, &attr, argv, envp });
         if (rc == 0) {
-            const spawned = try started(io, pid);
+            const spawned = try started(io, sys, pid);
             return spawned;
         }
         switch (@as(posix.E, @fromBackingInt(@intCast(rc)))) {
@@ -302,13 +305,13 @@ pub fn spawn(
     // A working directory the file action could not enter fails the spawn
     // as a missing program does, where the fork child reports its own stage:
     // told apart by whether it is a directory this process can enter.
-    if (cwd) |dir| if (chdirError(dir)) |err| return err;
+    if (cwd) |dir| if (chdirError(sys, dir)) |err| return err;
     return spawnError(best);
 }
 
 /// The attributes of the child `spawn` starts: its group or session, its
 /// cgroup, the descriptors it keeps, and its signals.
-fn describe(attr: *Attr, options: SpawnOptions, session: bool, into: ?posix.fd_t) SpawnError!void {
+fn describe(sys: door.System, attr: *Attr, options: SpawnOptions, session: bool, into: ?posix.fd_t) SpawnError!void {
     var flags: Flags = .{ .setsigdef = true, .setsigmask = true, .cloexec_default = is_darwin };
     flags.set(.start_suspended, tree.Forks.supported);
     if (session) {
@@ -319,33 +322,33 @@ fn describe(attr: *Attr, options: SpawnOptions, session: bool, into: ?posix.fd_t
         flags.setpgroup = true;
         // Zero is "a new group whose leader is the child", which is what
         // `setpgid(0, 0)` says in the fork child.
-        if (posix_spawnattr_setpgroup(attr, 0) != 0) return error.Unexpected;
+        if (sys.call(libc.posix_spawnattr_setpgroup, .{ attr, 0 }) != 0) return error.Unexpected;
     }
     if (comptime into_cgroup) if (into) |cgroup| {
         flags.setcgroup = true;
-        if (posix_spawnattr_setcgroup_np(attr, cgroup) != 0) return error.Unexpected;
+        if (sys.call(libc.posix_spawnattr_setcgroup_np, .{ attr, cgroup }) != 0) return error.Unexpected;
     };
-    if (posix_spawnattr_setflags(attr, flags) != 0) return error.Unexpected;
+    if (sys.call(libc.posix_spawnattr_setflags, .{ attr, @bitCast(flags) }) != 0) return error.Unexpected;
 
     // The same clean slate the fork child is given, said as two attributes.
     // Every signal back at its default action rather than only the ignored
     // ones, which comes to the same thing: `execve` resets a signal the parent
     // had a handler for, and leaves an ignored one ignored. The two that
     // cannot be caught cannot be reset either.
-    var defaults = posix.sigfillset();
-    posix.sigdelset(&defaults, .KILL);
-    posix.sigdelset(&defaults, .STOP);
-    if (posix_spawnattr_setsigdefault(attr, &defaults) != 0) return error.Unexpected;
-    const unblocked = posix.sigemptyset();
-    if (posix_spawnattr_setsigmask(attr, &unblocked) != 0) return error.Unexpected;
+    var defaults = door.sigfillset();
+    door.sigdelset(&defaults, .KILL);
+    door.sigdelset(&defaults, .STOP);
+    if (sys.call(libc.posix_spawnattr_setsigdefault, .{ attr, &defaults }) != 0) return error.Unexpected;
+    const unblocked = door.sigemptyset();
+    if (sys.call(libc.posix_spawnattr_setsigmask, .{ attr, &unblocked }) != 0) return error.Unexpected;
 }
 
 /// What the fork child's `chdir` into `path` would have failed with, as the
 /// fork path reports it, or `null` where it would have gone in. Asked after a
 /// `posix_spawn` with a working directory failed, which reports a directory
 /// it could not enter as it reports a program it could not find.
-fn chdirError(path: [*:0]const u8) ?SpawnError {
-    if (c.access(path, posix.X_OK) == 0) {
+fn chdirError(sys: door.System, path: [*:0]const u8) ?SpawnError {
+    if (sys.call(c.access, .{ path, posix.X_OK }) == 0) {
         // There and searchable: a directory, or a file `chdir` refuses.
         var probe: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
         const name = std.mem.span(path);
@@ -354,10 +357,10 @@ fn chdirError(path: [*:0]const u8) ?SpawnError {
         probe[name.len] = '/';
         probe[name.len + 1] = '.';
         probe[name.len + 2] = 0;
-        if (c.access(probe[0 .. name.len + 2 :0], posix.F_OK) == 0) return null;
+        if (sys.call(c.access, .{ probe[0 .. name.len + 2 :0], posix.F_OK }) == 0) return null;
         return error.BadWorkingDirectory;
     }
-    return switch (c.errno(@as(c_int, -1))) {
+    return switch (door.cErrno(@as(c_int, -1))) {
         .ACCES => error.AccessDenied,
         .NOENT, .NOTDIR => error.BadWorkingDirectory,
         .NAMETOOLONG => error.NameTooLong,
@@ -367,8 +370,8 @@ fn chdirError(path: [*:0]const u8) ?SpawnError {
 }
 
 /// Whether this process has a descriptor open at `fd`.
-fn isOpen(fd: posix.fd_t) bool {
-    return c.fcntl(fd, c.F.GETFD) != -1;
+fn isOpen(sys: door.System, fd: posix.fd_t) bool {
+    return sys.callVariadic(c.fcntl, .{ fd, c.F.GETFD }) != -1;
 }
 
 /// What the fork child on Darwin becomes the program with, in place of
@@ -384,6 +387,8 @@ fn isOpen(fd: posix.fd_t) bool {
 pub const Replacement = struct {
     actions: FileActions,
     attr: Attr,
+    /// The leave of the spawn the fork child belongs to.
+    sys: door.System,
 
     /// Whether the fork child replaces itself this way: Darwin.
     pub const used = is_darwin;
@@ -392,31 +397,33 @@ pub const Replacement = struct {
     /// gives it -- an inherited one only where this process has it open --
     /// and `extras` more from 3 up. The fork child has put them there by the
     /// time it calls `exec`.
-    pub fn init(r: *Replacement, plan: [3]PlanTarget, extras: usize) SpawnError!void {
+    pub fn init(r: *Replacement, sys: door.System, plan: [3]PlanTarget, extras: usize) SpawnError!void {
         if (comptime !used) @compileError("Replacement is Darwin's");
-        if (posix_spawn_file_actions_init(&r.actions) != 0) return error.SystemResources;
-        errdefer _ = posix_spawn_file_actions_destroy(&r.actions);
+        r.sys = sys;
+        if (sys.call(libc.posix_spawn_file_actions_init, .{&r.actions}) != 0) return error.SystemResources;
+        errdefer _ = sys.call(libc.posix_spawn_file_actions_destroy, .{&r.actions});
         for (plan, 0..) |target, slot| {
             const kept = switch (target) {
-                .inherit => isOpen(@intCast(slot)),
+                .inherit => isOpen(sys, @intCast(slot)),
                 .close => false,
                 .place, .stdout => true,
             };
-            if (kept and posix_spawn_file_actions_addinherit_np(&r.actions, @intCast(slot)) != 0) return error.SystemResources;
+            if (kept and sys.call(libc.posix_spawn_file_actions_addinherit_np, .{ &r.actions, @intCast(slot) }) != 0) return error.SystemResources;
         }
         for (3..3 + extras) |slot| {
-            if (posix_spawn_file_actions_addinherit_np(&r.actions, @intCast(slot)) != 0) return error.SystemResources;
+            if (sys.call(libc.posix_spawn_file_actions_addinherit_np, .{ &r.actions, @intCast(slot) }) != 0) return error.SystemResources;
         }
-        if (posix_spawnattr_init(&r.attr) != 0) return error.SystemResources;
-        errdefer _ = posix_spawnattr_destroy(&r.attr);
+        if (sys.call(libc.posix_spawnattr_init, .{&r.attr}) != 0) return error.SystemResources;
+        errdefer _ = sys.call(libc.posix_spawnattr_destroy, .{&r.attr});
         // The fork child has already put its signals where a new program
         // starts; these flags leave them as they are.
-        if (posix_spawnattr_setflags(&r.attr, .{ .setexec = true, .cloexec_default = true }) != 0) return error.Unexpected;
+        if (sys.call(libc.posix_spawnattr_setflags, .{ &r.attr, @bitCast(Flags{ .setexec = true, .cloexec_default = true }) }) != 0) return error.Unexpected;
     }
 
     pub fn deinit(r: *Replacement) void {
-        _ = posix_spawnattr_destroy(&r.attr);
-        _ = posix_spawn_file_actions_destroy(&r.actions);
+        const sys = r.sys;
+        _ = sys.call(libc.posix_spawnattr_destroy, .{&r.attr});
+        _ = sys.call(libc.posix_spawn_file_actions_destroy, .{&r.actions});
         r.* = undefined;
     }
 
@@ -428,8 +435,9 @@ pub const Replacement = struct {
         argv: [*:null]const ?[*:0]const u8,
         envp: [*:null]const ?[*:0]const u8,
     ) posix.E {
+        const sys = r.sys;
         var pid: posix.pid_t = undefined;
-        const rc = posix_spawn(&pid, path, &r.actions, &r.attr, argv, envp);
+        const rc = sys.call(libc.posix_spawn, .{ &pid, path, &r.actions, &r.attr, argv, envp });
         aegis.assert.invariant(rc != 0, "rc != 0");
         return @fromBackingInt(@intCast(rc));
     }
@@ -439,29 +447,29 @@ pub const Replacement = struct {
 /// fail with as "no such file", asked without starting a child. Anything
 /// else, a file that cannot be run included, is left to `posix_spawn` to
 /// report.
-fn absent(path: [*:0]const u8) bool {
-    if (c.access(path, posix.F_OK) == 0) return false;
-    return switch (c.errno(@as(c_int, -1))) {
+fn absent(sys: door.System, path: [*:0]const u8) bool {
+    if (sys.call(c.access, .{ path, posix.F_OK }) == 0) return false;
+    return switch (door.cErrno(@as(c_int, -1))) {
         .NOENT, .NOTDIR => true,
         else => false,
     };
 }
 
 /// The watches on a child started suspended, and the child resumed.
-fn started(io: std.Io, pid: posix.pid_t) SpawnError!Started {
+fn started(io: std.Io, sys: door.System, pid: posix.pid_t) SpawnError!Started {
     var exit_watch = exit.open(io, pid);
     if (!tree.Forks.supported) return .{ .pid = pid, .forks = .none, .exit_watch = exit_watch };
-    var forks: tree.Forks = .watch(pid);
-    if (c.kill(pid, .CONT) != 0) {
+    var forks: tree.Forks = .watch(sys, pid);
+    if (sys.call(c.kill, .{ pid, .CONT }) != 0) {
         // Nothing but a stopped child of this process, unreaped, is there to
         // refuse this. A child that cannot be resumed is not one to hand back.
-        const err = c.errno(@as(c_int, -1));
+        const err = door.cErrno(@as(c_int, -1));
         forks.close();
         if (exit_watch) |*watch| watch.close(io);
-        _ = c.kill(pid, .KILL);
+        _ = sys.call(c.kill, .{ pid, .KILL });
         var status: c_int = undefined;
-        while (c.waitpid(pid, &status, 0) < 0 and c.errno(@as(c_int, -1)) == .INTR) {}
-        return posix.unexpectedErrno(err);
+        while (sys.call(c.waitpid, .{ pid, &status, 0 }) < 0 and door.cErrno(@as(c_int, -1)) == .INTR) {}
+        return door.unexpectedErrno(err);
     }
     return .{ .pid = pid, .forks = forks, .exit_watch = exit_watch };
 }
@@ -492,8 +500,8 @@ pub const PlanTarget = @import("../stdio_plan.zig").Target;
 /// bytes on Linux. Nothing here looks inside one, so a block large enough for
 /// either and aligned for a pointer is the portable spelling — and it lives on
 /// the stack, which is why `spawn` takes no allocator.
-const Attr = extern struct { opaque_storage: [512]u8 align(16) };
-const FileActions = extern struct { opaque_storage: [256]u8 align(16) };
+const Attr = libc.SpawnAttr;
+const FileActions = libc.SpawnFileActions;
 
 /// The attribute flags this file sets. The first four Linux and Darwin number
 /// the same way; the BSDs do not, and `available` is false there.
@@ -529,44 +537,3 @@ const Flags = packed struct(c_short) {
         if (here and on) f.bit7 = true;
     }
 };
-
-extern "c" fn posix_spawnattr_init(attr: *Attr) c_int;
-extern "c" fn posix_spawnattr_destroy(attr: *Attr) c_int;
-extern "c" fn posix_spawnattr_setflags(attr: *Attr, flags: Flags) c_int;
-extern "c" fn posix_spawnattr_setpgroup(attr: *Attr, pgroup: posix.pid_t) c_int;
-extern "c" fn posix_spawnattr_setsigdefault(attr: *Attr, sigdefault: *const posix.sigset_t) c_int;
-extern "c" fn posix_spawnattr_setsigmask(attr: *Attr, sigmask: *const posix.sigset_t) c_int;
-/// glibc 2.39; referenced only where `into_cgroup` holds, so a program built
-/// for an older glibc never links it.
-extern "c" fn posix_spawnattr_setcgroup_np(attr: *Attr, cgroup: c_int) c_int;
-
-extern "c" fn posix_spawn_file_actions_init(actions: *FileActions) c_int;
-extern "c" fn posix_spawn_file_actions_destroy(actions: *FileActions) c_int;
-extern "c" fn posix_spawn_file_actions_addopen(
-    actions: *FileActions,
-    filedes: posix.fd_t,
-    path: [*:0]const u8,
-    oflag: posix.O,
-    mode: posix.mode_t,
-) c_int;
-extern "c" fn ttyname_r(fd: posix.fd_t, buf: [*]u8, len: usize) c_int;
-extern "c" fn posix_spawn_file_actions_adddup2(
-    actions: *FileActions,
-    filedes: posix.fd_t,
-    newfiledes: posix.fd_t,
-) c_int;
-/// Darwin; referenced only there.
-extern "c" fn posix_spawn_file_actions_addinherit_np(actions: *FileActions, filedes: posix.fd_t) c_int;
-/// Darwin, macOS 10.15; referenced only there.
-extern "c" fn posix_spawn_file_actions_addchdir_np(actions: *FileActions, path: [*:0]const u8) c_int;
-/// glibc 2.34; referenced only where `close_from_action` holds.
-extern "c" fn posix_spawn_file_actions_addclosefrom_np(actions: *FileActions, from: posix.fd_t) c_int;
-
-extern "c" fn posix_spawn(
-    pid: *posix.pid_t,
-    path: [*:0]const u8,
-    file_actions: ?*const FileActions,
-    attrp: ?*const Attr,
-    argv: [*:null]const ?[*:0]const u8,
-    envp: [*:null]const ?[*:0]const u8,
-) c_int;

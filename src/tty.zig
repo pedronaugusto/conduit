@@ -50,6 +50,9 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
+const libc = @import("libc");
+const seam = @import("seam");
 /// This file, so a signature can name its error sets as callers do.
 const tty = @This();
 const close_on_exec = @import("close_on_exec.zig");
@@ -74,6 +77,8 @@ pub const OwnedFile = held.OwnedFile;
 /// A pipe, both ends close-on-exec, for a wake a program writes itself.
 /// POSIX only.
 pub const pipe = close_on_exec.pipe;
+/// `pipe` on the leave of a spawn already under way: conduit's own.
+pub const pipeWith = close_on_exec.pipeWith;
 /// The options `pipe` takes.
 pub const PipeOptions = close_on_exec.PipeOptions;
 /// What `pipe` can meet.
@@ -169,6 +174,9 @@ pub const RawModeError = error{
     /// POSIX only: this process is in an orphaned background process group and
     /// may not change the attributes of its controlling terminal.
     ProcessOrphaned,
+    /// The `Io` is `conduit.testing`'s, a simulation, whose terminals have
+    /// no such call of the system's.
+    Unsupported,
     /// See `UnexpectedError`.
     Unexpected,
 };
@@ -197,10 +205,11 @@ pub const RawModeError = error{
 /// The change applies to the terminal, not to the handle, so it outlives the
 /// process unless `restore` is called. Callers should pair the two with
 /// `defer`.
-pub fn rawMode(handle: Handle) RawModeError!Saved {
-    if (is_windows) return rawModeWindows(handle);
+pub fn rawMode(io: std.Io, handle: Handle) RawModeError!Saved {
+    const sys = door.of(io) orelse return error.Unsupported;
+    if (is_windows) return rawModeWindows(sys, handle);
 
-    const saved = getTermios(handle) catch |err| return termiosError(err);
+    const saved = getTermios(sys, handle) catch |err| return termiosError(err);
 
     var raw = saved;
     raw.iflag.IGNBRK = false;
@@ -224,8 +233,8 @@ pub fn rawMode(handle: Handle) RawModeError!Saved {
     raw.cc[@backingInt(posix.V.MIN)] = 1;
     raw.cc[@backingInt(posix.V.TIME)] = 0;
 
-    discardInput(handle);
-    setTermios(handle, raw) catch |err| return termiosError(err);
+    discardInput(sys, handle);
+    setTermios(sys, handle, raw) catch |err| return termiosError(err);
     return .{ .termios = saved };
 }
 
@@ -233,30 +242,30 @@ pub fn rawMode(handle: Handle) RawModeError!Saved {
 /// whichever C library is linked: there `posix.termios` has the kernel's
 /// layout, which is smaller than glibc's `struct termios`, and the C
 /// library's `tcgetattr` would write past the end of it.
-fn getTermios(handle: Handle) posix.TermiosGetError!posix.termios {
-    if (!is_linux) return posix.tcgetattr(handle);
+fn getTermios(sys: door.System, handle: Handle) posix.TermiosGetError!posix.termios {
+    if (!is_linux) return sys.call(posix.tcgetattr, .{handle});
     var term = std.mem.zeroes(posix.termios);
     while (true) {
-        switch (std.os.linux.errno(std.os.linux.ioctl(handle, std.os.linux.T.CGETS, @intFromPtr(&term)))) { // safe: the address of a local termios the ioctl writes, alive across it
+        switch (door.linuxErrno(sys.callVariadic(std.os.linux.ioctl, .{ handle, std.os.linux.T.CGETS, @intFromPtr(&term) }))) { // safe: the address of a local termios the ioctl writes, alive across it
             .SUCCESS => return term,
             .INTR => continue,
             .NOTTY, .BADF => return error.NotATerminal,
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return door.unexpectedErrno(err),
         }
     }
 }
 
 /// Sets a terminal's attributes at once, as `tcsetattr` with `TCSANOW`
 /// does; on Linux through the kernel's `TCSETS`, for `getTermios`'s reason.
-fn setTermios(handle: Handle, term: posix.termios) posix.TermiosSetError!void {
-    if (!is_linux) return posix.tcsetattr(handle, .NOW, term);
+fn setTermios(sys: door.System, handle: Handle, term: posix.termios) posix.TermiosSetError!void {
+    if (!is_linux) return sys.call(posix.tcsetattr, .{ handle, .NOW, term });
     while (true) {
-        switch (std.os.linux.errno(std.os.linux.ioctl(handle, std.os.linux.T.CSETS, @intFromPtr(&term)))) { // safe: the address of a parameter the ioctl reads, alive across it
+        switch (door.linuxErrno(sys.callVariadic(std.os.linux.ioctl, .{ handle, std.os.linux.T.CSETS, @intFromPtr(&term) }))) { // safe: the address of a parameter the ioctl reads, alive across it
             .SUCCESS => return,
             .INTR => continue,
             .NOTTY, .BADF => return error.NotATerminal,
             .IO => return error.ProcessOrphaned,
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return door.unexpectedErrno(err),
         }
     }
 }
@@ -273,25 +282,26 @@ pub const RestoreError = RawModeError;
 /// queued and goes either way. Allocates nothing, which makes it safe on a
 /// panic's way out. Windows has no equivalent flush, and the mode change
 /// takes effect on the next read.
-pub fn restore(handle: Handle, saved: Saved) RestoreError!void {
+pub fn restore(io: std.Io, handle: Handle, saved: Saved) RestoreError!void {
+    const sys = door.of(io) orelse return error.Unsupported;
     if (is_windows) {
-        if (win32.SetConsoleMode(handle, saved.mode) == .FALSE) return consoleError(RestoreError);
+        if (sys.call(win32.SetConsoleMode, .{ handle, saved.mode }) == .FALSE) return consoleError(sys, RestoreError);
         return;
     }
-    discardInput(handle);
-    setTermios(handle, saved.termios) catch |err| return termiosError(err);
+    discardInput(sys, handle);
+    setTermios(sys, handle, saved.termios) catch |err| return termiosError(err);
 }
 
 /// Throws away what the terminal sent that nobody read, without waiting on
 /// the output. POSIX only; a handle that is not a terminal is left alone.
-fn discardInput(handle: Handle) void {
+fn discardInput(sys: door.System, handle: Handle) void {
     const sys_t = posix.T;
     if (@hasDecl(sys_t, "CFLSH")) {
         // TCIFLUSH, which is zero on every Linux architecture.
-        _ = system.ioctl(handle, request(sys_t.CFLSH), @as(usize, 0));
+        _ = sys.callVariadic(system.ioctl, .{ handle, request(sys_t.CFLSH), @as(usize, 0) });
     } else if (@hasDecl(sys_t, "IOCFLUSH")) {
         var which: c_int = 1; // FREAD
-        _ = system.ioctl(handle, request(sys_t.IOCFLUSH), @intFromPtr(&which)); // safe: the address of a local the ioctl reads, alive across it
+        _ = sys.callVariadic(system.ioctl, .{ handle, request(sys_t.IOCFLUSH), @intFromPtr(&which) }); // safe: the address of a local the ioctl reads, alive across it
     }
 }
 
@@ -306,14 +316,18 @@ pub const WinSizeError = error{
 
 /// Reads the terminal's window size.
 ///
+/// Under `conduit.testing`'s `Io` the handle is one of a simulated pair's
+/// (`Pty.open`), and its window is the simulation's.
+///
 /// On Windows this is the size of the visible window rather than of the scroll
 /// buffer behind it, because that rectangle is what a full-screen program may
 /// draw in, and that is what the POSIX number means.
-pub fn winSize(handle: Handle) WinSizeError!Size {
+pub fn winSize(io: std.Io, handle: Handle) WinSizeError!Size {
+    const sys = door.of(io) orelse return routedWindow(io, handle);
     if (is_windows) {
         var info: win32.ConsoleScreenBufferInfo = undefined;
-        if (win32.GetConsoleScreenBufferInfo(handle, &info) == .FALSE) {
-            return consoleError(WinSizeError);
+        if (sys.call(win32.GetConsoleScreenBufferInfo, .{ handle, &info }) == .FALSE) {
+            return consoleError(sys, WinSizeError);
         }
         return .{
             .rows = @intCast(@max(0, info.srWindow.Bottom - info.srWindow.Top + 1)),
@@ -321,13 +335,33 @@ pub fn winSize(handle: Handle) WinSizeError!Size {
         };
     }
     var ws: posix.winsize = undefined;
-    switch (posix.errno(system.ioctl(handle, request(ioctl_request.get_window_size), @intFromPtr(&ws)))) { // safe: the address of a local winsize the ioctl reads or writes, alive across it
+    switch (door.errno(sys.callVariadic(system.ioctl, .{ handle, request(ioctl_request.get_window_size), @intFromPtr(&ws) }))) { // safe: the address of a local winsize the ioctl reads or writes, alive across it
         .SUCCESS => return .fromWinsize(ws),
         .NOTTY => return error.NotATerminal,
         .BADF => unreachable, // Invalid descriptor.
         .FAULT => unreachable, // `ws` is on this stack.
-        else => |err| return posix.unexpectedErrno(err),
+        else => |err| return door.unexpectedErrno(err),
     }
+}
+
+/// The window of a simulated pair's end, from the route `io` carries: the
+/// `Io` gave no leave for a system call, so it is the seam's.
+fn routedWindow(io: std.Io, handle: Handle) WinSizeError!Size {
+    const route = seam.routeOf(io) orelse unreachable; // unreachable: `door.of` is null only under a route
+    const got = route.windowSize(held.lend(handle)) catch |err| return switch (err) {
+        error.NotTerminalDevice => error.NotATerminal,
+        error.BadHandle => error.Unexpected,
+    };
+    return .{ .rows = got.rows, .cols = got.cols };
+}
+
+/// `routedWindow`'s other half: sets a simulated pair's window.
+fn routedSetWindow(io: std.Io, handle: Handle, size: Size) SetWinSizeError!void {
+    const route = seam.routeOf(io) orelse unreachable; // unreachable: `door.of` is null only under a route
+    route.setWindowSize(held.lend(handle), .{ .rows = size.rows, .cols = size.cols }) catch |err| return switch (err) {
+        error.NotTerminalDevice => error.NotATerminal,
+        error.BadHandle => error.Unexpected,
+    };
 }
 
 /// What `setWinSize` can meet: the same as `winSize`.
@@ -345,19 +379,20 @@ pub const SetWinSizeError = WinSizeError;
 /// pseudoconsole is resized with `Pty.resize`, which is the portable call; a
 /// real console's window belongs to the terminal hosting it, not to the
 /// program running inside.
-pub fn setWinSize(handle: Handle, size: Size) SetWinSizeError!void {
+pub fn setWinSize(io: std.Io, handle: Handle, size: Size) SetWinSizeError!void {
     if (is_windows) @compileError("setWinSize is POSIX-only: resize a pseudoconsole with Pty.resize");
-    return setWinSizePosix(handle, size);
+    const sys = door.of(io) orelse return routedSetWindow(io, handle, size);
+    return setWinSizePosix(sys, handle, size);
 }
 
-fn setWinSizePosix(handle: Handle, size: Size) SetWinSizeError!void {
+fn setWinSizePosix(sys: door.System, handle: Handle, size: Size) SetWinSizeError!void {
     const ws = size.toWinsize();
-    switch (posix.errno(system.ioctl(handle, request(ioctl_request.set_window_size), @intFromPtr(&ws)))) { // safe: the address of a local winsize the ioctl reads or writes, alive across it
+    switch (door.errno(sys.callVariadic(system.ioctl, .{ handle, request(ioctl_request.set_window_size), @intFromPtr(&ws) }))) { // safe: the address of a local winsize the ioctl reads or writes, alive across it
         .SUCCESS => return,
         .NOTTY => return error.NotATerminal,
         .BADF => unreachable, // Invalid descriptor.
         .FAULT => unreachable, // `ws` is on this stack.
-        else => |err| return posix.unexpectedErrno(err),
+        else => |err| return door.unexpectedErrno(err),
     }
 }
 
@@ -369,12 +404,23 @@ fn setWinSizePosix(handle: Handle, size: Size) SetWinSizeError!void {
 ///
 /// On Windows "is a terminal" means "is a console handle", of either kind: a
 /// console mode can be read from it.
-pub fn isTty(handle: Handle) bool {
+///
+/// Under `conduit.testing`'s `Io` a handle is a terminal when it is one end of
+/// a simulated pair (`Pty.open`): the one whose window the simulation keeps.
+pub fn isTty(io: std.Io, handle: Handle) bool {
+    const sys = door.of(io) orelse {
+        _ = routedWindow(io, handle) catch return false;
+        return true;
+    };
+    return isTtyWith(sys, handle);
+}
+
+fn isTtyWith(sys: door.System, handle: Handle) bool {
     if (is_windows) {
         var mode: windows.DWORD = undefined;
-        return win32.GetConsoleMode(handle, &mode) != .FALSE;
+        return sys.call(win32.GetConsoleMode, .{ handle, &mode }) != .FALSE;
     }
-    _ = getTermios(handle) catch return false;
+    _ = getTermios(sys, handle) catch return false;
     return true;
 }
 
@@ -409,6 +455,9 @@ pub const Controlling = struct {
 pub const OpenControllingError = std.Io.File.OpenError || error{
     /// Windows only: the process has no console to open.
     NotATerminal,
+    /// The `Io` is `conduit.testing`'s, a simulation, whose process has no
+    /// terminal of the system's.
+    Unsupported,
 };
 
 /// Opens the process's own terminal: `/dev/tty` on POSIX, and on Windows the
@@ -429,16 +478,17 @@ pub const OpenControllingError = std.Io.File.OpenError || error{
 ///
 /// The files are the caller's; `Controlling.close` closes them.
 pub fn openControlling(io: std.Io) tty.OpenControllingError!Controlling {
+    const sys = door.of(io) orelse return error.Unsupported;
     if (is_windows) {
-        const input = try openConsole(std.unicode.wtf8ToWtf16LeStringLiteral("CONIN$"));
-        errdefer windows.CloseHandle(input);
-        const output = try openConsole(std.unicode.wtf8ToWtf16LeStringLiteral("CONOUT$"));
+        const input = try openConsole(sys, std.unicode.wtf8ToWtf16LeStringLiteral("CONIN$"));
+        errdefer sys.call(windows.CloseHandle, .{input});
+        const output = try openConsole(sys, std.unicode.wtf8ToWtf16LeStringLiteral("CONOUT$"));
         return .{ .input_file = held.own(input), .output_file = held.own(output) };
     }
     var file = held.own((try std.Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .read_write })).handle);
     if (builtin.target.os.tag == .macos) {
         var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        if (deviceOf(file.borrow().handle, &path)) |device| {
+        if (deviceOf(sys, file.borrow().handle, &path)) |device| {
             if (std.Io.Dir.openFileAbsolute(io, device, .{ .mode = .read_write })) |pollable| {
                 file.deinit(io);
                 return .{ .output_file = held.own(pollable.handle), .input_file = {} };
@@ -457,31 +507,33 @@ pub fn openControlling(io: std.Io) tty.OpenControllingError!Controlling {
 
 /// The device behind `/dev/tty`: the one a standard stream is open on when
 /// it is the same terminal. Null when no standard stream is on it.
-fn deviceOf(ctty: Handle, buf: []u8) ?[]const u8 {
-    const group = foregroundGroupPosix(ctty) catch return null;
-    for ([_]Handle{ 0, 1, 2 }) |fd| if (streamDevice(fd, group, buf)) |path| return path;
+fn deviceOf(sys: door.System, ctty: Handle, buf: []u8) ?[]const u8 {
+    const group = foregroundGroupPosix(sys, ctty) catch return null;
+    for ([_]Handle{ 0, 1, 2 }) |fd| if (streamDevice(sys, fd, group, buf)) |path| return path;
     return null;
 }
 
 /// The device standard stream `fd` is open on, when it is a terminal whose
 /// foreground group is `group`; null when it is not on that terminal.
-fn streamDevice(fd: Handle, group: posix.pid_t, buf: []u8) ?[]const u8 {
-    const theirs = foregroundGroupPosix(fd) catch |err| switch (err) {
+fn streamDevice(sys: door.System, fd: Handle, group: posix.pid_t, buf: []u8) ?[]const u8 {
+    const theirs = foregroundGroupPosix(sys, fd) catch |err| switch (err) {
         // No terminal, or one nobody controls: not the terminal.
         error.NotATerminal, error.NoForegroundGroup, error.Unexpected => return null,
+        error.Unsupported => unreachable, // unreachable: asked on leave already had, which nothing refuses
     };
     if (theirs != group) return null;
-    const path = ttyNamePosix(fd, buf) catch |err| switch (err) {
+    const path = ttyNamePosix(sys, fd, buf) catch |err| switch (err) {
         // A stream with no terminal name is not the device.
         error.NotATerminal, error.NameTooLong, error.Unexpected => return null,
+        error.Unsupported => unreachable, // unreachable: asked on leave already had, which nothing refuses
     };
     if (!std.mem.startsWith(u8, path, "/dev/") or std.mem.eql(u8, path, "/dev/tty")) return null;
     return path;
 }
 
 /// One half of the console, by its device name.
-fn openConsole(name: [*:0]const u16) error{NotATerminal}!windows.HANDLE {
-    const handle = win32.CreateFileW(
+fn openConsole(sys: door.System, name: [*:0]const u16) error{NotATerminal}!windows.HANDLE {
+    const handle = sys.call(win32.CreateFileW, .{
         name,
         win32.generic_read | win32.generic_write,
         win32.file_share_read | win32.file_share_write,
@@ -489,7 +541,7 @@ fn openConsole(name: [*:0]const u16) error{NotATerminal}!windows.HANDLE {
         win32.open_existing,
         0,
         null,
-    );
+    });
     if (handle == windows.INVALID_HANDLE_VALUE) return error.NotATerminal;
     return handle;
 }
@@ -500,6 +552,9 @@ pub const TtyNameError = error{
     NotATerminal,
     /// `buffer` is too short for the name and its terminating byte.
     NameTooLong,
+    /// The `Io` is `conduit.testing`'s, a simulation, whose terminals have
+    /// no such call of the system's.
+    Unsupported,
     /// See `UnexpectedError`.
     Unexpected,
 };
@@ -512,14 +567,14 @@ pub const TtyNameError = error{
 ///
 /// Calling this on Windows is a compile error: a console is
 /// an object, not an entry in a namespace, and has no pathname to report.
-pub fn ttyName(handle: Handle, buffer: []u8) TtyNameError![]const u8 {
+pub fn ttyName(io: std.Io, handle: Handle, buffer: []u8) TtyNameError![]const u8 {
     if (is_windows) @compileError("ttyName is POSIX-only: a Windows console has no pathname");
-    return ttyNamePosix(handle, buffer);
+    return ttyNamePosix(door.of(io) orelse return error.Unsupported, handle, buffer);
 }
 
-fn ttyNamePosix(handle: Handle, buffer: []u8) TtyNameError![]const u8 {
+fn ttyNamePosix(sys: door.System, handle: Handle, buffer: []u8) TtyNameError![]const u8 {
     if (buffer.len == 0) return error.NameTooLong;
-    if (!isTty(handle)) return error.NotATerminal;
+    if (!isTtyWith(sys, handle)) return error.NotATerminal;
     if (is_linux) {
         // The kernel names the device a descriptor is open on in /proc,
         // which is what the C library's ttyname reads too.
@@ -530,11 +585,11 @@ fn ttyNamePosix(handle: Handle, buffer: []u8) TtyNameError![]const u8 {
         const end = prefix.len + std.fmt.printInt(path_buf[prefix.len..], handle, 10, .lower, .{});
         path_buf[end] = 0;
         const path = path_buf[0..end :0];
-        const rc = system.readlink(path.ptr, buffer.ptr, buffer.len);
-        switch (posix.errno(rc)) {
+        const rc = sys.call(system.readlink, .{ path.ptr, buffer.ptr, buffer.len });
+        switch (door.errno(rc)) {
             .SUCCESS => {},
             .NOENT, .BADF, .NOTDIR => return error.NotATerminal,
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return door.unexpectedErrno(err),
         }
         const n: usize = @intCast(rc);
         // A name that filled the buffer may have been cut, and needs room
@@ -543,19 +598,20 @@ fn ttyNamePosix(handle: Handle, buffer: []u8) TtyNameError![]const u8 {
         buffer[n] = 0;
         return buffer[0..n];
     }
-    const rc = ttyname_r(handle, buffer.ptr, buffer.len);
+    // Reached only off Linux, where the C library is the system interface.
+    const rc = sys.call(libc.ttyname_r, .{ handle, buffer.ptr, buffer.len });
     if (rc == 0) return std.mem.sliceTo(buffer, 0);
     // POSIX has this one return the error number rather than set `errno`; a
     // libc that returns -1 instead is covered by reading `errno` for the
     // negative case.
     const err: posix.E = if (rc < 0)
-        std.c.errno(@as(c_int, -1))
+        door.cErrno(@as(c_int, -1))
     else
         @fromBackingInt(@intCast(@as(u16, @truncate(@as(u32, @intCast(rc))))));
     return switch (err) {
         .NOTTY, .BADF, .INVAL => error.NotATerminal,
         .RANGE => error.NameTooLong,
-        else => posix.unexpectedErrno(err),
+        else => door.unexpectedErrno(err),
     };
 }
 
@@ -566,6 +622,9 @@ pub const ForegroundGroupError = error{
     /// The terminal has no foreground process group: nothing has claimed it as
     /// a controlling terminal, or the session that had it is gone.
     NoForegroundGroup,
+    /// The `Io` is `conduit.testing`'s, a simulation, whose terminals have
+    /// no such call of the system's.
+    Unsupported,
     /// See `UnexpectedError`.
     Unexpected,
 };
@@ -588,28 +647,28 @@ pub const ForegroundGroupError = error{
 /// no foreground process group, and the nearest thing -- which process gets a
 /// Ctrl-C -- is decided per process group by `CREATE_NEW_PROCESS_GROUP` rather
 /// than held by the console.
-pub fn foregroundGroup(handle: Handle) ForegroundGroupError!posix.pid_t {
+pub fn foregroundGroup(io: std.Io, handle: Handle) ForegroundGroupError!posix.pid_t {
     if (is_windows) @compileError("foregroundGroup is POSIX-only: a console has no foreground process group");
-    return foregroundGroupPosix(handle);
+    return foregroundGroupPosix(door.of(io) orelse return error.Unsupported, handle);
 }
 
-fn foregroundGroupPosix(handle: Handle) ForegroundGroupError!posix.pid_t {
+fn foregroundGroupPosix(sys: door.System, handle: Handle) ForegroundGroupError!posix.pid_t {
     var group: posix.pid_t = 0;
     if (is_linux or is_darwin) {
         // TIOCGPGRP, by its number where the C library would not be asked.
         const tiocgpgrp: u32 = if (is_linux) std.os.linux.T.IOCGPGRP else 0x40047477;
-        switch (posix.errno(system.ioctl(handle, request(tiocgpgrp), @intFromPtr(&group)))) { // safe: the address of a local the ioctl writes a pid to, alive across it
+        switch (door.errno(sys.callVariadic(system.ioctl, .{ handle, request(tiocgpgrp), @intFromPtr(&group) }))) { // safe: the address of a local the ioctl writes a pid to, alive across it
             .SUCCESS => {},
             .NOTTY => return error.NoForegroundGroup,
             .BADF, .INVAL => return error.NotATerminal,
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return door.unexpectedErrno(err),
         }
     } else {
-        group = tcgetpgrp(handle);
-        if (group < 0) return switch (std.c.errno(@as(c_int, -1))) {
+        group = sys.call(libc.tcgetpgrp, .{handle});
+        if (group < 0) return switch (door.cErrno(@as(c_int, -1))) {
             .NOTTY => error.NoForegroundGroup,
             .BADF, .INVAL => error.NotATerminal,
-            else => |err| posix.unexpectedErrno(err),
+            else => |err| door.unexpectedErrno(err),
         };
     }
 
@@ -621,7 +680,7 @@ fn foregroundGroupPosix(handle: Handle) ForegroundGroupError!posix.pid_t {
     // but may not be signalled by this process answers `EPERM`, which is still
     // an existing group.
     if (group <= 0) return error.NoForegroundGroup;
-    if (posix.errno(system.kill(-group, @fromBackingInt(@intCast(0)))) == .SRCH) {
+    if (door.errno(sys.call(system.kill, .{ -group, @fromBackingInt(@intCast(0)) })) == .SRCH) {
         return error.NoForegroundGroup;
     }
     return group;
@@ -631,15 +690,15 @@ fn foregroundGroupPosix(handle: Handle) ForegroundGroupError!posix.pid_t {
 // Windows.
 //======================================================================
 
-fn rawModeWindows(handle: Handle) RawModeError!Saved {
+fn rawModeWindows(sys: door.System, handle: Handle) RawModeError!Saved {
     var mode: windows.DWORD = undefined;
-    if (win32.GetConsoleMode(handle, &mode) == .FALSE) return consoleError(RawModeError);
+    if (sys.call(win32.GetConsoleMode, .{ handle, &mode }) == .FALSE) return consoleError(sys, RawModeError);
 
     // Which half of the console this is. Only a screen buffer answers this
     // call, and the two sets of mode flags share bit values, so guessing would
     // mean silently writing an input mode onto an output handle.
     var info: win32.ConsoleScreenBufferInfo = undefined;
-    const is_screen_buffer = win32.GetConsoleScreenBufferInfo(handle, &info) != .FALSE;
+    const is_screen_buffer = sys.call(win32.GetConsoleScreenBufferInfo, .{ handle, &info }) != .FALSE;
 
     const raw: windows.DWORD = if (is_screen_buffer)
         // Virtual terminal processing needs processed output to be on; it is
@@ -664,7 +723,7 @@ fn rawModeWindows(handle: Handle) RawModeError!Saved {
             win32.enable_quick_edit_mode)) |
             win32.enable_virtual_terminal_input | win32.enable_extended_flags;
 
-    if (win32.SetConsoleMode(handle, raw) == .FALSE) return consoleError(RawModeError);
+    if (sys.call(win32.SetConsoleMode, .{ handle, raw }) == .FALSE) return consoleError(sys, RawModeError);
     return .{
         .mode = mode,
         .kind = if (is_screen_buffer) .screen_buffer else .input,
@@ -673,10 +732,10 @@ fn rawModeWindows(handle: Handle) RawModeError!Saved {
 
 /// `GetLastError` as one of the console error sets above. A handle that is not
 /// a console is the one case worth naming; every set here has it.
-fn consoleError(comptime Set: type) Set {
-    return switch (windows.GetLastError()) {
+fn consoleError(sys: door.System, comptime Set: type) Set {
+    return switch (sys.call(windows.GetLastError, .{})) {
         .INVALID_HANDLE, .INVALID_FUNCTION, .INVALID_PARAMETER => error.NotATerminal,
-        else => |err| win32.unexpected(err),
+        else => |err| door.unexpectedWin32(err),
     };
 }
 
@@ -695,15 +754,6 @@ fn termiosError(err: TermiosError) RawModeError {
         error.Unexpected => error.Unexpected,
     };
 }
-
-/// Not declared in `std.c`. Returns the error number directly on the systems
-/// that follow POSIX here, and -1 with `errno` set on the ones that do not.
-/// Reached only off Linux, where the C library is the system interface.
-extern "c" fn ttyname_r(fd: posix.fd_t, buf: [*]u8, buflen: usize) c_int;
-
-/// `TIOCGPGRP` by its POSIX name, for the systems whose request number is
-/// not spelled here. Reached only off Linux and Darwin.
-extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
 
 /// An ioctl request as this system's `ioctl` spells its type: a `c_int`
 /// through a C library, where the high bit of a request is a sign bit, and a

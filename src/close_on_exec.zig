@@ -7,6 +7,7 @@
 //! that pipe and conduit's spawns take the same one.
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const aegis = @import("aegis");
 const posix = std.posix;
 const system = posix.system;
@@ -70,54 +71,59 @@ pub const PipeOptions = struct {
 pub const PipeError = error{
     ProcessFdQuotaExceeded,
     SystemFdQuotaExceeded,
+    /// The `Io` is `conduit.testing`'s, whose descriptors are none of the
+    /// system's.
+    Unsupported,
 } || std.Io.UnexpectedError;
 
 /// A pipe, both ends close-on-exec: `pipe2` where the system has it, and
-/// `pipe` with the flag set inside `ForkGap.hold` where it has not. POSIX only.
-pub const pipe = if (is_windows)
-    @compileError("pipe is POSIX-only")
-else
-    pipePosix;
+/// `pipe` with the flag set inside `ForkGap.hold` where it has not, made on the
+/// system `io` reaches. POSIX only.
+pub fn pipe(io: std.Io, options: PipeOptions) PipeError![2]posix.fd_t {
+    if (is_windows) @compileError("pipe is POSIX-only");
+    return pipeWith(door.of(io) orelse return error.Unsupported, options);
+}
 
-fn pipePosix(options: PipeOptions) PipeError![2]posix.fd_t {
+/// `pipe` on the leave of what conduit already made on the system.
+pub fn pipeWith(sys: door.System, options: PipeOptions) PipeError![2]posix.fd_t {
     var ends: [2]posix.fd_t = undefined;
     if (opening_is_two_calls) {
         // No `pipe2` here, so the flag is a second call and there is a gap
         // between the two. `ForkGap` is what keeps this package's own spawns
         // out of it.
-        try ForkGap.hold(pipeMarked, .{ &ends, options });
+        try ForkGap.hold(pipeMarked, .{ sys, &ends, options });
     } else {
         // pipe2(2) writes both descriptors where it succeeds, which `opened` checks
-        try opened(system.pipe2(&ends, .{ .CLOEXEC = true, .NONBLOCK = options.nonblocking }));
+        try opened(sys.call(system.pipe2, .{ &ends, .{ .CLOEXEC = true, .NONBLOCK = options.nonblocking } }));
     }
     return ends;
 }
 
-fn pipeMarked(ends: *[2]posix.fd_t, options: PipeOptions) PipeError!void {
-    try opened(system.pipe(ends));
+fn pipeMarked(sys: door.System, ends: *[2]posix.fd_t, options: PipeOptions) PipeError!void {
+    try opened(sys.call(system.pipe, .{ends}));
     errdefer for (ends) |fd| {
-        _ = system.close(fd);
+        _ = sys.call(system.close, .{fd});
     };
     for (ends) |fd| {
-        try set(fd, posix.F.SETFD, posix.FD_CLOEXEC);
-        if (options.nonblocking) try set(fd, posix.F.SETFL, @bitCast(posix.O{ .NONBLOCK = true }));
+        try set(sys, fd, posix.F.SETFD, posix.FD_CLOEXEC);
+        if (options.nonblocking) try set(sys, fd, posix.F.SETFL, @bitCast(posix.O{ .NONBLOCK = true }));
     }
 }
 
 fn opened(rc: anytype) PipeError!void {
-    switch (posix.errno(rc)) {
+    switch (door.errno(rc)) {
         .SUCCESS => {},
         .MFILE => return error.ProcessFdQuotaExceeded,
         .NFILE => return error.SystemFdQuotaExceeded,
-        else => |err| return posix.unexpectedErrno(err),
+        else => |err| return door.unexpectedErrno(err),
     }
 }
 
-fn set(fd: posix.fd_t, command: i32, flags: u32) std.Io.UnexpectedError!void {
+fn set(sys: door.System, fd: posix.fd_t, command: i32, flags: u32) std.Io.UnexpectedError!void {
     // A fresh pipe's flags are known: nothing on either, so the one asked
     // for is all there is to set.
-    switch (posix.errno(system.fcntl(fd, command, @as(usize, flags)))) {
+    switch (door.errno(sys.callVariadic(system.fcntl, .{ fd, command, @as(usize, flags) }))) {
         .SUCCESS => {},
-        else => |err| return posix.unexpectedErrno(err),
+        else => |err| return door.unexpectedErrno(err),
     }
 }

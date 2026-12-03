@@ -6,6 +6,7 @@
 //! that only exists here.
 
 const std = @import("std");
+const door = @import("door");
 const reactor = @import("reactor");
 const windows = std.os.windows;
 const Allocator = std.mem.Allocator;
@@ -23,7 +24,7 @@ const SpawnError = Child.SpawnError;
 const SpawnOptions = Child.SpawnOptions;
 
 /// See `Child.spawn`.
-pub fn spawn(gpa: Allocator, io: std.Io, options: SpawnOptions, state: *State) SpawnError!*State {
+pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions, state: *State) SpawnError!*State {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -37,14 +38,14 @@ pub fn spawn(gpa: Allocator, io: std.Io, options: SpawnOptions, state: *State) S
     const line = try command_line.serialise(arena, options.argv);
     const application = try applicationName(arena, io, options);
 
-    const cwd = try workingDirectory(arena, options.cwd);
+    const cwd = try workingDirectory(sys, arena, options.cwd);
 
-    var plan: Plan = try .init(io, options, null);
+    var plan: Plan = try .init(io, sys, options, null);
     errdefer plan.closeAll(io);
-    var child_handles = try ChildHandles.init(childHandles(&plan));
+    var child_handles = try ChildHandles.init(sys, childHandles(&plan));
     defer child_handles.deinit();
     const given = child_handles.given;
-    var extras: Extras = try .init(arena, options.extra_fds);
+    var extras: Extras = try .init(sys, arena, options.extra_fds);
     defer extras.deinit(options.extra_fds);
 
     // A channel is the last of the extras (see `Child.spawn`), and the child
@@ -70,9 +71,9 @@ pub fn spawn(gpa: Allocator, io: std.Io, options: SpawnOptions, state: *State) S
     // handles and a list of what may be inherited.
     var attributes: ?AttributeList = null;
     defer if (attributes) |*list| list.deinit();
-    try describeChild(arena, options, given, extras.handles, &startup, &flags, &attributes);
+    try describeChild(sys, arena, options, given, extras.handles, &startup, &flags, &attributes);
 
-    const inherit_handles = inheritHandles(options, given, extras.duplicates);
+    const inherit_handles = inheritHandles(sys, options, given, extras.duplicates);
 
     // The child is started suspended and put in its job before it runs, so
     // there is no moment in which it exists outside one -- a child that got as
@@ -80,11 +81,11 @@ pub fn spawn(gpa: Allocator, io: std.Io, options: SpawnOptions, state: *State) S
     // something outside the job, which is the whole thing the job is for.
     flags.create_suspended = true;
 
-    var job = try createJob(io, options.job_limits);
+    var job = try createJob(io, sys, options.job_limits);
     errdefer job.close(io);
 
     var information: windows.PROCESS.INFORMATION = undefined;
-    if (windows.kernel32.CreateProcessW(
+    if (sys.call(windows.kernel32.CreateProcessW, .{
         application,
         line.ptr,
         null,
@@ -95,29 +96,30 @@ pub fn spawn(gpa: Allocator, io: std.Io, options: SpawnOptions, state: *State) S
         cwd,
         &startup.StartupInfo,
         &information,
-    ) == .FALSE) return createError();
+    }) == .FALSE) return createError(sys);
 
     // From here the child exists, so a failure has to end it rather than
     // return and leave it suspended forever.
     errdefer {
-        _ = win32.TerminateProcess(information.hProcess, 1);
-        windows.CloseHandle(information.hThread);
-        windows.CloseHandle(information.hProcess);
+        _ = sys.call(win32.TerminateProcess, .{ information.hProcess, 1 });
+        sys.call(windows.CloseHandle, .{information.hThread});
+        sys.call(windows.CloseHandle, .{information.hProcess});
     }
 
-    if (win32.AssignProcessToJobObject(job.handle, information.hProcess) == .FALSE) {
+    if (sys.call(win32.AssignProcessToJobObject, .{ job.handle, information.hProcess }) == .FALSE) {
         return error.JobAssignmentFailed;
     }
-    if (win32.ResumeThread(information.hThread) == std.math.maxInt(windows.DWORD)) {
-        return createError();
+    if (sys.call(win32.ResumeThread, .{information.hThread}) == std.math.maxInt(windows.DWORD)) {
+        return createError(sys);
     }
 
     plan.closeChildSide(io);
-    return started(state, options, information, job, &plan);
+    return started(sys, state, options, information, job, &plan);
 }
 
 /// The `Child` a started process is.
 fn started(
+    sys: door.System,
     state: *State,
     options: SpawnOptions,
     information: windows.PROCESS.INFORMATION,
@@ -126,6 +128,7 @@ fn started(
 ) *State {
     state.* = .{
         .gpa = state.gpa,
+        .sys = sys,
         .descendants = options.descendants,
         .process_id = information.dwProcessId,
         .id = information.hProcess,
@@ -156,19 +159,20 @@ fn started(
 /// which the child reaches through the console it shares and which no
 /// handle list may name.
 const Extras = struct {
+    sys: door.System,
     handles: []windows.HANDLE,
     /// How many of `handles` are copies made here, to be closed by `deinit`.
     duplicates: usize,
 
-    fn init(arena: Allocator, extra_fds: []const std.Io.File) SpawnError!Extras {
+    fn init(sys: door.System, arena: Allocator, extra_fds: []const std.Io.File) SpawnError!Extras {
         const handles = try arena.alloc(windows.HANDLE, extra_fds.len);
-        var extras: Extras = .{ .handles = handles[0..0], .duplicates = 0 };
+        var extras: Extras = .{ .sys = sys, .handles = handles[0..0], .duplicates = 0 };
         errdefer extras.deinit(extra_fds);
         for (extra_fds, handles) |extra, *slot| {
-            if (isConsole(extra.handle)) {
+            if (isConsole(sys, extra.handle)) {
                 slot.* = extra.handle;
             } else {
-                slot.* = try inheritableCopy(extra.handle);
+                slot.* = try inheritableCopy(sys, extra.handle);
                 extras.duplicates += 1;
             }
             extras.handles = handles[0 .. extras.handles.len + 1];
@@ -179,9 +183,10 @@ const Extras = struct {
 
     /// Closes the copies; the caller's own handles stay open.
     fn deinit(extras: *Extras, extra_fds: []const std.Io.File) void {
+        const sys = extras.sys;
         aegis.assert.invariant(extras.handles.len <= extra_fds.len, "extras.handles.len <= extra_fds.len");
         for (extra_fds[0..extras.handles.len], extras.handles) |extra, handle| {
-            if (handle != extra.handle) windows.CloseHandle(handle);
+            if (handle != extra.handle) sys.call(windows.CloseHandle, .{handle});
         }
         extras.* = undefined;
     }
@@ -193,11 +198,11 @@ const Extras = struct {
 /// restrictive attribute list. With no such handle there is nothing to
 /// inherit, so passing FALSE is what keeps unrelated inheritable handles out
 /// of the child.
-fn inheritHandles(options: SpawnOptions, given: [3]?windows.HANDLE, extra_duplicates: usize) windows.BOOL {
+fn inheritHandles(sys: door.System, options: SpawnOptions, given: [3]?windows.HANDLE, extra_duplicates: usize) windows.BOOL {
     if (options.stdio == .pty) return if (extra_duplicates != 0) .TRUE else .FALSE;
     for (given) |slot| {
         const handle = slot orelse continue;
-        if (!isConsole(handle)) return .TRUE;
+        if (!isConsole(sys, handle)) return .TRUE;
     }
     return if (extra_duplicates != 0) .TRUE else .FALSE;
 }
@@ -212,6 +217,7 @@ fn inheritHandles(options: SpawnOptions, given: [3]?windows.HANDLE, extra_duplic
 /// named in a handle list in the same attribute list, the way it is without
 /// a pseudoconsole, and in the C runtime's table.
 fn describeChild(
+    sys: door.System,
     arena: Allocator,
     options: SpawnOptions,
     given: [3]?windows.HANDLE,
@@ -223,8 +229,8 @@ fn describeChild(
     switch (options.stdio) {
         .pty => |pty| {
             const console = pty.slaveHandle().?;
-            const inheritable = try inheritList(arena, .{ null, null, null }, extras);
-            var list = try AttributeList.init(arena, if (inheritable != null) 2 else 1);
+            const inheritable = try inheritList(sys, arena, .{ null, null, null }, extras);
+            var list = try AttributeList.init(sys, arena, if (inheritable != null) 2 else 1);
             try list.setPseudoConsole(console);
             // Beside the pseudoconsole, the handles the child inherits and
             // nothing else: `bInheritHandles` is true for them, and without
@@ -255,7 +261,7 @@ fn describeChild(
             // *naming* a handle, which is why `stderr_to` with `.pty` is
             // refused rather than merged in here.
             startup.StartupInfo.dwFlags = win32.startf_usestdhandles;
-            if (extras.len != 0) try describeRuntimeTable(arena, extras, startup);
+            if (extras.len != 0) try describeRuntimeTable(sys, arena, extras, startup);
         },
         else => {
             startup.StartupInfo.cb = @sizeOf(windows.STARTUPINFOW);
@@ -270,8 +276,8 @@ fn describeChild(
             // means the child, and anything the child starts, keeps those pipes
             // open for as long as it lives. A handle list says exactly which
             // three the child is being given.
-            if (try inheritList(arena, given, extras)) |inheritable| {
-                var list = try AttributeList.init(arena, 1);
+            if (try inheritList(sys, arena, given, extras)) |inheritable| {
+                var list = try AttributeList.init(sys, arena, 1);
                 try list.setHandleList(inheritable);
                 attributes.* = list;
                 startup.StartupInfo.cb = @sizeOf(win32.StartupInfoExW);
@@ -279,15 +285,15 @@ fn describeChild(
                 flags.extended_startupinfo_present = true;
             }
 
-            if (extras.len != 0) try describeRuntimeTable(arena, extras, startup);
+            if (extras.len != 0) try describeRuntimeTable(sys, arena, extras, startup);
         },
     }
 }
 
 /// What the child holds above its standard three, said where its C runtime
 /// looks for inherited descriptors.
-fn describeRuntimeTable(arena: Allocator, extras: []const windows.HANDLE, startup: *win32.StartupInfoExW) Allocator.Error!void {
-    const table = try runtimeTable(arena, extras);
+fn describeRuntimeTable(sys: door.System, arena: Allocator, extras: []const windows.HANDLE, startup: *win32.StartupInfoExW) Allocator.Error!void {
+    const table = try runtimeTable(sys, arena, extras);
     startup.StartupInfo.cbReserved2 = @intCast(table.len);
     startup.StartupInfo.lpReserved2 = &table[0];
 }
@@ -304,10 +310,10 @@ fn describeRuntimeTable(arena: Allocator, extras: []const windows.HANDLE, startu
 /// keeps that promise here. A directory that goes away between this and the
 /// spawn comes back as whatever `CreateProcessW` makes of it, which is the
 /// ordinary cost of asking first.
-fn workingDirectory(arena: Allocator, wanted: ?[]const u8) SpawnError!?[*:0]const u16 {
+fn workingDirectory(sys: door.System, arena: Allocator, wanted: ?[]const u8) SpawnError!?[*:0]const u16 {
     const dir = wanted orelse return null;
     const wide = (try std.unicode.wtf8ToWtf16LeAllocZ(arena, dir)).ptr;
-    const attributes = win32.GetFileAttributesW(wide);
+    const attributes = sys.call(win32.GetFileAttributesW, .{wide});
     if (attributes == win32.invalid_file_attributes) return error.BadWorkingDirectory;
     if (attributes & win32.file_attribute_directory == 0) return error.BadWorkingDirectory;
     return wide;
@@ -371,7 +377,7 @@ pub fn findBare(
         error.Canceled => return error.Canceled,
         else => null,
     };
-    const system = std.unicode.wtf16LeToWtf8Alloc(arena, windows.getSystemDirectoryWtf16Le()) catch |err| switch (err) {
+    const system = std.unicode.wtf16LeToWtf8Alloc(arena, door.systemDirectory()) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
 
@@ -383,15 +389,14 @@ pub fn findBare(
         .system_dir = system,
         .path = environment.get("PATH"),
     }, program);
+    // Asked through `io`, as `findProgram` asks of a path: a file the
+    // system cannot stat, a name it refuses, is passed over.
     for (list) |candidate| {
-        const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, candidate) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // A name with no UTF-16 spelling names no file here.
+        const stat = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
             else => continue,
         };
-        const attributes = win32.GetFileAttributesW(wide.ptr);
-        if (attributes == win32.invalid_file_attributes) continue;
-        if (attributes & win32.file_attribute_directory != 0) continue;
+        if (stat.kind == .directory) continue;
         return candidate;
     }
     return null;
@@ -440,10 +445,12 @@ fn refuseWhatWindowsCannotDo(options: SpawnOptions) SpawnError!void {
 const Job = struct {
     handle: windows.HANDLE,
     events: reactor.Job,
+    sys: door.System,
 
     fn close(job: *Job, io: std.Io) void {
+        const sys = job.sys;
         job.events.detach(io);
-        windows.CloseHandle(job.handle);
+        sys.call(windows.CloseHandle, .{job.handle});
     }
 };
 
@@ -458,13 +465,13 @@ const Job = struct {
 /// `Child.waitTree` possible: the message that says the job is empty is posted
 /// on the transition to empty, so a report attached after the child had already
 /// started and stopped would hear nothing and wait forever.
-fn createJob(io: std.Io, limits: Child.JobLimits) SpawnError!Job {
+fn createJob(io: std.Io, sys: door.System, limits: Child.JobLimits) SpawnError!Job {
     if (limits.cpu_rate) |rate| {
         if (rate < 1 or rate > 10_000) return error.InvalidJobLimit;
     }
 
-    const handle = win32.CreateJobObjectW(null, null) orelse return createError();
-    errdefer windows.CloseHandle(handle);
+    const handle = sys.call(win32.CreateJobObjectW, .{ null, null }) orelse return createError(sys);
+    errdefer sys.call(windows.CloseHandle, .{handle});
 
     var events = reactor.Job.attach(io, handle) catch |err| return switch (err) {
         error.SystemResources => error.SystemResources,
@@ -474,7 +481,7 @@ fn createJob(io: std.Io, limits: Child.JobLimits) SpawnError!Job {
     };
     errdefer events.detach(io);
 
-    const job: Job = .{ .handle = handle, .events = events };
+    const job: Job = .{ .handle = handle, .events = events, .sys = sys };
 
     var extended: win32.JobObjectExtendedLimitInformation = std.mem.zeroes(
         win32.JobObjectExtendedLimitInformation,
@@ -493,12 +500,12 @@ fn createJob(io: std.Io, limits: Child.JobLimits) SpawnError!Job {
         extended.JobMemoryLimit = bytes.raw();
     }
     extended.BasicLimitInformation.LimitFlags = flags;
-    if (win32.SetInformationJobObject(
+    if (sys.call(win32.SetInformationJobObject, .{
         job.handle,
         win32.job_object_extended_limit_information,
         &extended,
         @sizeOf(win32.JobObjectExtendedLimitInformation),
-    ) == .FALSE) return createError();
+    }) == .FALSE) return createError(sys);
 
     // A second call, because the processor share is a different information
     // class from the rest -- it is scheduling rather than a limit on a
@@ -509,12 +516,12 @@ fn createJob(io: std.Io, limits: Child.JobLimits) SpawnError!Job {
                 win32.job_object_cpu_rate_control_hard_cap,
             .Value = rate,
         };
-        if (win32.SetInformationJobObject(
+        if (sys.call(win32.SetInformationJobObject, .{
             job.handle,
             win32.job_object_cpu_rate_control_information,
             &control,
             @sizeOf(win32.JobObjectCpuRateControlInformation),
-        ) == .FALSE) return createError();
+        }) == .FALSE) return createError(sys);
     }
 
     return job;
@@ -530,8 +537,8 @@ const Plan = stdio_plan.Plan(struct {
     pub const Error = SpawnError;
     pub const openNull = openNul;
 
-    pub fn openPipe(child_reads: bool) SpawnError!stdio_plan.Pipe {
-        return makePipe(if (child_reads) .to_child else .from_child);
+    pub fn openPipe(sys: door.System, child_reads: bool) SpawnError!stdio_plan.Pipe {
+        return makePipe(sys, if (child_reads) .to_child else .from_child);
     }
 });
 
@@ -560,16 +567,17 @@ fn childHandles(plan: *const Plan) [3]?windows.HANDLE {
 /// child. No flag on a caller-owned handle is ever changed, so concurrent
 /// spawns cannot observe or restore one another's temporary state.
 const ChildHandles = struct {
+    sys: door.System,
     given: [3]?windows.HANDLE,
     duplicates: [3]windows.HANDLE = undefined,
     count: usize = 0,
 
-    fn init(originals: [3]?windows.HANDLE) SpawnError!ChildHandles {
-        var result: ChildHandles = .{ .given = originals };
+    fn init(sys: door.System, originals: [3]?windows.HANDLE) SpawnError!ChildHandles {
+        var result: ChildHandles = .{ .sys = sys, .given = originals };
         errdefer result.deinit();
         for (originals, 0..) |slot, index| {
             const original = slot orelse continue;
-            if (isConsole(original)) continue;
+            if (isConsole(sys, original)) continue;
 
             var duplicate: ?windows.HANDLE = null;
             for (originals[0..index], 0..) |earlier, earlier_index| {
@@ -579,7 +587,7 @@ const ChildHandles = struct {
                 }
             }
             if (duplicate == null) {
-                const made = try inheritableCopy(original);
+                const made = try inheritableCopy(sys, original);
                 result.duplicates[result.count] = made;
                 result.count += 1;
                 duplicate = made;
@@ -590,7 +598,8 @@ const ChildHandles = struct {
     }
 
     fn deinit(handles: *ChildHandles) void {
-        for (handles.duplicates[0..handles.count]) |handle| windows.CloseHandle(handle);
+        const sys = handles.sys;
+        for (handles.duplicates[0..handles.count]) |handle| sys.call(windows.CloseHandle, .{handle});
         handles.* = undefined;
     }
 };
@@ -609,16 +618,16 @@ const ChildHandles = struct {
 ///
 /// Every handle in the list is a private inheritable duplicate made for this
 /// spawn and closed once `CreateProcessW` returns.
-fn inheritList(arena: Allocator, given: [3]?windows.HANDLE, extras: []const windows.HANDLE) Allocator.Error!?[]windows.HANDLE {
+fn inheritList(sys: door.System, arena: Allocator, given: [3]?windows.HANDLE, extras: []const windows.HANDLE) Allocator.Error!?[]windows.HANDLE {
     var list: std.ArrayList(windows.HANDLE) = .empty;
     for (given) |slot| {
         const handle = slot orelse continue;
-        if (isConsole(handle)) continue;
+        if (isConsole(sys, handle)) continue;
         if (std.mem.findScalar(windows.HANDLE, list.items, handle) != null) continue;
         try list.append(arena, handle);
     }
     for (extras) |handle| {
-        if (isConsole(handle)) continue;
+        if (isConsole(sys, handle)) continue;
         if (std.mem.findScalar(windows.HANDLE, list.items, handle) != null) continue;
         try list.append(arena, handle);
     }
@@ -640,7 +649,7 @@ pub const runtime_table_limit = (std.math.maxInt(u16) - @sizeOf(i32)) / (1 + @si
 /// those are already what `STARTF_USESTDHANDLES` says. Each extra handle is
 /// `FOPEN`, with `FPIPE` or `FDEV` for a pipe or a character device, since
 /// the runtime reads and seeks differently on those.
-fn runtimeTable(arena: Allocator, extras: []const windows.HANDLE) Allocator.Error![]u8 {
+fn runtimeTable(sys: door.System, arena: Allocator, extras: []const windows.HANDLE) Allocator.Error![]u8 {
     const count = 3 + extras.len;
     const table = try arena.alloc(u8, @sizeOf(i32) + count + count * @sizeOf(usize));
     std.mem.writeInt(i32, table[0..4], @intCast(count), .little);
@@ -650,7 +659,7 @@ fn runtimeTable(arena: Allocator, extras: []const windows.HANDLE) Allocator.Erro
     for (0..count) |fd| {
         const value: usize = if (fd < 3) invalid else @intFromPtr(extras[fd - 3]); // safe: the handle's value, written into the record the child reads, never dereferenced
         std.mem.writeInt(usize, values[fd * @sizeOf(usize) ..][0..@sizeOf(usize)], value, .little);
-        flags[fd] = if (fd < 3) 0 else switch (win32.GetFileType(extras[fd - 3])) {
+        flags[fd] = if (fd < 3) 0 else switch (sys.call(win32.GetFileType, .{extras[fd - 3]})) {
             win32.file_type_pipe => runtime_open | runtime_pipe,
             win32.file_type_char => runtime_open | runtime_device,
             else => runtime_open,
@@ -666,11 +675,11 @@ const runtime_device: u8 = 0x40;
 
 /// An inheritable duplicate of one of the caller's handles, which is left as
 /// it was.
-fn inheritableCopy(original: windows.HANDLE) SpawnError!windows.HANDLE {
-    const process = windows.GetCurrentProcess();
+fn inheritableCopy(sys: door.System, original: windows.HANDLE) SpawnError!windows.HANDLE {
+    const process = sys.call(windows.GetCurrentProcess, .{});
     var made: windows.HANDLE = undefined;
-    if (win32.DuplicateHandle(process, original, process, &made, 0, .TRUE, win32.duplicate_same_access) == .FALSE)
-        return createError();
+    if (sys.call(win32.DuplicateHandle, .{ process, original, process, &made, 0, .TRUE, win32.duplicate_same_access }) == .FALSE)
+        return createError(sys);
     return made;
 }
 
@@ -679,9 +688,9 @@ fn inheritableCopy(original: windows.HANDLE) SpawnError!windows.HANDLE {
 /// The console is the one thing a child gets without the handle table: a
 /// process that shares this one's console has its console handles already, and
 /// naming one in a handle list makes `CreateProcessW` fail.
-fn isConsole(handle: windows.HANDLE) bool {
+fn isConsole(sys: door.System, handle: windows.HANDLE) bool {
     var mode: windows.DWORD = undefined;
-    return win32.GetConsoleMode(handle, &mode) != .FALSE;
+    return sys.call(win32.GetConsoleMode, .{ handle, &mode }) != .FALSE;
 }
 
 /// This process's three standard handles, as a child inheriting them gets
@@ -692,7 +701,7 @@ fn isConsole(handle: windows.HANDLE) bool {
 /// has. A stream this process does not have is `null` here, and a child cannot
 /// inherit what does not exist: that slot behaves as `Stream.close` does.
 fn inheritedHandles() [3]?windows.HANDLE {
-    const parameters = windows.peb().ProcessParameters;
+    const parameters = door.peb().ProcessParameters;
     return .{
         parameters.hStdInput,
         parameters.hStdOutput,
@@ -716,13 +725,13 @@ const PipeDirection = enum { to_child, from_child };
 /// created inheritable — there is no other way to ask — and the end this
 /// process keeps has the flag cleared again immediately, which is what stops a
 /// later, unrelated spawn from handing it to someone else.
-fn makePipe(direction: PipeDirection) SpawnError!stdio_plan.Pipe {
+fn makePipe(sys: door.System, direction: PipeDirection) SpawnError!stdio_plan.Pipe {
     if (direction == .from_child) {
-        const ends = win32.pipe.create(.{
+        const ends = sys.call(win32.pipe.create, .{.{
             .server = .{ .overlapped = true },
             .client = .{ .inherit = true, .overlapped = false },
             .inbound = true,
-        }) catch |err| switch (err) {
+        }}) catch |err| switch (err) {
             error.SystemResources => return error.SystemResources,
             error.Unexpected => return error.Unexpected,
         };
@@ -735,25 +744,25 @@ fn makePipe(direction: PipeDirection) SpawnError!stdio_plan.Pipe {
     };
     var read_end: windows.HANDLE = undefined;
     var write_end: windows.HANDLE = undefined;
-    if (win32.CreatePipe(&read_end, &write_end, &security, 0) == .FALSE) return createError();
+    if (sys.call(win32.CreatePipe, .{ &read_end, &write_end, &security, 0 }) == .FALSE) return createError(sys);
 
     const ends: stdio_plan.Pipe = switch (direction) {
         .to_child => .{ .child = read_end, .parent = write_end },
         .from_child => .{ .child = write_end, .parent = read_end },
     };
-    _ = win32.SetHandleInformation(ends.parent, win32.handle_flag_inherit, 0);
+    _ = sys.call(win32.SetHandleInformation, .{ ends.parent, win32.handle_flag_inherit, 0 });
     return ends;
 }
 
 /// The null device, opened for both directions and inheritable, so one handle
 /// can serve all three of the child's streams.
-fn openNul() SpawnError!windows.HANDLE {
+fn openNul(sys: door.System) SpawnError!windows.HANDLE {
     var security: windows.SECURITY_ATTRIBUTES = .{
         .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
         .lpSecurityDescriptor = null,
         .bInheritHandle = .TRUE,
     };
-    const handle = win32.CreateFileW(
+    const handle = sys.call(win32.CreateFileW, .{
         std.unicode.wtf8ToWtf16LeStringLiteral("NUL"),
         win32.generic_read | win32.generic_write,
         win32.file_share_read | win32.file_share_write,
@@ -761,7 +770,7 @@ fn openNul() SpawnError!windows.HANDLE {
         win32.open_existing,
         0,
         null,
-    );
+    });
     if (handle == windows.INVALID_HANDLE_VALUE) return error.NoDevice;
     return handle;
 }
@@ -777,21 +786,22 @@ fn openNul() SpawnError!windows.HANDLE {
 /// away, which is what `deinit` is for.
 const AttributeList = struct {
     raw: *win32.ProcThreadAttributeList,
+    sys: door.System,
 
-    fn init(arena: Allocator, count: u32) SpawnError!AttributeList {
+    fn init(sys: door.System, arena: Allocator, count: u32) SpawnError!AttributeList {
         var size: windows.SIZE_T = 0;
         // Documented to fail with `ERROR_INSUFFICIENT_BUFFER` and report the
         // size it wants; a success here would mean a list of no bytes.
-        _ = win32.InitializeProcThreadAttributeList(null, count, 0, &size);
+        _ = sys.call(win32.InitializeProcThreadAttributeList, .{ null, count, 0, &size });
         if (size == 0) return error.Unexpected;
 
         // Over-aligned rather than guessed at: the list holds pointers.
         const buffer = try arena.alignedAlloc(u8, .of(usize), size);
         const raw: *win32.ProcThreadAttributeList = @ptrCast(buffer.ptr);
-        if (win32.InitializeProcThreadAttributeList(raw, count, 0, &size) == .FALSE) {
-            return createError();
+        if (sys.call(win32.InitializeProcThreadAttributeList, .{ raw, count, 0, &size }) == .FALSE) {
+            return createError(sys);
         }
-        return .{ .raw = raw };
+        return .{ .raw = raw, .sys = sys };
     }
 
     /// Attaches a pseudoconsole to every process started with this list.
@@ -800,7 +810,8 @@ const AttributeList = struct {
     /// copying it for some attributes, so the `HPCON` must stay put until
     /// `CreateProcessW` has returned. It does: the `Pty` outlives the spawn.
     fn setPseudoConsole(list: *AttributeList, console: win32.Hpcon) SpawnError!void {
-        if (win32.UpdateProcThreadAttribute(
+        const sys = list.sys;
+        if (sys.call(win32.UpdateProcThreadAttribute, .{
             list.raw,
             0,
             win32.proc_thread_attribute_pseudoconsole,
@@ -808,7 +819,7 @@ const AttributeList = struct {
             @sizeOf(win32.Hpcon),
             null,
             null,
-        ) == .FALSE) return createError();
+        }) == .FALSE) return createError(sys);
     }
 
     /// Limits what the child inherits to exactly these handles.
@@ -817,9 +828,10 @@ const AttributeList = struct {
     /// copying it, so `handles` must outlive the `CreateProcessW` call. The
     /// arena it comes from does.
     fn setHandleList(list: *AttributeList, handles: []windows.HANDLE) SpawnError!void {
+        const sys = list.sys;
         // The handle array Windows reads, its size in bytes beside it.
         const bytes = std.mem.sliceAsBytes(handles);
-        if (win32.UpdateProcThreadAttribute(
+        if (sys.call(win32.UpdateProcThreadAttribute, .{
             list.raw,
             0,
             win32.proc_thread_attribute_handle_list,
@@ -827,11 +839,12 @@ const AttributeList = struct {
             bytes.len,
             null,
             null,
-        ) == .FALSE) return createError();
+        }) == .FALSE) return createError(sys);
     }
 
     fn deinit(list: *AttributeList) void {
-        win32.DeleteProcThreadAttributeList(list.raw);
+        const sys = list.sys;
+        sys.call(win32.DeleteProcThreadAttributeList, .{list.raw});
         list.* = undefined;
     }
 };
@@ -842,8 +855,8 @@ const AttributeList = struct {
 
 /// `GetLastError` as one of `SpawnError`. Every call in this file that can
 /// fail for a reason a caller might act on reports it this way.
-fn createError() SpawnError {
-    return switch (windows.GetLastError()) {
+fn createError(sys: door.System) SpawnError {
+    return switch (sys.call(windows.GetLastError, .{})) {
         .FILE_NOT_FOUND, .PATH_NOT_FOUND, .MOD_NOT_FOUND => error.FileNotFound,
         .ACCESS_DENIED => error.AccessDenied,
         .INVALID_NAME, .BAD_PATHNAME => error.FileNotFound,
@@ -854,6 +867,6 @@ fn createError() SpawnError {
         .NOT_ENOUGH_MEMORY, .OUTOFMEMORY => error.SystemResources,
         .TOO_MANY_OPEN_FILES => error.ProcessFdQuotaExceeded,
         .MAX_THRDS_REACHED => error.ResourceLimitReached,
-        else => |err| win32.unexpected(err),
+        else => |err| door.unexpectedWin32(err),
     };
 }

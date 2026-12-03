@@ -49,6 +49,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const aegis = @import("aegis");
 const Pin = @import("pin.zig").Pin;
 const posix = std.posix;
@@ -207,13 +208,13 @@ pub const Reaper = struct {
     /// An independent task observes and reaps exited adoptees every 5 ms, even
     /// if another task owns the root wait. Scheduling and procfs access can
     /// extend that interval.
-    pub fn enableSubreaper(reaper: *Reaper, gpa: std.mem.Allocator) Orphans.StartError!void {
+    pub fn enableSubreaper(reaper: *Reaper, gpa: std.mem.Allocator, io: std.Io) Orphans.StartError!void {
         if (reaper.lifetime.load(.acquire) != .ready or reaper.orphans != null)
             return error.AlreadyStarted;
         const orphans = try gpa.create(Orphans);
         errdefer gpa.destroy(orphans);
         orphans.* = .init(gpa);
-        try orphans.start();
+        try orphans.start(io);
         reaper.orphans = orphans;
     }
 
@@ -489,7 +490,7 @@ pub const Reaper = struct {
         if (is_windows) {
             const term = try reaper.child.wait(io);
             if (reaper.options.end_tree or reaper.killing.remaining(io) != null) if (reaper.child.state.job) |job| {
-                _ = win32.TerminateJobObject(job, 1);
+                _ = reaper.child.state.sys.?.call(win32.TerminateJobObject, .{ job, 1 });
             };
             return term;
         }
@@ -567,12 +568,13 @@ pub const Reaper = struct {
     /// A cancel ends the grace and is returned.
     fn endGroup(reaper: *Reaper, io: std.Io, pgid: posix.pid_t) std.Io.Cancelable!void {
         const leader = reaper.child.state.id;
+        const sys = reaper.child.state.sys.?;
         // A group holding nothing but the child is the usual case, and is the
         // one that sends nothing.
-        switch (tree.members(pgid, leader)) {
+        switch (tree.members(sys, pgid, leader)) {
             .none => return,
             .others => {
-                _ = c.kill(-pgid, .TERM);
+                _ = sys.call(c.kill, .{ -pgid, .TERM });
                 switch (try reaper.treeGrace(io, .{ .group = pgid })) {
                     .empty => return,
                     .elapsed => {},
@@ -582,16 +584,16 @@ pub const Reaper = struct {
         }
         // `kill(-pgid)` is not atomic against a `fork` inside the group, so it is
         // sent again while the group still answers, as `Child.kill` does.
-        tree.forceHeldGroup(pgid, leader);
+        tree.forceHeldGroup(sys, pgid, leader);
     }
 
     const TreeReach = union(enum) {
         group: posix.pid_t,
         contained: *const Cgroup,
 
-        fn empty(reach: TreeReach, leader: posix.pid_t) bool {
+        fn empty(reach: TreeReach, sys: door.System, leader: posix.pid_t) bool {
             return switch (reach) {
-                .group => |pgid| tree.members(pgid, leader) == .none,
+                .group => |pgid| tree.members(sys, pgid, leader) == .none,
                 .contained => |contained| contained.populated() == .none,
             };
         }
@@ -627,7 +629,7 @@ pub const Reaper = struct {
                 error.Canceled => return error.Canceled,
                 error.Timeout => {},
             } else try io.sleep(pass.duration.raw, .awake);
-            if (reach.empty(reaper.child.state.id)) return .empty;
+            if (reach.empty(reaper.child.state.sys.?, reaper.child.state.id)) return .empty;
             slice_ms = @min(slice_ms * 2, tree_slice_ms);
         }
     }
@@ -831,35 +833,36 @@ test "a kill keeps its first deadline and a force expires the same grace" {
 }
 
 test "subreaping belongs to one Reaper and restores the process attribute" {
+    const sys = door.of(std.testing.io).?;
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     const linux = std.os.linux;
     var before: c_int = 0;
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&before), 0, 0, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, door.linuxErrno(sys.call(linux.prctl, .{ @backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&before), 0, 0, 0 })));
     // The address a subreaper's child is spawned into, after init.
     var child: Child = undefined;
     var owner: Reaper = .init(&child, .{});
-    try owner.enableSubreaper(std.testing.allocator);
+    try owner.enableSubreaper(std.testing.allocator, std.testing.io);
     defer {
         owner.stop(std.testing.io) catch unreachable;
         owner.deinit(std.testing.io);
     }
-    try std.testing.expectError(error.AlreadyStarted, owner.enableSubreaper(std.testing.allocator));
+    try std.testing.expectError(error.AlreadyStarted, owner.enableSubreaper(std.testing.allocator, std.testing.io));
     var other: Reaper = .init(&child, .{});
     defer {
         other.stop(std.testing.io) catch unreachable;
         other.deinit(std.testing.io);
     }
-    try std.testing.expectError(error.AlreadyStarted, other.enableSubreaper(std.testing.allocator));
+    try std.testing.expectError(error.AlreadyStarted, other.enableSubreaper(std.testing.allocator, std.testing.io));
     var during: c_int = 0;
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&during), 0, 0, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, door.linuxErrno(sys.call(linux.prctl, .{ @backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&during), 0, 0, 0 })));
     try std.testing.expectEqual(@as(c_int, 1), during);
     try owner.stop(std.testing.io);
     try owner.stop(std.testing.io);
-    try std.testing.expectError(error.AlreadyStarted, owner.enableSubreaper(std.testing.allocator));
+    try std.testing.expectError(error.AlreadyStarted, owner.enableSubreaper(std.testing.allocator, std.testing.io));
     var after: c_int = 0;
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&after), 0, 0, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, door.linuxErrno(sys.call(linux.prctl, .{ @backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&after), 0, 0, 0 })));
     try std.testing.expectEqual(before, after);
-    try other.enableSubreaper(std.testing.allocator);
+    try other.enableSubreaper(std.testing.allocator, std.testing.io);
 }
 
 test "Reaper subreaping is unsupported off Linux" {
@@ -868,16 +871,17 @@ test "Reaper subreaping is unsupported off Linux" {
     var child: Child = undefined;
     var reaper: Reaper = .init(&child, .{});
     defer reaper.deinit(std.testing.io);
-    try std.testing.expectError(error.Unsupported, reaper.enableSubreaper(std.testing.allocator));
+    try std.testing.expectError(error.Unsupported, reaper.enableSubreaper(std.testing.allocator, std.testing.io));
 }
 
 test "a subreaper teardown retains ownership until every direct child is reaped" {
+    const sys = door.of(std.testing.io).?;
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     // The address a subreaper's child is spawned into, after init.
     var child: Child = undefined;
     var owner: Reaper = .init(&child, .{});
-    try owner.enableSubreaper(std.testing.allocator);
+    try owner.enableSubreaper(std.testing.allocator, std.testing.io);
     defer {
         owner.stop(io) catch unreachable;
         owner.deinit(io);
@@ -891,6 +895,6 @@ test "a subreaper teardown retains ownership until every direct child is reaped"
     try std.testing.expectError(error.DirectChildrenRemain, owner.stop(io));
     var during: c_int = 0;
     const linux = std.os.linux;
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&during), 0, 0, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, door.linuxErrno(sys.call(linux.prctl, .{ @backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&during), 0, 0, 0 })));
     try std.testing.expectEqual(@as(c_int, 1), during);
 }

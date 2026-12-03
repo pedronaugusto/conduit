@@ -6,9 +6,13 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "seam", .patterns = &.{
         "src/seam.zig",
     } },
-    .{ .name = "Windows calls", .patterns = &.{
+    .{ .name = "system bindings", .patterns = &.{
         "src/win32.zig",
         "src/win_pipe.zig",
+        "src/libc.zig",
+    } },
+    .{ .name = "the door", .patterns = &.{
+        "src/door.zig",
     } },
     .{ .name = "primitives", .patterns = &.{
         "src/orphans/**",
@@ -83,7 +87,9 @@ pub const entries: []const []const u8 = &.{};
 pub const modules: []const gantry.NamedModule = &.{
     .{ .name = "conduit.tty", .path = "src/tty.zig" },
     .{ .name = "seam", .path = "src/seam.zig" },
+    .{ .name = "door", .path = "src/door.zig" },
     .{ .name = "win32", .path = "src/win32.zig" },
+    .{ .name = "libc", .path = "src/libc.zig" },
     .{ .name = "conduit.testing", .path = "src/testing.zig" },
 };
 pub const references: []const gantry.rules.ReferenceRule = &.{
@@ -101,6 +107,7 @@ pub const references: []const gantry.rules.ReferenceRule = &.{
 
 pub const required = [_][]const u8{
     "src/seam.zig",
+    "src/door.zig",
     "src/child/simulated.zig",
     "src/orphans/adoption_record.zig",
     "src/child/command_line.zig",
@@ -119,6 +126,7 @@ pub const required = [_][]const u8{
     "src/exit.zig",
     "src/win32.zig",
     "src/win_pipe.zig",
+    "src/libc.zig",
     "src/pty.zig",
     "src/expect.zig",
     "src/child/contract.zig",
@@ -148,16 +156,51 @@ pub const required = [_][]const u8{
 /// Tokens only their owners may spell: Windows declarations, the terminal's
 /// modes, pseudoterminals, exec and cgroups each have their files.
 pub const owned: []const gantry.rules.TokenRule = &.{
-    .{ .name = "windows declarations", .kind = .string, .tokens = &.{"kernel32"}, .owners = &.{ "src/win32.zig", "src/console.zig", "src/testing/process.zig", "src/testing/input_process.zig" } },
+    .{ .name = "system library declarations", .kind = .string, .tokens = &.{ "kernel32", "ntdll", "c" }, .owners = &.{ "src/win32.zig", "src/libc.zig", "src/testing/process.zig", "src/testing/input_process.zig", "src/*_test.zig", "src/**/*_test.zig" } },
     .{ .name = "terminal mode owner", .tokens = &.{ "tcgetattr", "tcsetattr" }, .owners = &.{ "src/tty.zig", "src/pty.zig" } },
-    .{ .name = "pseudoterminal owner", .tokens = &.{"posix_openpt"}, .owners = &.{"src/pty.zig"} },
+    .{ .name = "pseudoterminal owner", .tokens = &.{"posix_openpt"}, .owners = &.{ "src/pty.zig", "src/libc.zig" } },
     .{ .name = "pseudoterminal owner", .tokens = &.{"CreatePseudoConsole"}, .owners = &.{ "src/pty.zig", "src/win32.zig" } },
     .{ .name = "exec owner", .tokens = &.{"execve"}, .owners = &.{"src/child/posix.zig"} },
-    .{ .name = "exec owner", .tokens = &.{"posix_spawn"}, .owners = &.{ "src/child/posix.zig", "src/child/posix/spawn.zig" } },
+    .{ .name = "exec owner", .tokens = &.{"posix_spawn"}, .owners = &.{ "src/child/posix.zig", "src/child/posix/spawn.zig", "src/libc.zig" } },
     .{ .name = "cgroup owner", .kind = .string, .tokens = &.{"/sys/fs/cgroup*"}, .owners = &.{"src/cgroup.zig"} },
     // A test double is a shakedown `Clock`, `FaultIo` or `Layer`, never a
     // copied `Io` vtable with a slot replaced: such a copy keeps its state in
     // globals and cannot be stacked. The seam reads the slot its layer
     // replaces, as airlock's does.
     .{ .name = "test doubles on shakedown", .tokens = &.{ "vtable", "VTable" }, .owners = &.{"src/seam.zig"} },
+    // conduit reaches the system through one door, `src/door.zig`, which
+    // gives leave for a raw call only under an `Io` with no route: a call of
+    // a system binding's function is spelled there, in the bindings, and in
+    // the tests that check what conduit did on the system, nowhere else. A
+    // type or a constant of the bindings runs nothing and is spelled anywhere.
+    .{
+        .name = "raw calls through the door",
+        .sequences = &.{
+            &.{ "c", ".", "*", "(" },
+            &.{ "posix", ".", "*", "(" },
+            &.{ "linux", ".", "*", "(" },
+            &.{ "windows", ".", "*", "(" },
+            &.{ "system", ".", "*", "(" },
+            &.{ "ntdll", ".", "*", "(" },
+            &.{ "kernel32", ".", "*", "(" },
+            &.{ "win32", ".", "*", "(" },
+            &.{ "libc", ".", "*", "(" },
+            &.{ "win32", ".", "pipe", ".", "*", "(" },
+        },
+        .owners = &.{
+            "src/door.zig",
+            "src/libc.zig",
+            "src/win32.zig",
+            "src/win_pipe.zig",
+            "src/*_test.zig",
+            "src/**/*_test.zig",
+            "src/testing.zig",
+            "src/testing/**",
+        },
+    },
+    // A binding is declared in the bindings, so the door is the one way to
+    // call it: an `extern` function names its library (a string the rule
+    // above owns) or none.
+    .{ .name = "extern functions in the bindings", .sequences = &.{&.{ "extern", "fn" }}, .owners = &.{ "src/win32.zig", "src/libc.zig", "src/testing/process.zig", "src/testing/input_process.zig", "src/*_test.zig", "src/**/*_test.zig" } },
+    .{ .name = "the system door's key", .tokens = &.{"door_key"}, .owners = &.{"src/door.zig"} },
 };

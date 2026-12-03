@@ -41,7 +41,7 @@ test "readAvailable reads on past an interrupted read of nothing, which is not t
     const testing = std.testing;
     const io = testing.io;
     const readAvailable = @import("handles.zig").readAvailable;
-    const fds = try pipe(.{});
+    const fds = try pipe(std.testing.io, .{});
     var ends: [2]held.OwnedFile = .{ held.own(fds[0]), held.own(fds[1]) };
     defer ends[0].deinit(io);
     defer ends[1].deinit(io);
@@ -64,7 +64,7 @@ test "readAvailable reads what a pipe holds and returns rather than wait for the
         if (win32.CreatePipe(&read_end, &write_end, null, 0) == .FALSE) return error.PipeFailed;
         break :ends .{ held.own(read_end), held.own(write_end) };
     } else ends: {
-        const fds = try pipe(.{});
+        const fds = try pipe(std.testing.io, .{});
         break :ends .{ held.own(fds[0]), held.own(fds[1]) };
     };
     defer ends[0].deinit(io);

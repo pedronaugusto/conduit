@@ -291,10 +291,10 @@ fn captured(io: std.Io) !void {
     const pid = child.processId().?;
     // Holding a process by its start is Linux's, Darwin's and 64-bit
     // FreeBSD's; elsewhere conduit answers `Unsupported`.
-    const since = (conduit.startTime(pid) catch |err| switch (err) {
+    const since = (conduit.startTime(std.testing.io, pid) catch |err| switch (err) {
         error.Unsupported => return error.SkipZigTest,
     }) orelse return error.SkipZigTest;
-    var held = (conduit.captureStarted(pid, since) catch |err| switch (err) {
+    var held = (conduit.captureStarted(std.testing.io, pid, since) catch |err| switch (err) {
         error.Unsupported => return error.SkipZigTest,
     }) orelse return error.SkipZigTest;
     defer held.deinit();

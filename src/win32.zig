@@ -456,6 +456,11 @@ pub const enable_wrap_at_eol_output: windows.DWORD = 0x0002;
 pub const enable_virtual_terminal_processing: windows.DWORD = 0x0004;
 pub const disable_newline_auto_return: windows.DWORD = 0x0008;
 
+/// `buffer` is `capacity` `INPUT_RECORD`s (`console.InputRecord`), 20 bytes
+/// each.
+pub extern "kernel32" fn PeekConsoleInputW(handle: windows.HANDLE, buffer: *anyopaque, capacity: windows.DWORD, read_count: *windows.DWORD) callconv(.winapi) windows.BOOL;
+pub extern "kernel32" fn ReadConsoleInputW(handle: windows.HANDLE, buffer: *anyopaque, capacity: windows.DWORD, read_count: *windows.DWORD) callconv(.winapi) windows.BOOL;
+
 pub extern "kernel32" fn GetConsoleMode(
     hConsoleHandle: windows.HANDLE,
     lpMode: *windows.DWORD,

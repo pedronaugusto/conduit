@@ -2,11 +2,19 @@
 //! supports.
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const posix = std.posix;
 const Id = @import("child/contract.zig").Id;
 
 const is_windows = builtin.target.os.tag == .windows;
 const win32 = @import("win32");
+
+/// What `processExists` can meet.
+pub const Error = error{
+    /// The `Io` is `conduit.testing`'s, a simulation, whose processes are
+    /// none of the system's.
+    Unsupported,
+};
 
 /// Whether a process has the id `pid` now: `true`, `false`, or `null` where
 /// the system will not say.
@@ -23,10 +31,11 @@ const win32 = @import("win32");
 /// true only until the next process takes it. On Linux and Darwin, write
 /// `startTime` down with the id and compare it later to tell the process from
 /// a successor.
-pub fn processExists(pid: Id) ?bool {
-    if (comptime is_windows) return existsWindows(pid);
+pub fn processExists(io: std.Io, pid: Id) Error!?bool {
+    const sys = door.of(io) orelse return error.Unsupported;
+    if (comptime is_windows) return existsWindows(sys, pid);
     if (pid <= 0) return false;
-    return switch (posix.errno(std.c.kill(pid, @fromBackingInt(@intCast(0))))) {
+    return switch (door.errno(sys.call(std.c.kill, .{ pid, @fromBackingInt(@intCast(0)) }))) {
         .SUCCESS => true,
         // There, and someone else's.
         .PERM => true,
@@ -35,16 +44,16 @@ pub fn processExists(pid: Id) ?bool {
     };
 }
 
-fn existsWindows(pid: Id) ?bool {
+fn existsWindows(sys: door.System, pid: Id) ?bool {
     const windows = std.os.windows;
-    const handle = win32.OpenProcess(win32.process_query_limited_information, .FALSE, pid) orelse
-        return switch (windows.GetLastError()) {
+    const handle = sys.call(win32.OpenProcess, .{ win32.process_query_limited_information, .FALSE, pid }) orelse
+        return switch (sys.call(windows.GetLastError, .{})) {
             // There, and not to be opened by this process.
             .ACCESS_DENIED => true,
             // No process has the id.
             .INVALID_PARAMETER => false,
             else => null,
         };
-    windows.CloseHandle(handle);
+    sys.call(windows.CloseHandle, .{handle});
     return true;
 }

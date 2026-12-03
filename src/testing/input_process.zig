@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
 /// variable's value and the line, then closes its end.
 fn channel(init: std.process.Init, variable: []const u8) !void {
     const value = init.environ_map.get(variable) orelse return error.FixtureNoChannel;
-    var end = (try tty.Channel.inherited(init.environ_map, variable)).?;
+    var end = (try tty.Channel.inherited(init.io, init.environ_map, variable)).?;
     defer end.deinit(init.io);
     var line: [256]u8 = undefined;
     var got: usize = 0;

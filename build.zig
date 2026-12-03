@@ -44,6 +44,36 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // The C library calls `std.c` does not declare, likewise.
+    const libc = b.createModule(.{
+        .root_source_file = b.path("src/libc.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // The seam in front of the process calls conduit makes past `std.Io`: a
+    // module of its own that only the door, conduit and `conduit.testing`
+    // import, so neither package module exports it.
+    const seam = b.createModule(.{
+        .root_source_file = b.path("src/seam.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "aegis", .module = aegis_module }},
+    });
+
+    // The one door to the system, which asks the seam before any system
+    // call: a module of its own that both modules make their calls through
+    // and neither exports.
+    const door = b.createModule(.{
+        .root_source_file = b.path("src/door.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "aegis", .module = aegis_module },
+            .{ .name = "seam", .module = seam },
+            .{ .name = "win32", .module = win32 },
+        },
+    });
 
     const tty_module = b.addModule("conduit.tty", .{
         .root_source_file = b.path("src/tty.zig"),
@@ -57,17 +87,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "aegis", .module = aegis_module },
             .{ .name = "reactor", .module = reactor },
             .{ .name = "win32", .module = win32 },
+            .{ .name = "door", .module = door },
+            .{ .name = "libc", .module = libc },
+            .{ .name = "seam", .module = seam },
         },
-    });
-
-    // The seam in front of the process calls conduit makes past `std.Io`: a
-    // module of its own that only conduit and `conduit.testing` import, so
-    // neither exports it.
-    const seam = b.createModule(.{
-        .root_source_file = b.path("src/seam.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "aegis", .module = aegis_module }},
     });
 
     const module = b.addModule("conduit", .{
@@ -81,6 +104,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "conduit.tty", .module = tty_module },
             .{ .name = "seam", .module = seam },
             .{ .name = "win32", .module = win32 },
+            .{ .name = "door", .module = door },
+            .{ .name = "libc", .module = libc },
         },
     });
     module.addOptions("conduit_options", conduit_options);
@@ -138,6 +163,8 @@ pub fn dev(b: *std.Build, tools: type) void {
             .{ .name = "conduit.tty", .module = tty_module },
             .{ .name = "seam", .module = module.import_table.get("seam").? },
             .{ .name = "win32", .module = module.import_table.get("win32").? },
+            .{ .name = "door", .module = module.import_table.get("door").? },
+            .{ .name = "libc", .module = module.import_table.get("libc").? },
             .{ .name = "conduit_options", .module = forkSpawnOptions(b, fork_spawn).createModule() },
         },
     });

@@ -67,6 +67,7 @@ test {
     _ = @import("lineage_test.zig");
     _ = @import("expect_test.zig");
     _ = @import("simulated_test.zig");
+    _ = @import("seam_test.zig");
 }
 
 test "the process's own terminal opens as a terminal, or says there is none" {
@@ -77,8 +78,8 @@ test "the process's own terminal opens as a terminal, or says there is none" {
         else => return err,
     };
     defer own.close(io);
-    try std.testing.expect(tty.isTty(own.input().handle));
-    try std.testing.expect(tty.isTty(own.output().handle));
+    try std.testing.expect(tty.isTty(io, own.input().handle));
+    try std.testing.expect(tty.isTty(io, own.output().handle));
     if (!is_windows) try std.testing.expectEqual(own.input().handle, own.output().handle);
 }
 

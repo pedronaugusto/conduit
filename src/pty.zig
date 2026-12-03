@@ -31,6 +31,8 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
+const libc = @import("libc");
 const aegis = @import("aegis");
 const posix = std.posix;
 const c = std.c;
@@ -61,6 +63,9 @@ pub const Pty = struct {
     simulated_slave: ?Handle = null,
     /// Private: whether the pair is a simulation's.
     simulated: bool = false,
+    /// Private: the leave a pair of the system's was opened under, for the
+    /// calls made on it; null for a simulation's.
+    sys: ?door.System = null,
 
     /// Borrows the reading handle, or null after the master closes.
     pub fn readHandle(pty: Pty) ?Handle {
@@ -187,9 +192,9 @@ pub const Pty = struct {
     /// slave on the child's standard streams with `dup2`, which clears the flag on
     /// the copies, so the child it *is* for still gets its terminal.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, options: OpenOptions) OpenError!Pty {
-        if (seam.routeOf(io)) |route| return openSimulated(route, options);
-        if (is_windows) return openWindows(gpa, options);
-        return openPosix(options);
+        const sys = door.of(io) orelse return openSimulated(seam.routeOf(io) orelse unreachable, options); // unreachable: `door.of` is null only under a route
+        if (is_windows) return openWindows(gpa, sys, options);
+        return openPosix(io, sys, options);
     }
 
     /// A pair the route makes: the master one handle, read and written, and
@@ -257,14 +262,15 @@ pub const Pty = struct {
             var accepted = try geometry.size.acquire(io);
             defer accepted.deinit(io);
             const slave = pty.slave orelse return error.Unexpected;
-            if (win32.ResizePseudoConsole(slave, new_size.toCoord()) != win32.ok) {
+            const sys = pty.sys orelse return error.Unexpected;
+            if (sys.call(win32.ResizePseudoConsole, .{ slave, new_size.toCoord() }) != win32.ok) {
                 return error.Unexpected;
             }
             accepted.value().* = new_size;
             return;
         }
         const read = pty.read orelse return error.Unexpected;
-        return tty.setWinSize(read, new_size);
+        return tty.setWinSize(io, read, new_size);
     }
 
     pub const SizeError = ResizeError;
@@ -292,7 +298,7 @@ pub const Pty = struct {
             return accepted.value().*;
         }
         const read = pty.read orelse return error.Unexpected;
-        return tty.winSize(read);
+        return tty.winSize(io, read);
     }
 
     /// Both master ends, lent: the `Pty` closes them (`close`, `closeMaster`).
@@ -438,7 +444,7 @@ pub const Pty = struct {
         const slave = pty.slave orelse return;
         pty.slave = null;
         if (is_windows) {
-            win32.ClosePseudoConsole(slave);
+            if (pty.sys) |sys| sys.call(win32.ClosePseudoConsole, .{slave});
             return;
         }
         held.close(io, slave);
@@ -506,35 +512,35 @@ pub const Pty = struct {
     // POSIX.
     //======================================================================
 
-    fn openPosix(options: OpenOptions) OpenError!Pty {
-        const master_fd = try openMaster();
+    fn openPosix(io: std.Io, sys: door.System, options: OpenOptions) OpenError!Pty {
+        const master_fd = try openMaster(sys);
         // Raw closes: `open` has no `std.Io` to hand, because nothing it does is
         // an operation `std.Io` abstracts.
-        errdefer _ = c.close(master_fd);
+        errdefer _ = sys.call(c.close, .{master_fd});
 
         // `grantpt` fixes the ownership and mode of the slave device and
         // `unlockpt` clears the lock that keeps it unopenable until then. Both are
         // required before the slave path may be opened, and both are no-ops on
         // systems that do not need them.
-        if (grantpt(master_fd) != 0) return openErrno();
-        if (unlockpt(master_fd) != 0) return openErrno();
+        if (sys.call(libc.grantpt, .{master_fd}) != 0) return openErrno();
+        if (sys.call(libc.unlockpt, .{master_fd}) != 0) return openErrno();
 
         var name_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const name = switch (slaveName(master_fd, &name_buffer)) {
+        const name = switch (slaveName(sys, master_fd, &name_buffer)) {
             .name => |name| name,
             .failed => |err| return openError(err),
         };
 
         // NOCTTY: opening the slave here must not make it this process's
         // controlling terminal. The child asks for that explicitly, after `setsid`.
-        const slave_fd = c.open(name, .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true });
+        const slave_fd = sys.callVariadic(c.open, .{ name, std.c.O{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true } });
         if (slave_fd < 0) return openErrno();
-        errdefer _ = c.close(slave_fd);
+        errdefer _ = sys.call(c.close, .{slave_fd});
 
         // The descriptor is a pseudo-terminal master, opened two calls ago, so the
         // only failure this can report is one no caller could tell apart from the
         // open itself failing.
-        tty.setWinSize(master_fd, options.size()) catch return error.Unexpected;
+        tty.setWinSize(io, master_fd, options.size()) catch return error.Unexpected;
 
         return .{
             .read = master_fd,
@@ -542,6 +548,7 @@ pub const Pty = struct {
             .slave = slave_fd,
             .geometry = {},
             .console = {},
+            .sys = sys,
         };
     }
 
@@ -559,31 +566,31 @@ pub const Pty = struct {
     /// inside `ForkGap` where this system has one, with the window between the
     /// two that `ForkGap` documents. The slave has no such window anywhere:
     /// `open` takes the flag.
-    fn openMaster() OpenError!posix.fd_t {
-        const fd = posix_openpt(.{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true });
+    fn openMaster(sys: door.System) OpenError!posix.fd_t {
+        const fd = sys.call(libc.posix_openpt, .{.{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }});
         if (fd >= 0) return fd;
-        if (c.errno(@as(c_int, -1)) != .INVAL) return openErrno();
+        if (door.cErrno(@as(c_int, -1)) != .INVAL) return openErrno();
 
-        return tty.ForkGap.hold(openMasterMarked, .{});
+        return tty.ForkGap.hold(openMasterMarked, .{sys});
     }
 
-    fn openMasterMarked() OpenError!posix.fd_t {
-        const plain_fd = posix_openpt(.{ .ACCMODE = .RDWR, .NOCTTY = true });
+    fn openMasterMarked(sys: door.System) OpenError!posix.fd_t {
+        const plain_fd = sys.call(libc.posix_openpt, .{.{ .ACCMODE = .RDWR, .NOCTTY = true }});
         if (plain_fd < 0) return openErrno();
-        handles.setCloseOnExec(plain_fd);
+        handles.setCloseOnExec(sys, plain_fd);
         return plain_fd;
     }
 
     /// The slave's path, or why there is none.
     const SlaveName = union(enum) { name: [:0]const u8, failed: posix.E };
 
-    fn slaveName(master_fd: posix.fd_t, buffer: []u8) SlaveName {
+    fn slaveName(sys: door.System, master_fd: posix.fd_t, buffer: []u8) SlaveName {
         // `ptsname_r` does not agree with itself across libcs: glibc and musl
         // return the error number, and musl leaves `errno` as it was; Darwin
         // returns -1 and sets `errno`.
-        const rc = ptsname_r(master_fd, buffer.ptr, buffer.len);
+        const rc = sys.call(libc.ptsname_r, .{ master_fd, buffer.ptr, buffer.len });
         if (rc > 0) return .{ .failed = @fromBackingInt(@intCast(rc)) };
-        if (rc < 0) return .{ .failed = c.errno(rc) };
+        if (rc < 0) return .{ .failed = door.cErrno(rc) };
         const len = std.mem.findScalar(u8, buffer, 0) orelse return .{ .failed = .NAMETOOLONG };
         return .{ .name = buffer[0..len :0] };
     }
@@ -591,7 +598,7 @@ pub const Pty = struct {
     /// The current `errno`, as one of `OpenError`. Everything else `openPosix`
     /// calls reports failure there.
     fn openErrno() OpenError {
-        return openError(c.errno(@as(c_int, -1)));
+        return openError(door.cErrno(@as(c_int, -1)));
     }
 
     fn openError(number: posix.E) OpenError {
@@ -601,16 +608,9 @@ pub const Pty = struct {
             .AGAIN, .NOSPC, .NXIO => error.NoDevice,
             .ACCES, .PERM => error.PermissionDenied,
             .NOMEM => error.SystemResources,
-            else => |err| posix.unexpectedErrno(err),
+            else => |err| door.unexpectedErrno(err),
         };
     }
-
-    // These four are the POSIX 98 pseudo-terminal interface. None of them is
-    // declared in `std.c`.
-    extern "c" fn posix_openpt(oflag: c.O) posix.fd_t;
-    extern "c" fn grantpt(fd: posix.fd_t) c_int;
-    extern "c" fn unlockpt(fd: posix.fd_t) c_int;
-    extern "c" fn ptsname_r(fd: posix.fd_t, buf: [*]u8, buflen: usize) c_int;
 
     //======================================================================
     // Windows.
@@ -625,7 +625,7 @@ pub const Pty = struct {
     /// enough for a repaint of a window far larger than anyone runs.
     const pipe_bytes: windows.DWORD = 256 * 1024;
 
-    fn openWindows(gpa: std.mem.Allocator, options: OpenOptions) OpenError!Pty {
+    fn openWindows(gpa: std.mem.Allocator, sys: door.System, options: OpenOptions) OpenError!Pty {
         const remembered = try gpa.create(Geometry);
         errdefer gpa.destroy(remembered);
         remembered.* = .{ .size = .init(options.size()), .gpa = gpa };
@@ -638,27 +638,27 @@ pub const Pty = struct {
         // than through an inherited handle.
         var input_read: windows.HANDLE = undefined;
         var input_write: windows.HANDLE = undefined;
-        if (win32.CreatePipe(&input_read, &input_write, null, pipe_bytes) == .FALSE) return lastError();
-        errdefer windows.CloseHandle(input_write);
-        errdefer windows.CloseHandle(input_read);
+        if (sys.call(win32.CreatePipe, .{ &input_read, &input_write, null, pipe_bytes }) == .FALSE) return lastError(sys);
+        errdefer sys.call(windows.CloseHandle, .{input_write});
+        errdefer sys.call(windows.CloseHandle, .{input_read});
 
         // The end this program reads is for overlapped reads, so a wait for
         // the console's output can stand beside a wait for the child's exit on
         // one task (`Child.output`); the console's end is for synchronous
         // writes, as `CreatePipe` would make it.
-        const output = win32.pipe.create(.{
+        const output = sys.call(win32.pipe.create, .{.{
             .server = .{ .overlapped = true },
             .client = .{ .overlapped = false },
             .inbound = true,
             .quota = pipe_bytes,
-        }) catch |err| switch (err) {
+        }}) catch |err| switch (err) {
             error.SystemResources => return error.SystemResources,
             error.Unexpected => return error.Unexpected,
         };
         const output_read = output[0];
         const output_write = output[1];
-        errdefer windows.CloseHandle(output_write);
-        errdefer windows.CloseHandle(output_read);
+        errdefer sys.call(windows.CloseHandle, .{output_write});
+        errdefer sys.call(windows.CloseHandle, .{output_read});
 
         const geometry = options.size();
         var console: win32.Hpcon = undefined;
@@ -670,13 +670,13 @@ pub const Pty = struct {
         // that is what every version of this package before this one asked for.
         var granted = options.console;
         while (true) {
-            switch (win32.CreatePseudoConsole(
+            switch (sys.call(win32.CreatePseudoConsole, .{
                 geometry.toCoord(),
                 input_read,
                 output_write,
                 consoleFlags(granted),
                 &console,
-            )) {
+            })) {
                 win32.ok => break,
                 // `E_INVALIDARG`: one of the flags. Which one is not said, so they
                 // go one at a time, newest first.
@@ -700,8 +700,8 @@ pub const Pty = struct {
         // The console duplicated both of its ends, so this program's copies of
         // them are now only a way to keep the pipes from ever reporting end of
         // file.
-        windows.CloseHandle(input_read);
-        windows.CloseHandle(output_write);
+        sys.call(windows.CloseHandle, .{input_read});
+        sys.call(windows.CloseHandle, .{output_write});
 
         return .{
             .read = output_read,
@@ -709,6 +709,7 @@ pub const Pty = struct {
             .slave = console,
             .geometry = remembered,
             .console = granted,
+            .sys = sys,
         };
     }
 
@@ -720,12 +721,12 @@ pub const Pty = struct {
         return flags;
     }
 
-    fn lastError() OpenError {
-        return switch (windows.GetLastError()) {
+    fn lastError(sys: door.System) OpenError {
+        return switch (sys.call(windows.GetLastError, .{})) {
             .TOO_MANY_OPEN_FILES => error.ProcessFdQuotaExceeded,
             .NOT_ENOUGH_MEMORY, .OUTOFMEMORY => error.SystemResources,
             .ACCESS_DENIED => error.PermissionDenied,
-            else => |err| win32.unexpected(err),
+            else => |err| door.unexpectedWin32(err),
         };
     }
 
@@ -736,14 +737,15 @@ pub const Pty = struct {
     const testing = std.testing;
 
     test "a slave name that does not fit says so, wherever the C library put the error" {
+        const sys = door.of(std.testing.io).?;
         if (is_windows) return error.SkipZigTest;
-        const master_fd = try openMaster();
-        defer _ = c.close(master_fd);
+        const master_fd = try openMaster(sys);
+        defer _ = sys.call(c.close, .{master_fd});
         // Nothing left over in `errno` to be mistaken for the answer.
-        c._errno().* = 0;
+        door.cErrnoLocation().* = 0;
         // Shorter than any slave's path: `/dev/pts/0`, `/dev/ttys000`.
         var small: [4]u8 = undefined;
-        switch (slaveName(master_fd, &small)) {
+        switch (slaveName(sys, master_fd, &small)) {
             .name => return error.TestNameFitWhereItCannot,
             .failed => |err| try testing.expectEqual(posix.E.RANGE, err),
         }
@@ -792,10 +794,10 @@ pub const Pty = struct {
         var pty = try Pty.open(std.testing.allocator, std.testing.io, .{ .rows = 30, .cols = 100 });
         defer pty.close(io);
 
-        try testing.expect(tty.isTty(pty.read.?));
-        try testing.expect(tty.isTty(pty.slave.?));
+        try testing.expect(tty.isTty(std.testing.io, pty.read.?));
+        try testing.expect(tty.isTty(std.testing.io, pty.slave.?));
         // The size belongs to the terminal, so the slave reports the same one.
-        try testing.expectEqual(try pty.size(std.testing.io), try tty.winSize(pty.slave.?));
+        try testing.expectEqual(try pty.size(std.testing.io), try tty.winSize(std.testing.io, pty.slave.?));
 
         try pty.resize(std.testing.io, .{ .rows = 40, .cols = 132, .x_pixel = 1320, .y_pixel = 800 });
         try testing.expectEqual(Size{
@@ -803,7 +805,7 @@ pub const Pty = struct {
             .cols = 132,
             .x_pixel = 1320,
             .y_pixel = 800,
-        }, try tty.winSize(pty.slave.?));
+        }, try tty.winSize(std.testing.io, pty.slave.?));
     }
 
     test "a pair opened with a pixel size reports it at both ends" {
@@ -816,7 +818,7 @@ pub const Pty = struct {
         defer pty.close(io);
         const want: Size = .{ .rows = 38, .cols = 118, .x_pixel = 1062, .y_pixel = 760 };
         try testing.expectEqual(want, try pty.size(std.testing.io));
-        try testing.expectEqual(want, try tty.winSize(pty.slave.?));
+        try testing.expectEqual(want, try tty.winSize(std.testing.io, pty.slave.?));
     }
 
     test "the terminal end of a POSIX pair has a name under /dev" {
@@ -826,7 +828,7 @@ pub const Pty = struct {
         defer pty.close(io);
 
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const name = try tty.ttyName(pty.slave.?, &buffer);
+        const name = try tty.ttyName(std.testing.io, pty.slave.?, &buffer);
         try testing.expect(std.mem.startsWith(u8, name, "/dev/"));
     }
 
@@ -838,19 +840,19 @@ pub const Pty = struct {
 
         // `rawMode` answers what the attributes were when it was called, so
         // calling it again, and restoring what that answered, reads them.
-        const saved = try tty.rawMode(pty.slave.?);
+        const saved = try tty.rawMode(std.testing.io, pty.slave.?);
         const before = saved.termios;
         try testing.expect(before.lflag.ECHO);
 
-        const again = try tty.rawMode(pty.slave.?);
+        const again = try tty.rawMode(std.testing.io, pty.slave.?);
         const during = again.termios;
         try testing.expect(!during.lflag.ECHO);
         try testing.expect(!during.lflag.ICANON);
         try testing.expect(!during.oflag.OPOST);
 
-        try tty.restore(pty.slave.?, saved);
-        const restored = try tty.rawMode(pty.slave.?);
-        try tty.restore(pty.slave.?, restored);
+        try tty.restore(std.testing.io, pty.slave.?, saved);
+        const restored = try tty.rawMode(std.testing.io, pty.slave.?);
+        try tty.restore(std.testing.io, pty.slave.?, restored);
         var after = restored.termios;
         // A BSD kernel marks input for retyping whenever canonical mode comes
         // back without a flush that waits on the output, which `restore` never
@@ -863,6 +865,7 @@ pub const Pty = struct {
     }
 
     test "both ends of a POSIX pair are close-on-exec" {
+        const sys = door.of(std.testing.io).?;
         // The claim is about what an unrelated child does *not* inherit. A pair
         // held open while some other program is started must not reach it: a
         // grandchild holding the slave keeps the terminal open, and a read of the
@@ -874,8 +877,8 @@ pub const Pty = struct {
         defer pty.close(io);
 
         const cloexec: c_int = c.FD_CLOEXEC;
-        try testing.expectEqual(cloexec, c.fcntl(pty.read.?, c.F.GETFD, @as(c_int, 0)) & cloexec);
-        try testing.expectEqual(cloexec, c.fcntl(pty.slave.?, c.F.GETFD, @as(c_int, 0)) & cloexec);
+        try testing.expectEqual(cloexec, sys.callVariadic(c.fcntl, .{ pty.read.?, c.F.GETFD, @as(c_int, 0) }) & cloexec);
+        try testing.expectEqual(cloexec, sys.callVariadic(c.fcntl, .{ pty.slave.?, c.F.GETFD, @as(c_int, 0) }) & cloexec);
     }
 
     test "a pseudoconsole is opened with the console options this system will take" {
@@ -909,6 +912,7 @@ pub const Pty = struct {
     }
 
     test "restoring a terminal nobody reads does not wait for its output" {
+        const sys = door.of(std.testing.io).?;
         // Output written to the terminal end with nothing reading the other,
         // more than the pair holds: a restore that waited for it to drain, as
         // TCSAFLUSH does, would never return.
@@ -916,21 +920,21 @@ pub const Pty = struct {
         const io = testing.io;
         var pty = try Pty.open(std.testing.allocator, std.testing.io, .{});
         defer pty.close(io);
-        const saved = try tty.rawMode(pty.slave.?);
+        const saved = try tty.rawMode(std.testing.io, pty.slave.?);
         // Not blocking, so filling the pair cannot hang the test either.
-        const flags = posix.system.fcntl(pty.slave.?, posix.F.GETFL, @as(usize, 0));
+        const flags = sys.callVariadic(posix.system.fcntl, .{ pty.slave.?, posix.F.GETFL, @as(usize, 0) });
         try testing.expect(flags >= 0);
         const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
-        try testing.expectEqual(@as(@TypeOf(flags), 0), posix.system.fcntl(pty.slave.?, posix.F.SETFL, @as(usize, @intCast(flags)) | nonblock));
+        try testing.expectEqual(@as(@TypeOf(flags), 0), sys.callVariadic(posix.system.fcntl, .{ pty.slave.?, posix.F.SETFL, @as(usize, @intCast(flags)) | nonblock }));
         const chunk: [4096]u8 = @splat('x');
         var written: usize = 0;
         while (written < 1 << 20) {
-            const rc = posix.system.write(pty.slave.?, &chunk, chunk.len);
-            if (posix.errno(rc) != .SUCCESS) break;
+            const rc = sys.call(posix.system.write, .{ pty.slave.?, &chunk, chunk.len });
+            if (door.errno(rc) != .SUCCESS) break;
             written += @intCast(rc);
         }
         try testing.expect(written > 0);
-        try tty.restore(pty.slave.?, saved);
+        try tty.restore(std.testing.io, pty.slave.?, saved);
     }
 
     test "size borrows the pair instead of copying its mutable Windows geometry" {
@@ -993,7 +997,7 @@ pub const Pty = struct {
 pub fn placeMasterForTest(pty: *Pty, descriptor: posix.fd_t) void {
     if (!builtin.is_test) @compileError("test-only descriptor placement");
     const state = pty;
-    _ = c.close(state.read.?);
+    _ = state.sys.?.call(c.close, .{state.read.?});
     state.read = descriptor;
     state.write = descriptor;
 }

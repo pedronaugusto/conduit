@@ -90,7 +90,7 @@ fn spawnWait(x: *Context, units: u64) !void {
 fn start(x: *Context, children: usize) !void {
     x.orphans = .init(x.gpa());
     errdefer x.orphans.deinit();
-    try x.orphans.start();
+    try x.orphans.start(x.io());
     errdefer x.orphans.stop(x.io()) catch {};
     x.live = 0;
     errdefer end(x);

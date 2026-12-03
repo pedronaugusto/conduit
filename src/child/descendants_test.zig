@@ -40,10 +40,10 @@ const Process = if (windows) struct {
         // Holding a process by its start is Linux's, Darwin's and 64-bit
         // FreeBSD's; elsewhere conduit answers `Unsupported`, and there is
         // nothing to test.
-        const since = (tree.startTime(id) catch |err| switch (err) {
+        const since = (tree.startTime(std.testing.io, id) catch |err| switch (err) {
             error.Unsupported => return error.SkipZigTest,
         }) orelse return error.TestDaemonNotFound;
-        const held = (tree.captureStarted(id, since) catch |err| switch (err) {
+        const held = (tree.captureStarted(std.testing.io, id, since) catch |err| switch (err) {
             error.Unsupported => return error.SkipZigTest,
         }) orelse return error.TestDaemonNotFound;
         return .{ .held = held };
@@ -311,7 +311,7 @@ test "a Reaper subreaper ends and reaps a detached orphan without stealing anoth
     var fixture: Fixture = undefined;
     var reaper: Reaper = .init(&fixture.child, .{});
     // Activation precedes spawn: an intermediate can exit before start runs.
-    try reaper.enableSubreaper(gpa);
+    try reaper.enableSubreaper(gpa, std.testing.io);
     fixture = Fixture.start(.contain, "--double-fork") catch |err| {
         reaper.stop(io) catch unreachable;
         reaper.deinit(io);
@@ -349,7 +349,7 @@ test "a Reaper subreaper reaps an adopted exit while its root stays idle" {
     defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
     var fixture: Fixture = undefined;
     var reaper: Reaper = .init(&fixture.child, .{});
-    try reaper.enableSubreaper(gpa);
+    try reaper.enableSubreaper(gpa, std.testing.io);
     fixture = Fixture.start(.survive, "--race") catch |err| {
         reaper.stop(io) catch unreachable;
         reaper.deinit(io);

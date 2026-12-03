@@ -10,6 +10,7 @@
 //! waits for their exit notes, expanding any fork they make first, until
 //! none is left.
 const std = @import("std");
+const door = @import("door");
 const aegis = @import("aegis");
 const builtin = @import("builtin");
 const c = std.c;
@@ -35,7 +36,7 @@ pub const Tracker = if (supported) Darwin else NoTracker;
 
 /// Where there is no fork note to observe: no tracker ever starts.
 const NoTracker = struct {
-    pub fn start(_: std.mem.Allocator, _: std.Io, _: posix.pid_t) error{SystemResources}!*NoTracker {
+    pub fn start(_: std.mem.Allocator, _: std.Io, _: door.System, _: posix.pid_t) error{SystemResources}!*NoTracker {
         return error.SystemResources;
     }
     pub fn finish(_: *NoTracker) bool {
@@ -54,6 +55,8 @@ const NoTracker = struct {
 
 const Darwin = struct {
     gpa: std.mem.Allocator,
+    /// The leave of the spawn whose tree this watches.
+    sys: door.System,
     queue: posix.fd_t,
     /// Signaled once `ending` is set, for the task that waits on the queue.
     end: reactor.Wake,
@@ -67,19 +70,19 @@ const Darwin = struct {
     /// Test handshake: registrations completed by this task, never a borrowed list.
     observed: if (builtin.is_test) aegis.Atomic(aegis.units.Count(@This(), usize)) else void = if (builtin.is_test) .init(.fromRaw(0)) else {},
 
-    pub fn start(gpa: std.mem.Allocator, io: std.Io, root: posix.pid_t) error{ OutOfMemory, SystemResources }!*Darwin {
+    pub fn start(gpa: std.mem.Allocator, io: std.Io, sys: door.System, root: posix.pid_t) error{ OutOfMemory, SystemResources }!*Darwin {
         const tracker = try gpa.create(Darwin);
         errdefer gpa.destroy(tracker);
-        const queue = c.kqueue();
+        const queue = sys.call(c.kqueue, .{});
         if (queue < 0) return error.SystemResources;
-        errdefer _ = c.close(queue);
+        errdefer _ = sys.call(c.close, .{queue});
         var end = reactor.Wake.init(io) catch return error.SystemResources;
         errdefer end.deinit(io);
         var finished = reactor.Wake.init(io) catch return error.SystemResources;
         errdefer finished.deinit(io);
-        tracker.* = .{ .gpa = gpa, .queue = queue, .end = end, .finished = finished };
+        tracker.* = .{ .gpa = gpa, .sys = sys, .queue = queue, .end = end, .finished = finished };
         errdefer tracker.known.deinit(gpa);
-        try tracker.known.append(gpa, tree.DarwinProcess.capture(root) orelse return error.SystemResources);
+        try tracker.known.append(gpa, tree.DarwinProcess.capture(sys, root) orelse return error.SystemResources);
         if (!tracker.register(root, c.EVFILT.PROC, c.NOTE.FORK | c.NOTE.EXEC | c.NOTE.EXIT, tracker.known.items[0].unique_id)) return error.SystemResources;
         if (builtin.is_test) tracker.observed.store(.fromRaw(1), .release);
         tracker.task = io.concurrent(run, .{ tracker, io }) catch return error.SystemResources;
@@ -89,7 +92,7 @@ const Darwin = struct {
     fn register(tracker: *Darwin, id: posix.pid_t, filter: i16, flags: u32, identity: u64) bool {
         var change = [_]c.kevent64_s{.{ .ident = @intCast(id), .filter = filter, .flags = c.EV.ADD | c.EV.ENABLE | c.EV.CLEAR, .fflags = flags, .data = 0, .udata = identity, .ext = .{ 0, 0 } }};
         var nothing: [0]c.kevent64_s = undefined;
-        return c.kevent64(tracker.queue, &change, 1, &nothing, 0, .{ .IMMEDIATE = true }, null) == 0;
+        return tracker.sys.call(c.kevent64, .{ tracker.queue, &change, 1, &nothing, 0, .{ .IMMEDIATE = true }, null }) == 0;
     }
 
     /// Request the final force; nonblocking even for Child.tryWait.
@@ -118,14 +121,14 @@ const Darwin = struct {
             const hold = testing_hook.delay.load(.acquire);
             if (hold.compare(.fromRaw(0)) == .gt) {
                 const delay = hold.toTimespec(c.timespec);
-                _ = c.nanosleep(&delay, null);
+                _ = tracker.sys.call(c.nanosleep, .{ &delay, null });
             }
         }
         var children: std.ArrayList(posix.pid_t) = .empty;
         defer children.deinit(tracker.gpa);
-        try tree.observedChildrenOfDarwin(tracker.gpa, parent.pid, &children);
+        try tree.observedChildrenOfDarwin(tracker.sys, tracker.gpa, parent.pid, &children);
         for (children.items) |pid| {
-            const child = tree.DarwinProcess.capture(pid) orelse continue;
+            const child = tree.DarwinProcess.capture(tracker.sys, pid) orelse continue;
             if (!child.childOf(&parent)) continue;
             var found = false;
             for (tracker.known.items) |held| if (held.unique_id == child.unique_id) {
@@ -187,9 +190,9 @@ const Darwin = struct {
                     continue;
                 },
             };
-            const ready = c.kevent64(tracker.queue, &nothing, 0, &events, events.len, .{ .IMMEDIATE = true }, null);
+            const ready = tracker.sys.call(c.kevent64, .{ tracker.queue, &nothing, 0, &events, events.len, .{ .IMMEDIATE = true }, null });
             if (ready < 0) {
-                if (posix.errno(-1) == .INTR) continue;
+                if (door.errno(-1) == .INTR) continue;
                 tracker.lost();
                 continue;
             }
@@ -228,7 +231,7 @@ const Darwin = struct {
         tracker.task.await(io);
         tracker.finished.deinit(io);
         tracker.end.deinit(io);
-        _ = c.close(tracker.queue);
+        _ = tracker.sys.call(c.close, .{tracker.queue});
         const gpa = tracker.gpa;
         tracker.known.deinit(gpa);
         gpa.destroy(tracker);

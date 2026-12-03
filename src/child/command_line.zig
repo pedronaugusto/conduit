@@ -242,8 +242,8 @@ fn checkRoundTrip(wanted: []const []const u8) !void {
 }
 
 test "an argument holding a NUL is refused, not cut short" {
-    try checkRoundTrip(&.{ "x.exe", "a\x00b", "c" });
-    try checkRoundTrip(&.{ "x\x00.exe", "c" });
+    try checkRoundTrip(&.{ "x.exe", "a\x00b", "d" });
+    try checkRoundTrip(&.{ "x\x00.exe", "d" });
 }
 
 /// The rules `CommandLineToArgvW` splits a command line by, as a program that

@@ -36,6 +36,8 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
+const libc = @import("libc");
 const aegis = @import("aegis");
 const posix = std.posix;
 const c = std.c;
@@ -137,18 +139,18 @@ test "a getdents64 record that would run past what was read, or holds no name, e
 /// Use this by-number form only while holding an unreaped child: that keeps
 /// its pid from being reused. For a process from an earlier run, capture its
 /// identity and call `CapturedPid.signalDescendants` instead.
-pub fn signalDescendants(root: posix.pid_t, sig: posix.SIG, in_group: ?posix.pid_t) std.mem.Allocator.Error!usize {
-    return signalDescendantsGuarded(root, null, sig, in_group);
+pub fn signalDescendants(sys: door.System, root: posix.pid_t, sig: posix.SIG, in_group: ?posix.pid_t) std.mem.Allocator.Error!usize {
+    return signalDescendantsGuarded(sys, root, null, sig, in_group);
 }
 
 /// A final force while the exited, unreaped leader still owns this group id.
 /// Forks of that leader have completed by now; repeated passes cover forks
 /// of surviving members. The caller must retain reap ownership throughout.
-pub fn forceHeldGroup(pgid: posix.pid_t, leader: posix.pid_t) void {
+pub fn forceHeldGroup(sys: door.System, pgid: posix.pid_t, leader: posix.pid_t) void {
     if (builtin.is_test) _ = testing_hook.group_forces.fetchAddWrapping(.fromRaw(1), .monotonic);
     for (0..3) |_| {
-        _ = c.kill(-pgid, .KILL);
-        if (members(pgid, leader) == .none) break;
+        _ = sys.call(c.kill, .{ -pgid, .KILL });
+        if (members(sys, pgid, leader) == .none) break;
     }
 }
 
@@ -156,8 +158,8 @@ pub fn forceHeldGroup(pgid: posix.pid_t, leader: posix.pid_t) void {
 /// signalling, while the root still holds its original identity. A pid
 /// recycled before capture cannot authorize a signal just by being in the
 /// snapshot. On Darwin `alive` checks the stable process unique id.
-fn signalDescendantsGuarded(root: posix.pid_t, guard: ?*const Process, sig: posix.SIG, in_group: ?posix.pid_t) std.mem.Allocator.Error!usize {
-    var captured_root: ?Process = if (guard == null) Process.capture(root) else null;
+fn signalDescendantsGuarded(sys: door.System, root: posix.pid_t, guard: ?*const Process, sig: posix.SIG, in_group: ?posix.pid_t) std.mem.Allocator.Error!usize {
+    var captured_root: ?Process = if (guard == null) Process.capture(sys, root) else null;
     defer if (captured_root) |*held| held.deinit();
     const anchor = guard orelse if (captured_root) |*held| held else return 0;
     if (!anchor.alive()) return 0;
@@ -174,11 +176,11 @@ fn signalDescendantsGuarded(root: posix.pid_t, guard: ?*const Process, sig: posi
         for (found.items) |*process| process.deinit();
         found.deinit(gpa);
     }
-    try collect(gpa, root, in_group, &found);
+    try collect(sys, gpa, root, in_group, &found);
     if (builtin.is_test) switch (snapshot_witness.load(.acquire)) {
         .none => {},
         else => |witness| {
-            var process = Process.capture(@backingInt(witness)) orelse unreachable;
+            var process = Process.capture(sys, @backingInt(witness)) orelse unreachable;
             found.append(gpa, process) catch |err| {
                 process.deinit();
                 return err;
@@ -196,7 +198,7 @@ fn signalDescendantsGuarded(root: posix.pid_t, guard: ?*const Process, sig: posi
     // delivering anything, so allocation failure cannot send a partial pass.
     var proven: std.ArrayList(bool) = .empty;
     defer proven.deinit(gpa);
-    for (found.items) |*process| try proven.append(gpa, try provenBelow(gpa, anchor, process));
+    for (found.items) |*process| try proven.append(gpa, try provenBelow(sys, gpa, anchor, process));
     if (!anchor.alive()) return 0;
 
     var reached: usize = 0;
@@ -209,7 +211,7 @@ fn signalDescendantsGuarded(root: posix.pid_t, guard: ?*const Process, sig: posi
         // Nothing this package started can be `init` or this process itself,
         // and a signal to either would be a bug worth refusing rather than
         // sending.
-        if (pid <= 1 or pid == c.getpid()) continue;
+        if (pid <= 1 or pid == sys.call(c.getpid, .{})) continue;
         if (process.signal(sig)) reached += 1;
     }
     return reached;
@@ -262,7 +264,7 @@ fn lookCaptured(io: std.Io, process: *const Process, deadline: Deadline) std.Io.
 /// A child list is only a snapshot. Recheck each link through held process
 /// identities so a parent that ended, or a reused pid, cannot turn an entry
 /// in that list into permission to signal a stranger.
-fn provenBelow(gpa: std.mem.Allocator, root: *const Process, candidate: *const Process) std.mem.Allocator.Error!bool {
+fn provenBelow(sys: door.System, gpa: std.mem.Allocator, root: *const Process, candidate: *const Process) std.mem.Allocator.Error!bool {
     var chain: std.ArrayList(Process) = .empty;
     defer {
         for (chain.items) |*held| held.deinit();
@@ -270,13 +272,13 @@ fn provenBelow(gpa: std.mem.Allocator, root: *const Process, candidate: *const P
     }
     var current = candidate;
     while (current.alive()) {
-        const parent_pid = parentOf(current.pid) orelse return false;
+        const parent_pid = parentOf(sys, current.pid) orelse return false;
         if (parent_pid <= 1 or parent_pid == current.pid) return false;
         if (parent_pid == root.pid) {
-            return root.alive() and current.alive() and parentOf(current.pid) == root.pid;
+            return root.alive() and current.alive() and parentOf(sys, current.pid) == root.pid;
         }
-        var parent = Process.capture(parent_pid) orelse return false;
-        if (!parent.alive() or !current.alive() or parentOf(current.pid) != parent_pid) {
+        var parent = Process.capture(sys, parent_pid) orelse return false;
+        if (!parent.alive() or !current.alive() or parentOf(sys, current.pid) != parent_pid) {
             parent.deinit();
             return false;
         }
@@ -289,14 +291,14 @@ fn provenBelow(gpa: std.mem.Allocator, root: *const Process, candidate: *const P
     return false;
 }
 
-fn parentOf(pid: posix.pid_t) ?posix.pid_t {
-    if (comptime builtin.target.os.tag == .linux) return (processRelationLinux(pid) orelse return null).ppid;
+fn parentOf(sys: door.System, pid: posix.pid_t) ?posix.pid_t {
+    if (comptime builtin.target.os.tag == .linux) return (processRelationLinux(sys, pid) orelse return null).ppid;
     if (comptime builtin.target.os.tag == .macos) {
         var info: ProcBsdInfo = undefined;
-        if (proc_pidinfo(pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo)) != @sizeOf(ProcBsdInfo)) return null;
+        if (sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo) }) != @sizeOf(ProcBsdInfo)) return null;
         return @intCast(info.ppid);
     }
-    if (comptime freebsd.supported) return (freebsd.process(pid) orelse return null).parent;
+    if (comptime freebsd.supported) return (freebsd.process(sys, pid) orelse return null).parent;
     return null;
 }
 
@@ -304,25 +306,26 @@ fn parentOf(pid: posix.pid_t) ?posix.pid_t {
 /// makes walking it backwards the deepest-first order `signalDescendants`
 /// sends in.
 fn collect(
+    sys: door.System,
     gpa: std.mem.Allocator,
     root: posix.pid_t,
     in_group: ?posix.pid_t,
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
     if (comptime builtin.target.os.tag == .linux) {
-        return collectLinux(gpa, root, in_group, into);
+        return collectLinux(sys, gpa, root, in_group, into);
     }
     if (comptime freebsd.supported) {
-        return collectFreeBsd(gpa, root, in_group, into);
+        return collectFreeBsd(sys, gpa, root, in_group, into);
     }
 
     var descendants: std.ArrayList(posix.pid_t) = .empty;
     defer descendants.deinit(gpa);
 
-    try captureChildren(gpa, root, in_group, &descendants, into);
+    try captureChildren(sys, gpa, root, in_group, &descendants, into);
     var expanded: usize = 0;
     while (expanded < descendants.items.len) : (expanded += 1) {
-        try captureChildren(gpa, descendants.items[expanded], in_group, &descendants, into);
+        try captureChildren(sys, gpa, descendants.items[expanded], in_group, &descendants, into);
     }
 }
 
@@ -331,6 +334,7 @@ fn collect(
 /// `root`. The kernel's copy is held apart from `gpa`, the caller's bounded
 /// workspace, which keeps only the table's fields and what is captured.
 fn collectFreeBsd(
+    sys: door.System,
     gpa: std.mem.Allocator,
     root: posix.pid_t,
     in_group: ?posix.pid_t,
@@ -338,7 +342,7 @@ fn collectFreeBsd(
 ) std.mem.Allocator.Error!void {
     var table: std.ArrayList(freebsd.Process) = .empty;
     defer table.deinit(gpa);
-    freebsd.list(std.heap.page_allocator, gpa, null, &table) catch |err| switch (err) {
+    freebsd.list(sys, std.heap.page_allocator, gpa, null, &table) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // A table that cannot be read reaches nothing past the group.
         error.Unexpected => return,
@@ -354,26 +358,27 @@ fn collectFreeBsd(
             try parents.append(gpa, entry.pid);
             // The group signal already reaches a member; only an escapee is held.
             if (in_group) |pgid| if (entry.group == pgid) continue;
-            try into.append(gpa, FreeBsdProcess.held(entry) orelse continue);
+            try into.append(gpa, FreeBsdProcess.held(sys, entry) orelse continue);
         }
     }
 }
 
 /// Linux exposes the parent and process group in every process's `stat` file.
 fn collectLinux(
+    sys: door.System,
     gpa: std.mem.Allocator,
     root: posix.pid_t,
     in_group: ?posix.pid_t,
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
-    var table = ProcTable.open() orelse return;
+    var table = ProcTable.open(sys) orelse return;
     defer table.close();
     var below: std.ArrayList(TableRecord) = .empty;
     defer below.deinit(gpa);
     try treeFromTable(ProcTable, gpa, &table, root, &below);
     for (below.items) |record| {
         if (in_group) |pgid| if (record.pgrp == pgid) continue;
-        var process = Process.capture(record.pid) orelse continue;
+        var process = Process.capture(sys, record.pid) orelse continue;
         into.append(gpa, process) catch |err| {
             process.deinit();
             return err;
@@ -390,36 +395,40 @@ const TableRecord = struct {
 
 /// `/proc` read as a process table, one pass at a time.
 const ProcTable = struct {
+    sys: door.System,
     dir: c.fd_t,
     entries: [4096]u8 align(@alignOf(std.os.linux.dirent64)) = undefined,
     names: Dirents = .{ .bytes = &.{} },
 
-    fn open() ?ProcTable {
-        const dir = c.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    fn open(sys: door.System) ?ProcTable {
+        const dir = sys.callVariadic(c.open, .{ "/proc", std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
         if (dir < 0) return null;
-        return .{ .dir = dir };
+        return .{ .sys = sys, .dir = dir };
     }
 
     fn close(table: *ProcTable) void {
-        _ = c.close(table.dir);
+        const sys = table.sys;
+        _ = sys.call(c.close, .{table.dir});
         table.* = undefined;
     }
 
     /// Starts the next pass from the beginning of the directory.
     fn rewind(table: *ProcTable) void {
-        _ = std.os.linux.lseek(table.dir, 0, std.os.linux.SEEK.SET);
+        const sys = table.sys;
+        _ = sys.call(std.os.linux.lseek, .{ table.dir, 0, std.os.linux.SEEK.SET });
         table.names = .{ .bytes = &.{} };
     }
 
     fn next(table: *ProcTable) ?TableRecord {
+        const sys = table.sys;
         while (true) {
             while (table.names.next()) |name| {
                 const pid = pidOf(name) orelse continue;
-                const relation = processRelationLinux(pid) orelse continue;
+                const relation = processRelationLinux(sys, pid) orelse continue;
                 return .{ .pid = pid, .ppid = relation.ppid, .pgrp = relation.pgrp };
             }
-            const rc = std.os.linux.getdents64(table.dir, &table.entries, table.entries.len);
-            if (std.os.linux.errno(rc) != .SUCCESS or rc == 0) return null;
+            const rc = sys.call(std.os.linux.getdents64, .{ table.dir, &table.entries, table.entries.len });
+            if (door.linuxErrno(rc) != .SUCCESS or rc == 0) return null;
             table.names = .{ .bytes = table.entries[0..rc] };
         }
     }
@@ -515,15 +524,15 @@ const LinuxRelation = struct {
     start: ?u64 = null,
 };
 
-fn processRelationLinux(pid: posix.pid_t) ?LinuxRelation {
+fn processRelationLinux(sys: door.System, pid: posix.pid_t) ?LinuxRelation {
     var path_buffer: [64]u8 = undefined;
     const path = std.mem.printSentinel(&path_buffer, "/proc/{d}/stat", .{pid}, 0) catch return null;
-    const fd = c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    const fd = sys.callVariadic(c.open, .{ path, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
     if (fd < 0) return null;
-    defer _ = c.close(fd);
+    defer _ = sys.call(c.close, .{fd});
 
     var text: [4096]u8 = undefined;
-    const n = c.read(fd, &text, text.len);
+    const n = sys.call(c.read, .{ fd, &text, text.len });
     if (n <= 0) return null;
     return parseLinuxStat(text[0..@intCast(n)]);
 }
@@ -549,8 +558,8 @@ fn parseLinuxStat(text: []const u8) ?LinuxRelation {
 }
 
 /// One procfs snapshot for the adoption owner, checked against its held pidfd afterwards.
-pub fn adoptionRecord(pid: posix.pid_t) ?adoption_record.Record {
-    const relation = processRelationLinux(pid) orelse return null;
+pub fn adoptionRecord(sys: door.System, pid: posix.pid_t) ?adoption_record.Record {
+    const relation = processRelationLinux(sys, pid) orelse return null;
     return .{ .pid = pid, .start = relation.start orelse return null, .group = relation.pgrp, .session = relation.session };
 }
 
@@ -571,28 +580,34 @@ pub fn adoptionRecord(pid: posix.pid_t) ?adoption_record.Record {
 /// where there is no cheap way to ask.
 pub const StartTimeError = error{
     /// The system has no cheap way to ask: everywhere but Linux, Darwin and
-    /// 64-bit FreeBSD.
+    /// 64-bit FreeBSD, or the `Io` is `conduit.testing`'s, a
+    /// simulation, whose processes are none of the system's.
     Unsupported,
 };
 
-pub fn startTime(pid: posix.pid_t) StartTimeError!?u64 {
+pub fn startTime(io: std.Io, pid: posix.pid_t) StartTimeError!?u64 {
     if (builtin.target.os.tag == .windows) @compileError("startTime is POSIX-only");
+    return startTimeOf(door.of(io) orelse return error.Unsupported, pid);
+}
+
+/// `startTime` on leave already had.
+pub fn startTimeOf(sys: door.System, pid: posix.pid_t) StartTimeError!?u64 {
     switch (builtin.target.os.tag) {
         .linux => {
-            const relation = processRelationLinux(pid) orelse return null;
+            const relation = processRelationLinux(sys, pid) orelse return null;
             if (relation.state == 'Z' or relation.state == 'X') return null;
             return relation.start;
         },
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
             var info: ProcBsdInfo = undefined;
-            const written = proc_pidinfo(pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo));
+            const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo) });
             if (written != @sizeOf(ProcBsdInfo)) return null;
             if (info.status == proc_status_zombie) return null;
             return darwinStart(info.start_tvsec, info.start_tvusec);
         },
         .freebsd => {
             if (!freebsd.supported) return error.Unsupported;
-            const entry = freebsd.process(pid) orelse return null;
+            const entry = freebsd.process(sys, pid) orelse return null;
             if (entry.zombie) return null;
             return darwinStart(entry.start_seconds, entry.start_microseconds);
         },
@@ -676,16 +691,19 @@ pub const CapturedPid = struct {
 /// again before each signal (see `FreeBsdProcess`). `error.Unsupported`
 /// elsewhere.
 pub const CaptureError = error{
-    /// Everywhere but Linux, Darwin and 64-bit FreeBSD.
+    /// Everywhere but Linux, Darwin and 64-bit FreeBSD; and under
+    /// `conduit.testing`'s `Io`, a simulation, whose processes are none of
+    /// the system's.
     Unsupported,
 };
 
-pub fn captureStarted(pid: posix.pid_t, since: u64) CaptureError!?CapturedPid {
+pub fn captureStarted(io: std.Io, pid: posix.pid_t, since: u64) CaptureError!?CapturedPid {
     if (builtin.target.os.tag == .windows) @compileError("captureStarted is POSIX-only");
-    return CapturedPid.init((try captureStartedProcess(pid, since)) orelse return null);
+    const sys = door.of(io) orelse return error.Unsupported;
+    return CapturedPid.init((try captureStartedProcess(sys, pid, since)) orelse return null);
 }
 
-fn captureStartedProcess(pid: posix.pid_t, since: u64) error{Unsupported}!?Process {
+fn captureStartedProcess(sys: door.System, pid: posix.pid_t, since: u64) error{Unsupported}!?Process {
     if (pid <= 1 or since == 0) return switch (builtin.target.os.tag) {
         .linux, .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => null,
         .freebsd => if (freebsd.supported) null else error.Unsupported,
@@ -693,19 +711,19 @@ fn captureStartedProcess(pid: posix.pid_t, since: u64) error{Unsupported}!?Proce
     };
     switch (builtin.target.os.tag) {
         .linux => {
-            var process = LinuxProcess.capture(pid) orelse return null;
-            if ((try startTime(pid)) != since or !process.signal(@fromBackingInt(@intCast(0)))) {
+            var process = LinuxProcess.capture(sys, pid) orelse return null;
+            if ((try startTimeOf(sys, pid)) != since or !process.signal(@fromBackingInt(@intCast(0)))) {
                 process.deinit();
                 return null;
             }
             return process;
         },
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
-            return DarwinProcess.captureStarted(pid, since);
+            return DarwinProcess.captureStarted(sys, pid, since);
         },
         .freebsd => {
             if (!freebsd.supported) return error.Unsupported;
-            return FreeBsdProcess.captureStarted(pid, since);
+            return FreeBsdProcess.captureStarted(sys, pid, since);
         },
         else => return error.Unsupported,
     }
@@ -727,7 +745,8 @@ pub const RecordedOptions = struct {
 /// What `killRecorded` can meet.
 pub const KillRecordedError = error{
     /// The record names something this system cannot end by proof: a
-    /// supervisor off Linux and 64-bit FreeBSD, or a group on Darwin.
+    /// supervisor off Linux and 64-bit FreeBSD, or a group on Darwin; or
+    /// anything under `conduit.testing`'s `Io`, a simulation.
     Unsupported,
     /// Something in the recorded group could not be proven to descend from
     /// the recorded root, and was left alone.
@@ -754,12 +773,13 @@ pub const KillRecordedError = error{
 /// even when the kernel has not yet made its exit observable to a waiter.
 pub fn killRecorded(io: std.Io, options: RecordedOptions) KillRecordedError!bool {
     if (builtin.target.os.tag == .windows) @compileError("killRecorded is POSIX-only");
+    const sys = door.of(io) orelse return error.Unsupported;
     if (options.supervisor) |record| {
         if (comptime !@import("supervisor.zig").supported) return error.Unsupported;
-        const boot = cgroups.bootIdentity() orelse return error.Unproven;
+        const boot = cgroups.bootIdentityOf(sys) orelse return error.Unproven;
         if (!std.mem.eql(u8, &boot, &record.boot)) return error.Unproven;
         var ended = false;
-        if (try captureStarted(record.pid, record.start)) |captured| {
+        if (try captureStarted(io, record.pid, record.start)) |captured| {
             var owner = captured;
             defer owner.deinit();
             if (!owner.signal(.TERM) and owner.alive()) return error.UnableToEnd;
@@ -796,11 +816,11 @@ pub fn killRecorded(io: std.Io, options: RecordedOptions) KillRecordedError!bool
         return (try killRecorded(io, fallback)) or had_members;
     }
 
-    var root = (try captureStartedProcess(options.pid, options.start)) orelse {
+    var root = (try captureStartedProcess(sys, options.pid, options.start)) orelse {
         if (options.group) |group| {
             if (group != options.pid) return error.Unproven;
             if (comptime builtin.target.os.tag == .linux) {
-                if ((try signalGroupSince(group, options.pid, options.start, @fromBackingInt(@intCast(0)))) > 0) return error.Unproven;
+                if ((try signalGroupSince(sys, group, options.pid, options.start, @fromBackingInt(@intCast(0)))) > 0) return error.Unproven;
             } else return error.Unsupported;
         }
         return false;
@@ -814,7 +834,7 @@ pub fn killRecorded(io: std.Io, options: RecordedOptions) KillRecordedError!bool
         for (found.items) |*process| process.deinit();
         found.deinit(gpa);
     }
-    try collect(gpa, root.pid, null, &found);
+    try collect(sys, gpa, root.pid, null, &found);
     if (!root.alive()) return error.Unproven;
 
     var verified: std.ArrayList(bool) = .empty;
@@ -823,11 +843,11 @@ pub fn killRecorded(io: std.Io, options: RecordedOptions) KillRecordedError!bool
     defer accounted.deinit(gpa);
     var unproven = false;
     for (found.items) |*process| {
-        const holds = try provenBelow(gpa, &root, process);
+        const holds = try provenBelow(sys, gpa, &root, process);
         try verified.append(gpa, holds);
         if (!holds and process.alive()) unproven = true;
         if (holds and builtin.target.os.tag == .linux and options.group != null) {
-            if (try startTime(process.pid)) |since| try accounted.append(gpa, .{ .pid = process.pid, .start = since });
+            if (try startTimeOf(sys, process.pid)) |since| try accounted.append(gpa, .{ .pid = process.pid, .start = since });
         }
     }
 
@@ -855,7 +875,7 @@ pub fn killRecorded(io: std.Io, options: RecordedOptions) KillRecordedError!bool
             // A held member may still appear in /proc immediately after a
             // delivered KILL. It is already accounted for by that signal;
             // only members outside the captured set are unproven.
-            if ((try signalGroupSinceImpl(group, options.pid, options.start, @fromBackingInt(@intCast(0)), accounted.items)) > 0) return error.Unproven;
+            if ((try signalGroupSinceImpl(sys, group, options.pid, options.start, @fromBackingInt(@intCast(0)), accounted.items)) > 0) return error.Unproven;
         } else return error.Unsupported;
     }
     if (unproven) return error.Unproven;
@@ -911,31 +931,31 @@ test "a held process is ended when KILL is delivered before exit is observable" 
 /// session to join the group, and Darwin exposes no parent history after
 /// reparenting. `CapturedPid.signalGroupSince` handles the narrower case
 /// where the captured leader created the session itself.
-pub fn signalGroupSince(group: posix.pid_t, leader: posix.pid_t, since: u64, sig: posix.SIG) error{Unsupported}!usize {
-    return signalGroupSinceImpl(group, leader, since, sig, &.{});
+pub fn signalGroupSince(sys: door.System, group: posix.pid_t, leader: posix.pid_t, since: u64, sig: posix.SIG) error{Unsupported}!usize {
+    return signalGroupSinceImpl(sys, group, leader, since, sig, &.{});
 }
 
 const Started = struct { pid: posix.pid_t, start: u64 };
 
-fn signalGroupSinceImpl(group: posix.pid_t, leader: posix.pid_t, since: u64, sig: posix.SIG, accounted: []const Started) error{Unsupported}!usize {
+fn signalGroupSinceImpl(sys: door.System, group: posix.pid_t, leader: posix.pid_t, since: u64, sig: posix.SIG, accounted: []const Started) error{Unsupported}!usize {
     if (comptime builtin.target.os.tag != .linux) return error.Unsupported;
     if (group <= 1 or since == 0) return 0;
-    const dir = c.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    const dir = sys.callVariadic(c.open, .{ "/proc", std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
     if (dir < 0) return 0;
-    defer _ = c.close(dir);
+    defer _ = sys.call(c.close, .{dir});
 
     var reached: usize = 0;
     var entries: [4096]u8 align(@alignOf(std.os.linux.dirent64)) = undefined;
     while (true) {
-        const rc = std.os.linux.getdents64(dir, &entries, entries.len);
-        if (std.os.linux.errno(rc) != .SUCCESS or rc == 0) break;
+        const rc = sys.call(std.os.linux.getdents64, .{ dir, &entries, entries.len });
+        if (door.linuxErrno(rc) != .SUCCESS or rc == 0) break;
         var names: Dirents = .{ .bytes = entries[0..rc] };
         while (names.next()) |name| {
             const pid = pidOf(name) orelse continue;
-            if (pid <= 1 or pid == leader or pid == c.getpid()) continue;
-            var process = LinuxProcess.capture(pid) orelse continue;
+            if (pid <= 1 or pid == leader or pid == sys.call(c.getpid, .{})) continue;
+            var process = LinuxProcess.capture(sys, pid) orelse continue;
             defer process.deinit();
-            const relation = processRelationLinux(pid) orelse continue;
+            const relation = processRelationLinux(sys, pid) orelse continue;
             if (relation.pgrp != group or relation.start == null or relation.start.? < since or
                 relation.state == 'Z' or relation.state == 'X') continue;
             // /proc can briefly show a process after its pidfd reports exit.
@@ -997,6 +1017,7 @@ const proc_pidtbsdinfo = 3;
 const proc_status_zombie = 5;
 
 fn captureChildren(
+    sys: door.System,
     gpa: std.mem.Allocator,
     parent: posix.pid_t,
     in_group: ?posix.pid_t,
@@ -1004,12 +1025,12 @@ fn captureChildren(
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
     const first = descendants.items.len;
-    try childrenOf(gpa, parent, descendants);
+    try childrenOf(sys, gpa, parent, descendants);
     for (descendants.items[first..]) |pid| {
         // The group signal is already a stable address for this process. Only
         // an escapee needs a separate identity retained for the later signal.
-        if (in_group) |pgid| if (getpgid(pid) == pgid) continue;
-        var process = Process.capture(pid) orelse continue;
+        if (in_group) |pgid| if (sys.call(libc.getpgid, .{pid}) == pgid) continue;
+        var process = Process.capture(sys, pid) orelse continue;
         into.append(gpa, process) catch |err| {
             process.deinit();
             return err;
@@ -1026,27 +1047,32 @@ const Process = switch (builtin.target.os.tag) {
 
 const LinuxProcess = struct {
     pid: posix.pid_t,
+    /// The leave this was captured under, for the calls made on it.
+    sys: door.System,
     pidfd: std.os.linux.fd_t,
 
-    fn capture(pid: posix.pid_t) ?LinuxProcess {
-        const rc = std.os.linux.pidfd_open(pid, 0);
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return .{ .pid = pid, .pidfd = @intCast(rc) };
+    fn capture(sys: door.System, pid: posix.pid_t) ?LinuxProcess {
+        const rc = sys.call(std.os.linux.pidfd_open, .{ pid, 0 });
+        if (door.linuxErrno(rc) != .SUCCESS) return null;
+        return .{ .pid = pid, .sys = sys, .pidfd = @intCast(rc) };
     }
 
     pub fn signal(process: *const LinuxProcess, sig: posix.SIG) bool {
-        const rc = std.os.linux.pidfd_send_signal(process.pidfd, sig, null, 0);
-        return std.os.linux.errno(rc) == .SUCCESS;
+        const sys = process.sys;
+        const rc = sys.call(std.os.linux.pidfd_send_signal, .{ process.pidfd, sig, null, 0 });
+        return door.linuxErrno(rc) == .SUCCESS;
     }
 
     pub fn signalDescendants(process: *const LinuxProcess, sig: posix.SIG, in_group: ?posix.pid_t) std.mem.Allocator.Error!usize {
-        return signalDescendantsGuarded(process.pid, process, sig, in_group);
+        const sys = process.sys;
+        return signalDescendantsGuarded(sys, process.pid, process, sig, in_group);
     }
 
     /// Reach a recorded Linux group only while this is still its leader.
     pub fn signalGroupSince(process: *const LinuxProcess, group: posix.pid_t, since: u64, sig: posix.SIG) error{Unsupported}!usize {
-        if (process.pid != group or !process.alive() or (try startTime(process.pid)) != since) return 0;
-        return signalGroupSinceImpl(group, process.pid, since, sig, &.{});
+        const sys = process.sys;
+        if (process.pid != group or !process.alive() or (try startTimeOf(sys, process.pid)) != since) return 0;
+        return signalGroupSinceImpl(sys, group, process.pid, since, sig, &.{});
     }
 
     pub fn wait(process: *const LinuxProcess, io: std.Io, timeout: std.Io.Timeout) std.Io.Cancelable!bool {
@@ -1056,13 +1082,15 @@ const LinuxProcess = struct {
     /// Whether the process has not ended. A pidfd becomes readable when its
     /// process exits, reaped or not.
     pub fn alive(process: *const LinuxProcess) bool {
+        const sys = process.sys;
         var fds = [_]posix.pollfd{.{ .fd = process.pidfd, .events = posix.POLL.IN, .revents = 0 }};
-        const rc = std.os.linux.poll(&fds, 1, 0);
-        return std.os.linux.errno(rc) == .SUCCESS and rc == 0;
+        const rc = sys.call(std.os.linux.poll, .{ &fds, 1, 0 });
+        return door.linuxErrno(rc) == .SUCCESS and rc == 0;
     }
 
     pub fn deinit(process: *LinuxProcess) void {
-        _ = c.close(process.pidfd);
+        const sys = process.sys;
+        _ = sys.call(c.close, .{process.pidfd});
         process.* = undefined;
     }
 };
@@ -1071,37 +1099,41 @@ const AuditToken = extern struct { val: [8]c_uint };
 
 pub const DarwinProcess = struct {
     pid: posix.pid_t,
+    /// The leave this was captured under, for the calls made on it.
+    sys: door.System,
     unique_id: u64,
 
-    pub fn capture(pid: posix.pid_t) ?DarwinProcess {
+    pub fn capture(sys: door.System, pid: posix.pid_t) ?DarwinProcess {
         var info: ProcUniqueInfo = undefined;
-        const written = proc_pidinfo(pid, proc_pid_unique_info, 0, &info, @sizeOf(ProcUniqueInfo));
+        const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pid_unique_info, 0, &info, @sizeOf(ProcUniqueInfo) });
         if (written != @sizeOf(ProcUniqueInfo)) return null;
-        return .{ .pid = pid, .unique_id = info.unique_id.raw() };
+        return .{ .pid = pid, .sys = sys, .unique_id = info.unique_id.raw() };
     }
 
     /// The process at `pid` if it started at `since`, from one lookup that
     /// answers the start time and stable unique process id together.
-    fn captureStarted(pid: posix.pid_t, since: u64) ?DarwinProcess {
+    fn captureStarted(sys: door.System, pid: posix.pid_t, since: u64) ?DarwinProcess {
         var info: BsdInfoWithUniqueId = undefined;
-        const written = proc_pidinfo(pid, proc_pidt_bsdinfowithuniqid, 0, &info, @sizeOf(BsdInfoWithUniqueId));
+        const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pidt_bsdinfowithuniqid, 0, &info, @sizeOf(BsdInfoWithUniqueId) });
         if (written != @sizeOf(BsdInfoWithUniqueId)) return null;
         if (info.bsd.status == proc_status_zombie) return null;
         if (darwinStart(info.bsd.start_tvsec, info.bsd.start_tvusec) != since) return null;
-        return .{ .pid = pid, .unique_id = info.unique.unique_id.raw() };
+        return .{ .pid = pid, .sys = sys, .unique_id = info.unique.unique_id.raw() };
     }
 
     /// A lineage edge proved by kernel unique ids, even after reparenting.
     /// Used only for candidates enumerated below the retained parent.
     pub fn childOf(process: *const DarwinProcess, parent: *const DarwinProcess) bool {
+        const sys = process.sys;
         var child: ProcUniqueInfo = undefined;
-        return proc_pidinfo(process.pid, proc_pid_unique_info, 0, &child, @sizeOf(ProcUniqueInfo)) == @sizeOf(ProcUniqueInfo) and
+        return sys.call(libc.proc_pidinfo, .{ process.pid, proc_pid_unique_info, 0, &child, @sizeOf(ProcUniqueInfo) }) == @sizeOf(ProcUniqueInfo) and
             child.unique_id.eql(.fromRaw(process.unique_id)) and child.parent_unique_id.eql(.fromRaw(parent.unique_id));
     }
 
     /// The kernel refuses signal 0 through a token (`EINVAL`), so `alive`
     /// and not this is how to ask whether the process is still there.
     pub fn signal(process: *const DarwinProcess, sig: posix.SIG) bool {
+        const sys = process.sys;
         // Exec changes the audit version, not the process unique id. Every
         // refresh proves the same process; the kernel checks the version at
         // delivery, closing the reuse window after that proof. Retry only a
@@ -1114,14 +1146,15 @@ pub const DarwinProcess = struct {
             token.val[5] = @bitCast(process.pid);
             token.val[7] = @bitCast(info.unique.id_version);
             if (builtin.is_test) if (before_token_delivery.load(.acquire)) |exec| exec();
-            if (proc_signal_with_audittoken(&token, @intCast(@backingInt(sig))) == 0) return true;
+            if (sys.call(libc.proc_signal_with_audittoken, .{ &token.val, @intCast(@backingInt(sig)) }) == 0) return true;
             previous = info.unique.id_version;
         }
         return false;
     }
 
     pub fn signalDescendants(process: *const DarwinProcess, sig: posix.SIG, in_group: ?posix.pid_t) std.mem.Allocator.Error!usize {
-        return signalDescendantsGuarded(process.pid, process, sig, in_group);
+        const sys = process.sys;
+        return signalDescendantsGuarded(sys, process.pid, process, sig, in_group);
     }
 
     /// A session created by this leader cannot be joined from outside it:
@@ -1129,9 +1162,10 @@ pub const DarwinProcess = struct {
     /// An ordinary group in an older session can be joined by an unrelated
     /// process there, so that group remains `error.Unsupported`.
     pub fn signalGroupSince(process: *const DarwinProcess, group: posix.pid_t, since: u64, sig: posix.SIG) error{ Unsupported, OutOfMemory }!usize {
+        const sys = process.sys;
         if (group <= 1 or process.pid != group or !process.alive()) return 0;
-        if (getsid(process.pid) != process.pid or getpgid(process.pid) != group or
-            (try startTime(process.pid)) != since) return error.Unsupported;
+        if (sys.call(libc.getsid, .{process.pid}) != process.pid or sys.call(libc.getpgid, .{process.pid}) != group or
+            (try startTimeOf(sys, process.pid)) != since) return error.Unsupported;
 
         var storage: [32 * 1024]u8 = undefined;
         var scratch = std.heap.FixedBufferAllocator.init(&storage);
@@ -1141,7 +1175,7 @@ pub const DarwinProcess = struct {
         var capacity: usize = 64;
         while (true) {
             try pids.resize(gpa, capacity);
-            const count = proc_listpgrppids(group, pids.items.ptr, @intCast(capacity * @sizeOf(posix.pid_t)));
+            const count = sys.call(libc.proc_listpgrppids, .{ group, pids.items.ptr, @intCast(capacity * @sizeOf(posix.pid_t)) });
             if (count < 0) return error.Unsupported;
             if (@as(usize, @intCast(count)) < capacity) {
                 pids.shrinkRetainingCapacity(@intCast(count));
@@ -1154,13 +1188,13 @@ pub const DarwinProcess = struct {
         var held: std.ArrayList(DarwinProcess) = .empty;
         defer held.deinit(gpa);
         for (pids.items) |pid| {
-            if (pid <= 1 or pid == process.pid or pid == c.getpid()) continue;
-            const member = DarwinProcess.capture(pid) orelse continue;
+            if (pid <= 1 or pid == process.pid or pid == sys.call(c.getpid, .{})) continue;
+            const member = DarwinProcess.capture(sys, pid) orelse continue;
             var info: ProcBsdInfo = undefined;
-            if (proc_pidinfo(pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo)) != @sizeOf(ProcBsdInfo)) continue;
+            if (sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo) }) != @sizeOf(ProcBsdInfo)) continue;
             const started = darwinStart(info.start_tvsec, info.start_tvusec) orelse continue;
             if (info.pgid != @as(u32, @intCast(group)) or started < since or
-                getsid(pid) != process.pid or !member.alive()) continue;
+                sys.call(libc.getsid, .{pid}) != process.pid or !member.alive()) continue;
             try held.append(gpa, member);
         }
         // The group and session may be re-used only after the original one
@@ -1181,8 +1215,9 @@ pub const DarwinProcess = struct {
     /// Look up the current executable only while the stable process identity
     /// still matches. A reused pid can never supply a new delivery token.
     fn current(process: *const DarwinProcess) ?BsdInfoWithUniqueId {
+        const sys = process.sys;
         var info: BsdInfoWithUniqueId = undefined;
-        const written = proc_pidinfo(process.pid, proc_pidt_bsdinfowithuniqid, 0, &info, @sizeOf(BsdInfoWithUniqueId));
+        const written = sys.call(libc.proc_pidinfo, .{ process.pid, proc_pidt_bsdinfowithuniqid, 0, &info, @sizeOf(BsdInfoWithUniqueId) });
         if (written != @sizeOf(BsdInfoWithUniqueId) or
             !info.unique.unique_id.eql(.fromRaw(process.unique_id)) or info.bsd.status == proc_status_zombie) return null;
         return info;
@@ -1236,37 +1271,42 @@ const ProcUniqueInfo = extern struct {
 /// started within the same microsecond, is the window left.
 const FreeBsdProcess = struct {
     pid: posix.pid_t,
+    /// The leave this was captured under, for the calls made on it.
+    sys: door.System,
     start: u64,
 
-    fn capture(pid: posix.pid_t) ?FreeBsdProcess {
-        return held(freebsd.process(pid) orelse return null);
+    fn capture(sys: door.System, pid: posix.pid_t) ?FreeBsdProcess {
+        return held(sys, freebsd.process(sys, pid) orelse return null);
     }
 
-    fn held(entry: freebsd.Process) ?FreeBsdProcess {
+    fn held(sys: door.System, entry: freebsd.Process) ?FreeBsdProcess {
         if (entry.zombie or entry.pid <= 0) return null;
-        return .{ .pid = entry.pid, .start = darwinStart(entry.start_seconds, entry.start_microseconds) orelse return null };
+        return .{ .pid = entry.pid, .sys = sys, .start = darwinStart(entry.start_seconds, entry.start_microseconds) orelse return null };
     }
 
-    fn captureStarted(pid: posix.pid_t, since: u64) ?FreeBsdProcess {
-        const process = capture(pid) orelse return null;
+    fn captureStarted(sys: door.System, pid: posix.pid_t, since: u64) ?FreeBsdProcess {
+        const process = capture(sys, pid) orelse return null;
         return if (process.start == since) process else null;
     }
 
     pub fn signal(process: *const FreeBsdProcess, sig: posix.SIG) bool {
+        const sys = process.sys;
         if (!process.alive()) return false;
-        return c.kill(process.pid, sig) == 0;
+        return sys.call(c.kill, .{ process.pid, sig }) == 0;
     }
 
     pub fn signalDescendants(process: *const FreeBsdProcess, sig: posix.SIG, in_group: ?posix.pid_t) std.mem.Allocator.Error!usize {
-        return signalDescendantsGuarded(process.pid, process, sig, in_group);
+        const sys = process.sys;
+        return signalDescendantsGuarded(sys, process.pid, process, sig, in_group);
     }
 
     /// As on Darwin: a session this leader made cannot be joined from outside
     /// it, so every later member of its group is reached; an ordinary group
     /// in an older session is `error.Unsupported`.
     pub fn signalGroupSince(process: *const FreeBsdProcess, group: posix.pid_t, since: u64, sig: posix.SIG) error{ Unsupported, OutOfMemory }!usize {
+        const sys = process.sys;
         if (group <= 1 or process.pid != group or !process.alive()) return 0;
-        const entry = freebsd.process(process.pid) orelse return 0;
+        const entry = freebsd.process(sys, process.pid) orelse return 0;
         if (entry.session != process.pid or entry.group != group or process.start != since) return error.Unsupported;
 
         var storage: [32 * 1024]u8 = undefined;
@@ -1276,16 +1316,16 @@ const FreeBsdProcess = struct {
         defer table.deinit(gpa);
         // The kernel's copy, 1088 bytes an entry, is held apart from the
         // members kept, which this frame bounds.
-        freebsd.list(std.heap.page_allocator, gpa, group, &table) catch |err| switch (err) {
+        freebsd.list(sys, std.heap.page_allocator, gpa, group, &table) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unexpected => return error.Unsupported,
         };
         var members_held: std.ArrayList(FreeBsdProcess) = .empty;
         defer members_held.deinit(gpa);
         for (table.items) |member| {
-            if (member.pid <= 1 or member.pid == process.pid or member.pid == c.getpid()) continue;
+            if (member.pid <= 1 or member.pid == process.pid or member.pid == sys.call(c.getpid, .{})) continue;
             if (member.group != group or member.session != process.pid) continue;
-            const one = held(member) orelse continue;
+            const one = held(sys, member) orelse continue;
             if (one.start < since) continue;
             try members_held.append(gpa, one);
         }
@@ -1304,7 +1344,8 @@ const FreeBsdProcess = struct {
     }
 
     pub fn alive(process: *const FreeBsdProcess) bool {
-        const now = held(freebsd.process(process.pid) orelse return false) orelse return false;
+        const sys = process.sys;
+        const now = held(sys, freebsd.process(sys, process.pid) orelse return false) orelse return false;
         return now.start == process.start;
     }
 
@@ -1316,7 +1357,8 @@ const FreeBsdProcess = struct {
 const NoProcess = struct {
     pid: posix.pid_t,
 
-    fn capture(pid: posix.pid_t) ?NoProcess {
+    fn capture(sys: door.System, pid: posix.pid_t) ?NoProcess {
+        _ = sys;
         _ = pid;
         return null;
     }
@@ -1360,23 +1402,23 @@ const NoProcess = struct {
 };
 
 const proc_pid_unique_info = 17;
-extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, size: c_int) c_int;
-extern "c" fn proc_signal_with_audittoken(token: *AuditToken, sig: c_int) c_int;
 
 /// The immediate children of `pid`.
-fn childrenOf(gpa: std.mem.Allocator, pid: posix.pid_t, into: *std.ArrayList(posix.pid_t)) std.mem.Allocator.Error!void {
+fn childrenOf(sys: door.System, gpa: std.mem.Allocator, pid: posix.pid_t, into: *std.ArrayList(posix.pid_t)) std.mem.Allocator.Error!void {
     return switch (builtin.target.os.tag) {
-        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => childrenOfDarwin(gpa, pid, into),
+        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => childrenOfDarwin(sys, gpa, pid, into),
         // No cheap way to ask, so the process group is the whole of the reach.
-        else => childrenOfNobody(gpa, pid, into),
+        else => childrenOfNobody(sys, gpa, pid, into),
     };
 }
 
 fn childrenOfNobody(
+    sys: door.System,
     gpa: std.mem.Allocator,
     pid: posix.pid_t,
     into: *std.ArrayList(posix.pid_t),
 ) std.mem.Allocator.Error!void {
+    _ = sys;
     _ = gpa;
     _ = pid;
     _ = into;
@@ -1386,13 +1428,8 @@ fn childrenOfNobody(
 // Darwin.
 //======================================================================
 
-/// From `<libproc.h>`, which is part of the system library rather than a
-/// library of its own. Returns the number of children it wrote, or a negative
-/// number.
-extern "c" fn proc_listchildpids(ppid: posix.pid_t, buffer: ?*anyopaque, buffersize: c_int) c_int;
-
-fn childrenOfDarwin(gpa: std.mem.Allocator, pid: posix.pid_t, into: *std.ArrayList(posix.pid_t)) std.mem.Allocator.Error!void {
-    observedChildrenOfDarwin(gpa, pid, into) catch |err| switch (err) {
+fn childrenOfDarwin(sys: door.System, gpa: std.mem.Allocator, pid: posix.pid_t, into: *std.ArrayList(posix.pid_t)) std.mem.Allocator.Error!void {
+    observedChildrenOfDarwin(sys, gpa, pid, into) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SystemResources => return,
     };
@@ -1400,6 +1437,7 @@ fn childrenOfDarwin(gpa: std.mem.Allocator, pid: posix.pid_t, into: *std.ArrayLi
 
 /// An observer must distinguish an unreadable list from an empty one.
 pub fn observedChildrenOfDarwin(
+    sys: door.System,
     gpa: std.mem.Allocator,
     pid: posix.pid_t,
     into: *std.ArrayList(posix.pid_t),
@@ -1408,7 +1446,7 @@ pub fn observedChildrenOfDarwin(
     // the system calls for every leaf in the tree; only a full buffer needs
     // the sizing call and retry.
     var local: [32]posix.pid_t = undefined;
-    const written = proc_listchildpids(pid, &local, @sizeOf(@TypeOf(local)));
+    const written = sys.call(libc.proc_listchildpids, .{ pid, &local, @sizeOf(@TypeOf(local)) });
     if (written < 0) return error.SystemResources;
     if (written == 0) return;
     const local_count: usize = @intCast(written);
@@ -1417,7 +1455,7 @@ pub fn observedChildrenOfDarwin(
         return;
     }
 
-    const estimate = proc_listchildpids(pid, null, 0);
+    const estimate = sys.call(libc.proc_listchildpids, .{ pid, null, 0 });
     if (estimate < 0) return error.SystemResources;
     if (estimate == 0) return;
     var capacity: usize = @max(@as(usize, @intCast(estimate)), local.len * 2);
@@ -1427,7 +1465,7 @@ pub fn observedChildrenOfDarwin(
         const first = into.items.len;
         try into.resize(gpa, first + capacity);
         const bytes: c_int = @intCast(capacity * @sizeOf(posix.pid_t));
-        const count = proc_listchildpids(pid, into.items[first..].ptr, bytes);
+        const count = sys.call(libc.proc_listchildpids, .{ pid, into.items[first..].ptr, bytes });
         if (count <= 0) {
             into.shrinkRetainingCapacity(first);
             if (count < 0) return error.SystemResources;
@@ -1470,30 +1508,30 @@ pub const knows_leaves = Forks.supported or builtin.target.os.tag == .linux;
 /// without the `children` files (a kernel built without
 /// `CONFIG_PROC_CHILDREN`), a process that cannot be read. That is the walk,
 /// as it would have been.
-pub fn hasChildren(pid: posix.pid_t) bool {
+pub fn hasChildren(sys: door.System, pid: posix.pid_t) bool {
     if (comptime builtin.target.os.tag != .linux) return true;
     // The main thread first: a process that forks usually forks from it,
     // and then one read answers without listing the threads.
     var main_buffer: [64]u8 = undefined;
     const main_path = std.mem.printSentinel(&main_buffer, "/proc/{d}/task/{d}/children", .{ pid, pid }, 0) catch return true;
-    const main_fd = c.open(main_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    const main_fd = sys.callVariadic(c.open, .{ main_path, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
     if (main_fd < 0) return true;
     var first: [1]u8 = undefined;
-    const main_n = c.read(main_fd, &first, 1);
-    _ = c.close(main_fd);
+    const main_n = sys.call(c.read, .{ main_fd, &first, 1 });
+    _ = sys.call(c.close, .{main_fd});
     if (main_n != 0) return true;
 
     var path_buffer: [64]u8 = undefined;
     const path = std.mem.printSentinel(&path_buffer, "/proc/{d}/task", .{pid}, 0) catch return true;
-    const dir = c.open(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    const dir = sys.callVariadic(c.open, .{ path, std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
     if (dir < 0) return true;
-    defer _ = c.close(dir);
+    defer _ = sys.call(c.close, .{dir});
 
     var threads: usize = 0;
     var entries: [1024]u8 align(@alignOf(std.os.linux.dirent64)) = undefined;
     while (true) {
-        const rc = std.os.linux.getdents64(dir, &entries, entries.len);
-        if (std.os.linux.errno(rc) != .SUCCESS) return true;
+        const rc = sys.call(std.os.linux.getdents64, .{ dir, &entries, entries.len });
+        if (door.linuxErrno(rc) != .SUCCESS) return true;
         if (rc == 0) break;
         var names: Dirents = .{ .bytes = entries[0..rc] };
         while (names.next()) |name| {
@@ -1503,11 +1541,11 @@ pub fn hasChildren(pid: posix.pid_t) bool {
             if (tid == pid) continue;
             var file_buffer: [children_path_max + 1]u8 = undefined;
             const file = childrenPath(&file_buffer, tid);
-            const fd = c.openat(dir, file, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+            const fd = sys.callVariadic(c.openat, .{ dir, file, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
             if (fd < 0) return true;
             var byte: [1]u8 = undefined;
-            const n = c.read(fd, &byte, 1);
-            _ = c.close(fd);
+            const n = sys.call(c.read, .{ fd, &byte, 1 });
+            _ = sys.call(c.close, .{fd});
             // A child's number, or a read that failed: either way, the walk.
             if (n != 0) return true;
         }
@@ -1552,7 +1590,7 @@ pub const DarwinForks = struct {
     /// The kqueue, or `null` where none could be had: then every question
     /// answers `true`. Not inherited by any child: the kernel confines a
     /// kqueue to the process that made it.
-    queue: ?posix.fd_t,
+    queue: ?Queue,
     /// A note once taken off the queue. The registration clears on reading
     /// (the kernel makes every `EVFILT_PROC` one `EV_CLEAR`), so what one
     /// question learned is kept here for the next.
@@ -1562,6 +1600,8 @@ pub const DarwinForks = struct {
     /// yet kept, so it answers `true` instead, which is the walk.
     reading: aegis.Atomic(Reading) = .init(.idle),
 
+    /// The kqueue and the leave of the spawn that made it.
+    const Queue = struct { fd: posix.fd_t, sys: door.System };
     const Seen = enum(u8) { nothing, fork };
     const Reading = enum(u8) { idle, reading };
 
@@ -1570,9 +1610,9 @@ pub const DarwinForks = struct {
 
     /// Registers the watch on `pid`, which must not have run yet. `none`
     /// when the system refuses one; the caller starts the child all the same.
-    pub fn watch(pid: posix.pid_t) DarwinForks {
-        if (builtin.is_test) testing_hook.atWatch(pid);
-        const queue = c.kqueue();
+    pub fn watch(sys: door.System, pid: posix.pid_t) DarwinForks {
+        if (builtin.is_test) testing_hook.atWatch(sys, pid);
+        const queue = sys.call(c.kqueue, .{});
         if (queue < 0) return none;
         // `kevent64` here as in `any`: a kqueue takes one of the two forms
         // and refuses the other.
@@ -1586,11 +1626,11 @@ pub const DarwinForks = struct {
             .ext = .{ 0, 0 },
         }};
         var nothing: [0]c.kevent64_s = undefined;
-        if (c.kevent64(queue, &change, 1, &nothing, 0, .{ .IMMEDIATE = true }, null) < 0) {
-            _ = c.close(queue);
+        if (sys.call(c.kevent64, .{ queue, &change, 1, &nothing, 0, .{ .IMMEDIATE = true }, null }) < 0) {
+            _ = sys.call(c.close, .{queue});
             return none;
         }
-        return .{ .queue = queue };
+        return .{ .queue = .{ .fd = queue, .sys = sys } };
     }
 
     /// Whether the child has forked since `watch`, or this cannot be said.
@@ -1601,14 +1641,14 @@ pub const DarwinForks = struct {
     /// to the process that called it.
     pub fn any(forks: *DarwinForks) bool {
         if (forks.seen.load(.acquire) == .fork) return true;
-        const queue = forks.queue orelse return true;
+        const held = forks.queue orelse return true;
         if (forks.reading.swap(.reading, .acquire) == .reading) return true;
         defer forks.reading.store(.idle, .release);
         // `KEVENT_FLAG_IMMEDIATE` rather than a timeout of zero, which only
         // `kevent64` takes, without entering a timed wait.
         var events: [2]c.kevent64_s = undefined;
         var nothing: [0]c.kevent64_s = undefined;
-        const ready = c.kevent64(queue, &nothing, 0, &events, events.len, .{ .IMMEDIATE = true }, null);
+        const ready = held.sys.call(c.kevent64, .{ held.fd, &nothing, 0, &events, events.len, .{ .IMMEDIATE = true }, null });
         if (ready < 0) return true;
         for (events[0..@intCast(ready)]) |event| {
             if (event.fflags & c.NOTE.FORK != 0) forks.seen.store(.fork, .release);
@@ -1617,7 +1657,7 @@ pub const DarwinForks = struct {
     }
 
     pub fn close(forks: *DarwinForks) void {
-        if (forks.queue) |queue| _ = c.close(queue);
+        if (forks.queue) |held| _ = held.sys.call(c.close, .{held.fd});
         forks.queue = null;
     }
 };
@@ -1645,39 +1685,39 @@ pub const testing_hook = struct {
         };
     }
 
-    fn atWatch(pid: posix.pid_t) void {
+    fn atWatch(sys: door.System, pid: posix.pid_t) void {
         const held = hold.load(.acquire);
         if (held.compare(.fromRaw(0)) == .gt) {
             const pause_for = held.toTimespec(c.timespec);
-            _ = c.nanosleep(&pause_for, null);
+            _ = sys.call(c.nanosleep, .{ &pause_for, null });
         }
-        ran_before_watch.store(if (ranProgram(pid)) .ran else .not_yet, .release);
+        ran_before_watch.store(if (ranProgram(sys, pid)) .ran else .not_yet, .release);
     }
 
     /// A child held by `posix_spawn` is stopped (`SSTOP`), and one held by
     /// the fork path has not executed yet, so it is still this program.
-    fn ranProgram(pid: posix.pid_t) bool {
+    fn ranProgram(sys: door.System, pid: posix.pid_t) bool {
         var info: ProcBsdInfo = undefined;
-        if (proc_pidinfo(pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo)) != @sizeOf(ProcBsdInfo)) return true;
+        if (sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo) }) != @sizeOf(ProcBsdInfo)) return true;
         if (info.status == proc_status_stopped) return false;
         var own: [4096]u8 = undefined;
         var its: [4096]u8 = undefined;
-        const own_len = proc_pidpath(c.getpid(), &own, own.len);
-        const its_len = proc_pidpath(pid, &its, its.len);
+        const own_len = sys.call(libc.proc_pidpath, .{ sys.call(c.getpid, .{}), &own, own.len });
+        const its_len = sys.call(libc.proc_pidpath, .{ pid, &its, its.len });
         if (own_len <= 0 or its_len <= 0) return true;
         return !std.mem.eql(u8, own[0..@intCast(own_len)], its[0..@intCast(its_len)]);
     }
 
     /// `SSTOP` from `<sys/proc.h>`.
     const proc_status_stopped = 4;
-    extern "c" fn proc_pidpath(pid: c_int, buffer: [*]u8, size: u32) c_int;
 };
 
 pub const NoForks = struct {
     pub const supported = false;
     pub const none: NoForks = .{};
 
-    pub fn watch(pid: posix.pid_t) NoForks {
+    pub fn watch(sys: door.System, pid: posix.pid_t) NoForks {
+        _ = sys;
         _ = pid;
         return .{};
     }
@@ -1719,11 +1759,11 @@ pub const Members = enum {
 /// from one `sysctl kern.proc` copy of the group, leaving out a process that
 /// has ended, `unknown` past eight members with none but the leader among
 /// them. The other BSDs and illumos answer `unknown`.
-pub fn members(pgid: posix.pid_t, leader: posix.pid_t) Members {
+pub fn members(sys: door.System, pgid: posix.pid_t, leader: posix.pid_t) Members {
     return switch (builtin.target.os.tag) {
-        .linux => membersLinux(pgid, leader),
-        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => membersDarwin(pgid, leader),
-        .freebsd => if (freebsd.supported) switch (freebsd.othersInGroup(pgid, leader)) {
+        .linux => membersLinux(sys, pgid, leader),
+        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => membersDarwin(sys, pgid, leader),
+        .freebsd => if (freebsd.supported) switch (freebsd.othersInGroup(sys, pgid, leader)) {
             .others => .others,
             .none => .none,
             .unknown => .unknown,
@@ -1732,38 +1772,34 @@ pub fn members(pgid: posix.pid_t, leader: posix.pid_t) Members {
     };
 }
 
-fn membersLinux(pgid: posix.pid_t, leader: posix.pid_t) Members {
-    const dir = c.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+fn membersLinux(sys: door.System, pgid: posix.pid_t, leader: posix.pid_t) Members {
+    const dir = sys.callVariadic(c.open, .{ "/proc", std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
     if (dir < 0) return .unknown;
-    defer _ = c.close(dir);
+    defer _ = sys.call(c.close, .{dir});
 
     var entries: [4096]u8 align(@alignOf(std.os.linux.dirent64)) = undefined;
     while (true) {
-        const rc = std.os.linux.getdents64(dir, &entries, entries.len);
-        if (std.os.linux.errno(rc) != .SUCCESS) return .unknown;
+        const rc = sys.call(std.os.linux.getdents64, .{ dir, &entries, entries.len });
+        if (door.linuxErrno(rc) != .SUCCESS) return .unknown;
         if (rc == 0) return .none;
 
         var names: Dirents = .{ .bytes = entries[0..rc] };
         while (names.next()) |name| {
             const pid = pidOf(name) orelse continue;
             if (pid == leader) continue;
-            const relation = processRelationLinux(pid) orelse continue;
+            const relation = processRelationLinux(sys, pid) orelse continue;
             // `Z` has ended and waits for its parent; `X` is being torn down.
             if (relation.pgrp == pgid and relation.state != 'Z' and relation.state != 'X') return .others;
         }
     }
 }
 
-/// From `<libproc.h>`, like `proc_listchildpids`. Returns the number of
-/// processes it wrote, or a negative number.
-extern "c" fn proc_listpgrppids(pgrpid: posix.pid_t, buffer: ?*anyopaque, buffersize: c_int) c_int;
-
-fn membersDarwin(pgid: posix.pid_t, leader: posix.pid_t) Members {
+fn membersDarwin(sys: door.System, pgid: posix.pid_t, leader: posix.pid_t) Members {
     // A leader and one more is the whole of the question, but the list comes
     // in no promised order, so it is asked for with room for a crowd and
     // asked again, larger, only when it came back full.
     var local: [64]posix.pid_t = undefined;
-    const written = proc_listpgrppids(pgid, &local, @sizeOf(@TypeOf(local)));
+    const written = sys.call(libc.proc_listpgrppids, .{ pgid, &local, @sizeOf(@TypeOf(local)) });
     if (written < 0) return .unknown;
     const count: usize = @intCast(written);
     for (local[0..@min(count, local.len)]) |pid| if (pid != leader and pid > 0) return .others;
@@ -1777,13 +1813,8 @@ fn membersDarwin(pgid: posix.pid_t, leader: posix.pid_t) Members {
 // Shared.
 //======================================================================
 
-/// Not declared in `std.c`, and the one question that tells a descendant which
-/// `Child.kill` is about to reach anyway from one that has left the group.
-extern "c" fn getpgid(pid: posix.pid_t) posix.pid_t;
-extern "c" fn getsid(pid: posix.pid_t) posix.pid_t;
-extern "c" fn pause() c_int;
-
 test "a descendant that escaped the process group is still killed" {
+    const sys = door.of(std.testing.io).?;
     // Reach past the process group is Linux's, Darwin's and 64-bit FreeBSD's:
     // elsewhere conduit has no cheap way to list a process's children, and
     // the group is the whole of the reach (`childrenOf`).
@@ -1793,63 +1824,63 @@ test "a descendant that escaped the process group is still killed" {
     // group and session, and the same two-part signal `Child.kill` uses must
     // still end both.
     var report: [2]posix.fd_t = undefined;
-    if (c.pipe(&report) != 0) return error.SkipZigTest;
+    if (sys.call(c.pipe, .{&report}) != 0) return error.SkipZigTest;
 
-    const root = c.fork();
+    const root = sys.call(c.fork, .{});
     if (root < 0) {
-        _ = c.close(report[0]);
-        _ = c.close(report[1]);
+        _ = sys.call(c.close, .{report[0]});
+        _ = sys.call(c.close, .{report[1]});
         return error.SkipZigTest;
     }
     if (root == 0) {
-        _ = c.close(report[0]);
-        if (c.setpgid(0, 0) != 0) c._exit(120);
-        const escaped = c.fork();
-        if (escaped < 0) c._exit(121);
+        _ = sys.call(c.close, .{report[0]});
+        if (sys.call(c.setpgid, .{ 0, 0 }) != 0) sys.call(c._exit, .{120});
+        const escaped = sys.call(c.fork, .{});
+        if (escaped < 0) sys.call(c._exit, .{121});
         if (escaped == 0) {
-            if (c.setsid() < 0) c._exit(122);
-            const own_pid = c.getpid();
-            _ = c.write(report[1], std.mem.asBytes(&own_pid), @sizeOf(posix.pid_t));
-            _ = c.close(report[1]);
-            while (true) _ = pause();
+            if (sys.call(c.setsid, .{}) < 0) sys.call(c._exit, .{122});
+            const own_pid = sys.call(c.getpid, .{});
+            _ = sys.call(c.write, .{ report[1], std.mem.asBytes(&own_pid), @sizeOf(posix.pid_t) });
+            _ = sys.call(c.close, .{report[1]});
+            while (true) _ = sys.call(libc.pause, .{});
         }
-        _ = c.close(report[1]);
-        while (true) _ = pause();
+        _ = sys.call(c.close, .{report[1]});
+        while (true) _ = sys.call(libc.pause, .{});
     }
 
-    _ = c.close(report[1]);
-    defer _ = c.close(report[0]);
+    _ = sys.call(c.close, .{report[1]});
+    defer _ = sys.call(c.close, .{report[0]});
     defer {
-        _ = c.kill(-root, .KILL);
+        _ = sys.call(c.kill, .{ -root, .KILL });
         var status: c_int = undefined;
-        _ = c.waitpid(root, &status, 0);
+        _ = sys.call(c.waitpid, .{ root, &status, 0 });
     }
 
     var escaped: posix.pid_t = undefined;
     const bytes = std.mem.asBytes(&escaped);
     var filled: usize = 0;
     while (filled < bytes.len) {
-        const n = c.read(report[0], bytes.ptr + filled, bytes.len - filled);
+        const n = sys.call(c.read, .{ report[0], bytes.ptr + filled, bytes.len - filled });
         if (n > 0) {
             filled += @intCast(n);
         } else if (n == 0) {
             return error.TestChildSaidNothing;
-        } else if (c.errno(@as(c_int, -1)) != .INTR) {
+        } else if (door.cErrno(@as(c_int, -1)) != .INTR) {
             return error.TestChildSaidNothing;
         }
     }
-    defer _ = c.kill(escaped, .KILL);
+    defer _ = sys.call(c.kill, .{ escaped, .KILL });
 
-    try std.testing.expect(getpgid(escaped) != root);
-    var held = Process.capture(root).?;
+    try std.testing.expect(sys.call(libc.getpgid, .{escaped}) != root);
+    var held = Process.capture(sys, root).?;
     defer held.deinit();
     try std.testing.expectEqual(@as(usize, 1), try held.signalDescendants(.KILL, root));
-    _ = c.kill(-root, .KILL);
+    _ = sys.call(c.kill, .{ -root, .KILL });
 
     const deadline: Deadline = .in(std.testing.io, .fromMilliseconds(5000));
     while (deadline.remainingMs(std.testing.io) > 0) {
-        if (c.kill(escaped, @as(posix.SIG, @fromBackingInt(@intCast(0)))) != 0 and
-            c.errno(@as(c_int, -1)) == .SRCH) return;
+        if (sys.call(c.kill, .{ escaped, @as(posix.SIG, @fromBackingInt(@intCast(0))) }) != 0 and
+            door.cErrno(@as(c_int, -1)) == .SRCH) return;
         try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
     }
     return error.TestEscapedDescendantSurvived;
@@ -1874,41 +1905,42 @@ test "a Linux stat record yields its start time, field 22" {
 }
 
 test "a captured Darwin session leader proves its group's member" {
+    const sys = door.of(std.testing.io).?;
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     var report: [2]posix.fd_t = undefined;
-    if (c.pipe(&report) != 0) return error.SkipZigTest;
-    const leader = c.fork();
+    if (sys.call(c.pipe, .{&report}) != 0) return error.SkipZigTest;
+    const leader = sys.call(c.fork, .{});
     if (leader < 0) {
-        _ = c.close(report[0]);
-        _ = c.close(report[1]);
+        _ = sys.call(c.close, .{report[0]});
+        _ = sys.call(c.close, .{report[1]});
         return error.SkipZigTest;
     }
     if (leader == 0) {
-        _ = c.close(report[0]);
-        if (c.setsid() < 0) c._exit(120);
-        const member = c.fork();
-        if (member < 0) c._exit(121);
+        _ = sys.call(c.close, .{report[0]});
+        if (sys.call(c.setsid, .{}) < 0) sys.call(c._exit, .{120});
+        const member = sys.call(c.fork, .{});
+        if (member < 0) sys.call(c._exit, .{121});
         if (member == 0) {
-            _ = c.close(report[1]);
-            while (true) _ = pause();
+            _ = sys.call(c.close, .{report[1]});
+            while (true) _ = sys.call(libc.pause, .{});
         }
-        _ = c.write(report[1], std.mem.asBytes(&member), @sizeOf(posix.pid_t));
-        _ = c.close(report[1]);
-        while (true) _ = pause();
+        _ = sys.call(c.write, .{ report[1], std.mem.asBytes(&member), @sizeOf(posix.pid_t) });
+        _ = sys.call(c.close, .{report[1]});
+        while (true) _ = sys.call(libc.pause, .{});
     }
-    _ = c.close(report[1]);
-    defer _ = c.close(report[0]);
+    _ = sys.call(c.close, .{report[1]});
+    defer _ = sys.call(c.close, .{report[0]});
     defer {
-        _ = c.kill(leader, .KILL);
+        _ = sys.call(c.kill, .{ leader, .KILL });
         var status: c_int = undefined;
-        _ = c.waitpid(leader, &status, 0);
+        _ = sys.call(c.waitpid, .{ leader, &status, 0 });
     }
     var member: posix.pid_t = undefined;
-    if (c.read(report[0], std.mem.asBytes(&member), @sizeOf(posix.pid_t)) != @sizeOf(posix.pid_t))
+    if (sys.call(c.read, .{ report[0], std.mem.asBytes(&member), @sizeOf(posix.pid_t) }) != @sizeOf(posix.pid_t))
         return error.TestChildSaidNothing;
-    defer _ = c.kill(member, .KILL);
-    const since = (try startTime(leader)).?;
-    var captured = (try captureStarted(leader, since)).?;
+    defer _ = sys.call(c.kill, .{ member, .KILL });
+    const since = (try startTime(std.testing.io, leader)).?;
+    var captured = (try captureStarted(std.testing.io, leader, since)).?;
     defer captured.deinit();
     try std.testing.expectEqual(@as(usize, 1), try captured.signalGroupSince(leader, since, .CONT));
     try std.testing.expectEqual(@as(usize, 1), try captured.signalGroupSince(leader, since, .KILL));

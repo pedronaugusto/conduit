@@ -6,6 +6,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 /// This file, so a signature can name its error sets as callers do.
 const handles = @This();
 const posix = std.posix;
@@ -23,13 +24,9 @@ const is_windows = builtin.target.os.tag == .windows;
 /// should — `pipe2`, `O_CLOEXEC`, `F_DUPFD_CLOEXEC` — because the gap between
 /// an open and a second call is a gap another thread can `fork` through. This
 /// is for the descriptors whose opening call takes no such flag.
-pub fn setCloseOnExec(fd: posix.fd_t) void {
+pub fn setCloseOnExec(sys: door.System, fd: posix.fd_t) void {
     if (is_windows) @compileError("handles.setCloseOnExec is POSIX-only");
-    setCloseOnExecPosix(fd);
-}
-
-fn setCloseOnExecPosix(fd: posix.fd_t) void {
-    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    _ = sys.callVariadic(c.fcntl, .{ fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC) });
 }
 
 /// Whether a read error means the stream has finished rather than failed.
@@ -75,6 +72,9 @@ pub fn readStreaming(
 pub const ReadAvailableError = std.Io.File.ReadStreamingError || error{
     /// No read can make progress because the destination is empty.
     EmptyBuffer,
+    /// The `Io` is `conduit.testing`'s, whose pipes the system cannot be
+    /// asked about.
+    Unsupported,
 };
 
 /// Reads what a pipe holds now into `buffer`, without waiting for more: 0
@@ -89,9 +89,10 @@ pub const ReadAvailableError = std.Io.File.ReadStreamingError || error{
 /// for as long as that runs. `f` is a pipe this process reads, as `Child`
 /// hands out; on Windows one opened for synchronous reads, as `Child`'s are.
 pub fn readAvailable(io: std.Io, f: std.Io.File, buffer: []u8) handles.ReadAvailableError!usize {
+    const sys = door.of(io) orelse return error.Unsupported;
     if (buffer.len == 0) return error.EmptyBuffer;
     while (true) {
-        const ready = if (is_windows) windowsPipeAvailable(f) else posixReadable(f.handle);
+        const ready = if (is_windows) windowsPipeAvailable(sys, f) else posixReadable(sys, f.handle);
         if (ready == 0) return 0;
         const n = f.readStreaming(io, &.{buffer[0..@min(buffer.len, ready)]}) catch |err| switch (err) {
             error.EndOfStream => return 0,
@@ -106,17 +107,17 @@ pub fn readAvailable(io: std.Io, f: std.Io.File, buffer: []u8) handles.ReadAvail
 
 /// Bytes a read of `fd` returns now without waiting: `maxInt` when it is
 /// readable, with bytes or at its end, and 0 when a read would wait.
-fn posixReadable(fd: posix.fd_t) usize {
+fn posixReadable(sys: door.System, fd: posix.fd_t) usize {
     var fds = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
     // A failed poll reads nothing rather than risk a read that waits.
-    const ready = posix.poll(&fds, 0) catch return 0;
+    const ready = sys.call(posix.poll, .{ &fds, 0 }) catch return 0;
     if (ready == 0) return 0;
     return std.math.maxInt(usize);
 }
 
 /// How many bytes the Windows pipe `f` holds, or `maxInt` when its writers
 /// are gone, which a read then reports as the end.
-fn windowsPipeAvailable(f: std.Io.File) usize {
+fn windowsPipeAvailable(sys: door.System, f: std.Io.File) usize {
     if (!is_windows) unreachable;
     // A query on an asynchronous handle can pend and retain the stack's
     // status block. Only the synchronous handles conduit creates are asked.
@@ -124,7 +125,7 @@ fn windowsPipeAvailable(f: std.Io.File) usize {
     const windows = std.os.windows;
     var status: windows.IO_STATUS_BLOCK = undefined;
     var info: windows.FILE.PIPE.LOCAL_INFORMATION = undefined;
-    return switch (windows.ntdll.NtQueryInformationFile(
+    return switch (sys.call(windows.ntdll.NtQueryInformationFile, .{
         f.handle,
         // NtQueryInformationFile writes the status block where it answers SUCCESS
         &status,
@@ -132,7 +133,7 @@ fn windowsPipeAvailable(f: std.Io.File) usize {
         &info,
         @sizeOf(@TypeOf(info)),
         .PipeLocal,
-    )) {
+    })) {
         .SUCCESS => if (info.ReadDataAvailable != 0)
             info.ReadDataAvailable
         else if (info.NamedPipeState == .CLOSING or info.NamedPipeState == .DISCONNECTED)

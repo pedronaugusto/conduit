@@ -32,6 +32,7 @@ const State = @import("child/State.zig");
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const aegis = @import("aegis");
 const spin = @import("spin.zig");
 const memory_impl = @import("memory.zig");
@@ -298,12 +299,12 @@ pub const Child = struct {
         const state = try gpa.create(State);
         errdefer gpa.destroy(state);
         state.gpa = gpa;
-        if (seam.routeOf(io) != null) return .{ .state = try child_simulated.spawn(io, configured, state) };
-        if (is_windows) return .{ .state = try child_windows.spawn(gpa, io, configured, state) };
+        const sys = door.of(io) orelse return .{ .state = try child_simulated.spawn(io, configured, state) };
+        if (is_windows) return .{ .state = try child_windows.spawn(sys, gpa, io, configured, state) };
         // A job object is what these bound, and POSIX has no such container.
         // `resource_limits` is the option that exists here.
         if (options.job_limits.any()) return error.Unsupported;
-        return .{ .state = try child_posix.spawn(gpa, io, configured, state) };
+        return .{ .state = try child_posix.spawn(sys, gpa, io, configured, state) };
     }
 
     pub const FinishError = contract.FinishError;
@@ -410,7 +411,7 @@ pub const Child = struct {
         state.identity.lock();
         defer state.identity.unlock();
         if (state.reaped.load(.acquire) == .reaped or state.identity_retired) return error.ProcessEnded;
-        return memory_impl.of(if (is_windows) state.id else state.process_id);
+        return memory_impl.of(state.sys.?, if (is_windows) state.id else state.process_id);
     }
 
     /// Containment facts for a survivor record, with no owned handles.
@@ -431,6 +432,7 @@ pub const Child = struct {
     /// Save processId and this record before starting a Reaper. Retain the saved
     /// id as the ledger key through retirement; it is not permission to signal.
     pub fn containment(child: *const Child, buffer: []u8) ContainmentError!Containment {
+        const sys = child.state.sys;
         const state = child.state;
         var record: Containment = .{ .group = state.pgid };
         if (comptime State.supervised) if (state.supervisor) |owner| {
@@ -439,7 +441,7 @@ pub const Child = struct {
         if (comptime !is_windows) if (state.cgroup.active()) {
             const path = state.cgroup.path(buffer) orelse return error.BufferTooSmall;
             const id = state.cgroup.id() orelse return error.IdentityUnavailable;
-            const boot = cgroups.bootIdentity() orelse return error.IdentityUnavailable;
+            const boot = cgroups.bootIdentityOf(sys.?) orelse return error.IdentityUnavailable;
             record.cgroup = .{ .path = path, .id = id, .boot = boot };
         };
         return record;
@@ -674,9 +676,10 @@ pub const Child = struct {
         defer @import("testing/support.zig").reap(&child, io);
         const Exit = struct {
             fn beforeWatch(owner: *Child) void {
+                const sys = owner.state.sys;
                 owner.closeStdin(testing.io);
                 const until: Deadline = .in(testing.io, .fromMilliseconds(5000));
-                while (child_exit.ask(owner.state.id) == .running) {
+                while (child_exit.ask(sys.?, owner.state.id) == .running) {
                     if (until.remainingMs(testing.io) == 0) @panic("fixture did not exit");
                     spin.yield();
                 }
@@ -766,6 +769,7 @@ pub const Child = struct {
     /// while a signaller walks a tree, and `wait` waits for the signaller to
     /// let go of the identity, for a child known to have ended.
     fn reapClaimed(child: *Child, io: std.Io, identity: enum { look, wait }) TryWaitError!?Term {
+        const sys = child.state.sys;
         if (child.state.simulated != null) return child.pollSimulated(io);
         switch (identity) {
             .look => if (!child.state.identity.tryLock()) return null,
@@ -791,7 +795,7 @@ pub const Child = struct {
             // Normal containment and every termination request share this
             // final force. Once waitid observes the root ended, its last fork
             // has finished and its group id is still ours until waitpid.
-            switch (child_exit.ask(child.state.id)) {
+            switch (child_exit.ask(sys.?, child.state.id)) {
                 .running => return null,
                 .ended => {
                     if (child.state.lineage) |tracker| if (!tracker.finish()) return null;
@@ -800,7 +804,7 @@ pub const Child = struct {
                         // Once this root has ended, a watch that saw no fork
                         // proves its private session never had another member.
                         const could_have_members = if (tree.Forks.supported) child.state.forks.any() else true;
-                        if (could_have_members) if (child.state.pgid) |pgid| tree.forceHeldGroup(pgid, child.state.id);
+                        if (could_have_members) if (child.state.pgid) |pgid| tree.forceHeldGroup(sys.?, pgid, child.state.id);
                     }
                     child.state.force_tree = false;
                 },
@@ -809,7 +813,7 @@ pub const Child = struct {
         }
         var status: c_int = undefined;
         while (true) {
-            const rc = c.waitpid(child.state.id, &status, c.W.NOHANG);
+            const rc = sys.?.call(c.waitpid, .{ child.state.id, &status, c.W.NOHANG });
             if (rc == 0) return null;
             if (rc > 0) {
                 const root_status = if (State.supervised) if (child.state.supervisor) |owner| owner.result() catch |err| {
@@ -827,13 +831,13 @@ pub const Child = struct {
                 published = true;
                 return term;
             }
-            switch (c.errno(rc)) {
+            switch (door.cErrno(rc)) {
                 .INTR => continue,
                 .CHILD => {
                     child.state.identity_retired = true;
                     return error.ReapedElsewhere;
                 },
-                else => |err| return posix.unexpectedErrno(err),
+                else => |err| return door.unexpectedErrno(err),
             }
         }
     }
@@ -956,6 +960,7 @@ pub const Child = struct {
     /// a signal whose default is to be ignored or to stop does nothing there,
     /// and what the child started is not reached.
     pub fn kill(child: *Child, io: std.Io, signal: Signal) KillError!void {
+        const sys = child.state.sys;
         if (child.state.simulated) |simulated| {
             if (child.settled() != null) return;
             if (!signal.valid()) return error.Unsupported;
@@ -1019,7 +1024,7 @@ pub const Child = struct {
         // it, so the ordinary tree gets the one signal it always did.
         // A walk that cannot hold the tree still leaves the child and its group
         // to be signalled; the incomplete pass is reported after that.
-        const walked = tree.signalDescendants(child.state.id, sig, child.state.pgid);
+        const walked = tree.signalDescendants(sys.?, child.state.id, sig, child.state.pgid);
 
         const answer = child.signalTarget(target, sig);
         const passes = if (sig == .KILL) child.killPasses(target, sig) else {};
@@ -1042,7 +1047,8 @@ pub const Child = struct {
     ///
     /// **Elsewhere** it cannot be said, and the answer is the walk.
     fn mayHaveDescendants(child: *Child) bool {
-        if (builtin.target.os.tag == .linux) return tree.hasChildren(child.state.id);
+        const sys = child.state.sys;
+        if (builtin.target.os.tag == .linux) return tree.hasChildren(sys.?, child.state.id);
         return child.state.forks.any();
     }
 
@@ -1052,10 +1058,11 @@ pub const Child = struct {
     /// been in it when the signal was sent. So it is asked again until a pass names
     /// no descendant, which for a tree that is already dead is the very next one.
     fn killPasses(child: *Child, target: posix.pid_t, sig: posix.SIG) KillError!void {
+        const sys = child.state.sys;
         var pass: u8 = 0;
         while (pass < kill_passes) : (pass += 1) {
-            const reached = tree.signalDescendants(child.state.id, sig, null);
-            _ = c.kill(target, sig);
+            const reached = tree.signalDescendants(sys.?, child.state.id, sig, null);
+            _ = sys.?.call(c.kill, .{ target, sig });
             if (try reached == 0) break;
         }
     }
@@ -1067,33 +1074,33 @@ pub const Child = struct {
     const kill_passes: u8 = 2;
 
     fn signalTarget(child: *Child, target: posix.pid_t, sig: posix.SIG) KillError!void {
-        return signalOwnedTarget(PosixSignals, child.state.id, target, sig);
+        return signalOwnedTarget(PosixSignals, child.state.sys.?, child.state.id, target, sig);
     }
 
     const PosixSignals = struct {
-        fn send(target: posix.pid_t, sig: posix.SIG) ?posix.E {
-            if (c.kill(target, sig) == 0) return null;
-            return c.errno(@as(c_int, -1));
+        fn send(sys: door.System, target: posix.pid_t, sig: posix.SIG) ?posix.E {
+            if (sys.call(c.kill, .{ target, sig }) == 0) return null;
+            return door.cErrno(@as(c_int, -1));
         }
 
-        fn ended(pid: posix.pid_t) child_exit.Ended {
-            return child_exit.ask(pid);
+        fn ended(sys: door.System, pid: posix.pid_t) child_exit.Ended {
+            return child_exit.ask(sys, pid);
         }
     };
 
-    fn signalOwnedTarget(comptime System: type, pid: posix.pid_t, target: posix.pid_t, sig: posix.SIG) KillError!void {
-        switch (System.send(target, sig) orelse return) {
+    fn signalOwnedTarget(comptime System: type, sys: door.System, pid: posix.pid_t, target: posix.pid_t, sig: posix.SIG) KillError!void {
+        switch (System.send(sys, target, sig) orelse return) {
             .PERM => {
                 // Darwin refuses a signal addressed to a process group whose only
                 // remaining member has exited and not yet been reaped. That is not
                 // a permission problem in any sense the caller can act on, so it is
                 // reported as what it is: the child is already gone.
-                if (System.ended(pid) == .ended) return;
+                if (System.ended(sys, pid) == .ended) return;
                 // A Darwin group walk can exclude an exiting root before waitid
                 // can observe it. Address the held root directly: this also
                 // distinguishes a denied live child's actual permissions from
                 // the group's empty delivery set. Identity is still held.
-                if (target < 0) return signalOwnedTarget(System, pid, pid, sig);
+                if (target < 0) return signalOwnedTarget(System, sys, pid, pid, sig);
                 return error.PermissionDenied;
             },
             // No such process: the child ended between the check above and here.
@@ -1101,7 +1108,7 @@ pub const Child = struct {
             // `kill` checked the number against the system's range; a number
             // inside it the system still refuses is one it does not have.
             .INVAL => return error.Unsupported,
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return door.unexpectedErrno(err),
         }
     }
 
@@ -1110,33 +1117,33 @@ pub const Child = struct {
         const Leaving = struct {
             var root_signalled: bool = false;
 
-            fn send(target: posix.pid_t, _: posix.SIG) ?posix.E {
+            fn send(_: door.System, target: posix.pid_t, _: posix.SIG) ?posix.E {
                 if (target < 0) return .PERM;
                 root_signalled = true;
                 return null;
             }
 
-            fn ended(_: posix.pid_t) child_exit.Ended {
+            fn ended(_: door.System, _: posix.pid_t) child_exit.Ended {
                 return .running;
             }
         };
         Leaving.root_signalled = false;
-        try signalOwnedTarget(Leaving, 123, -123, .TERM);
+        try signalOwnedTarget(Leaving, door.of(std.testing.io).?, 123, -123, .TERM);
         try std.testing.expect(Leaving.root_signalled);
     }
 
     test "a refused group still reports the held child's actual permission denial" {
         if (is_windows) return error.SkipZigTest;
         const Denied = struct {
-            fn send(_: posix.pid_t, _: posix.SIG) ?posix.E {
+            fn send(_: door.System, _: posix.pid_t, _: posix.SIG) ?posix.E {
                 return .PERM;
             }
 
-            fn ended(_: posix.pid_t) child_exit.Ended {
+            fn ended(_: door.System, _: posix.pid_t) child_exit.Ended {
                 return .running;
             }
         };
-        try std.testing.expectError(error.PermissionDenied, signalOwnedTarget(Denied, 123, -123, .TERM));
+        try std.testing.expectError(error.PermissionDenied, signalOwnedTarget(Denied, door.of(std.testing.io).?, 123, -123, .TERM));
     }
 
     pub const KillWaitError = contract.KillWaitError;
@@ -1272,6 +1279,7 @@ pub const Child = struct {
     /// moment between its leaving the job and its handle being signaled; and,
     /// past `State.Members.capacity` members, the rest.
     fn waitTreeWindows(child: *Child, io: std.Io, timeout: std.Io.Timeout) WaitTreeError!bool {
+        const sys = child.state.sys;
         if (child.state.tree_ended) return true;
         const events = &(child.state.job_events orelse return false);
         // Each look and each message that is not the answer starts nothing
@@ -1302,7 +1310,7 @@ pub const Child = struct {
             // promise: one member's end is waited for, then the job looked at.
             switch (try child.jobMember()) {
                 .held => |member| {
-                    defer windows.CloseHandle(member);
+                    defer sys.?.call(windows.CloseHandle, .{member});
                     reactor.wait(io, .{ .object = member }, until) catch |err| switch (err) {
                         error.Timeout => return false,
                         error.Canceled => return error.Canceled,
@@ -1682,6 +1690,7 @@ pub const Child = struct {
     /// The end of a run nobody will finish: `.kill` and the reap, with
     /// cancelation held off, since the cancelation is usually why.
     fn abandon(child: *Child, io: std.Io) void {
+        const sys = child.state.sys;
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
         // The run may have failed while draining after normal publication.
@@ -1689,7 +1698,7 @@ pub const Child = struct {
         // or group number never becomes signalling authority again.
         const state = child.state;
         if (is_windows) {
-            if (state.job) |job| _ = win32.TerminateJobObject(job, 1);
+            if (state.job) |job| _ = sys.?.call(win32.TerminateJobObject, .{ job, 1 });
         } else if (state.cgroup.active()) _ = state.cgroup.kill();
         // The run's own error is the one returned, and `deinit` returns none:
         // a child that cannot be killed or reaped here goes to the program's log.
@@ -1896,11 +1905,14 @@ pub const Child = struct {
     /// waited on as readable and read once it is.
     const Reads = if (is_windows) struct {
         calls: [2]reactor.kernel.Overlapped,
+        /// The child's leave, for the reads made on its pipes.
+        sys: door.System,
         spares: [2][64 * 1024]u8,
         landings: [2]Landing,
         buffers: [2][]u8,
 
-        fn init(reads: *Reads) error{SystemResources}!void {
+        fn init(reads: *Reads, sys: door.System) error{SystemResources}!void {
+            reads.sys = sys;
             reads.calls[0] = try .init();
             errdefer reads.calls[0].deinit();
             reads.calls[1] = try .init();
@@ -1917,7 +1929,7 @@ pub const Child = struct {
             const call = &reads.calls[i];
             while (!call.outstanding) {
                 reads.landings[i], reads.buffers[i] = prepare(into, max_bytes, &reads.spares[i]);
-                const at_once = call.start(beginRead, f.handle, ReadCall{ .handle = f.handle, .buffer = reads.buffers[i] }) orelse break;
+                const at_once = call.start(beginRead, f.handle, ReadCall{ .handle = f.handle, .buffer = reads.buffers[i], .sys = reads.sys }) orelse break;
                 if (reads.finish(i, at_once, into)) return null;
             }
             return call;
@@ -1954,21 +1966,21 @@ pub const Child = struct {
             for (&reads.calls) |*call| {
                 if (!call.outstanding) continue;
                 call.cancel();
-                while (!call.ended()) _ = win32.WaitForSingleObject(call.event, win32.infinite);
+                while (!call.ended()) _ = reads.sys.call(win32.WaitForSingleObject, .{ call.event, win32.infinite });
                 _ = call.take();
             }
         }
     } else struct {
-        fn init(_: *Reads) error{SystemResources}!void {}
+        fn init(_: *Reads, _: door.System) error{SystemResources}!void {}
         fn deinit(_: *Reads) void {}
         fn stop(_: *Reads) void {}
     };
 
     /// What an overlapped read of a stream is issued with.
-    const ReadCall = struct { handle: std.Io.File.Handle, buffer: []u8 };
+    const ReadCall = struct { handle: std.Io.File.Handle, buffer: []u8, sys: door.System };
 
     fn beginRead(call: ReadCall, iosb: *windows.IO_STATUS_BLOCK, signal: reactor.kernel.Completion) windows.NTSTATUS {
-        return windows.ntdll.NtReadFile(
+        return call.sys.call(windows.ntdll.NtReadFile, .{
             call.handle,
             signal.event,
             null,
@@ -1978,7 +1990,7 @@ pub const Child = struct {
             std.math.lossyCast(windows.ULONG, call.buffer.len),
             null,
             null,
-        );
+        });
     }
 
     /// `output` on one task: the streams and the child's end are waited on
@@ -2017,7 +2029,7 @@ pub const Child = struct {
         }
         var reads: Reads = undefined;
         // No event for a read to signal is a stream that cannot be read.
-        reads.init() catch return error.ReadFailed;
+        reads.init(child.state.sys.?) catch return error.ReadFailed;
         defer reads.deinit();
         // Runs first: no call is outstanding into a buffer that goes.
         defer reads.stop();
@@ -2198,13 +2210,15 @@ pub const Child = struct {
     //======================================================================
 
     fn closeHandles(child: *Child) void {
-        windows.CloseHandle(child.state.id);
-        windows.CloseHandle(child.state.thread);
+        const sys = child.state.sys;
+        sys.?.call(windows.CloseHandle, .{child.state.id});
+        sys.?.call(windows.CloseHandle, .{child.state.thread});
         child.state.handles_open = false;
     }
 
     /// Closes the job under the selected lifecycle policy. Idempotent.
     fn closeJob(child: *Child, io: std.Io) void {
+        const sys = child.state.sys;
         // What the job reports stops before the job is closed. A contained job
         // ends its members here and posts that; nothing reads the final message,
         // and the job must not report to what has gone.
@@ -2212,21 +2226,22 @@ pub const Child = struct {
             events.detach(io);
             child.state.job_events = null;
         }
-        for (child.state.members.slice()) |member| windows.CloseHandle(member);
+        for (child.state.members.slice()) |member| sys.?.call(windows.CloseHandle, .{member});
         child.state.members.len = 0;
         const job = child.state.job orelse return;
         child.state.job = null;
-        windows.CloseHandle(job);
+        sys.?.call(windows.CloseHandle, .{job});
     }
 
     fn tryWaitWindows(child: *Child, io: std.Io) TryWaitError!?Term {
-        switch (win32.WaitForSingleObject(child.state.id, 0)) {
+        const sys = child.state.sys;
+        switch (sys.?.call(win32.WaitForSingleObject, .{ child.state.id, 0 })) {
             win32.wait_object_0 => {},
             win32.wait_timeout => return null,
-            else => return win32.unexpected(windows.GetLastError()),
+            else => return door.unexpectedWin32(sys.?.call(windows.GetLastError, .{})),
         }
         var code: windows.DWORD = undefined;
-        const term: Term = if (win32.GetExitCodeProcess(child.state.id, &code) != .FALSE)
+        const term: Term = if (sys.?.call(win32.GetExitCodeProcess, .{ child.state.id, &code }) != .FALSE)
             .{ .exited = code }
         else
             .{ .unknown = 0 };
@@ -2241,21 +2256,23 @@ pub const Child = struct {
 
     /// Whether the job holds no process now, by its own accounting.
     fn jobEmpty(child: *Child) std.Io.UnexpectedError!bool {
+        const sys = child.state.sys;
         const job = child.state.job orelse return error.Unexpected;
         var counts: win32.JobObjectBasicAccountingInformation = undefined;
-        if (win32.QueryInformationJobObject(job, win32.job_object_basic_accounting_information, &counts, @sizeOf(@TypeOf(counts)), null) == .FALSE)
-            return win32.unexpected(windows.GetLastError());
+        if (sys.?.call(win32.QueryInformationJobObject, .{ job, win32.job_object_basic_accounting_information, &counts, @sizeOf(@TypeOf(counts)), null }) == .FALSE)
+            return door.unexpectedWin32(sys.?.call(windows.GetLastError, .{}));
         return counts.ActiveProcesses == 0;
     }
 
     /// Holds every process the job lists now, as `holdMember` holds one.
     fn holdMembers(child: *Child) std.Io.UnexpectedError!void {
+        const sys = child.state.sys;
         const job = child.state.job orelse return error.Unexpected;
         var list: win32.JobObjectBasicProcessIdList = undefined;
-        if (win32.QueryInformationJobObject(job, win32.job_object_basic_process_id_list, &list, @sizeOf(@TypeOf(list)), null) == .FALSE) switch (windows.GetLastError()) {
+        if (sys.?.call(win32.QueryInformationJobObject, .{ job, win32.job_object_basic_process_id_list, &list, @sizeOf(@TypeOf(list)), null }) == .FALSE) switch (sys.?.call(windows.GetLastError, .{})) {
             // More than the list holds: the first ones are listed.
             .MORE_DATA => {},
-            else => |err| return win32.unexpected(err),
+            else => |err| return door.unexpectedWin32(err),
         };
         for (list.ProcessIdList[0..@min(list.NumberOfProcessIdsInList, list.ProcessIdList.len)]) |listed| {
             child.holdMember(std.math.cast(windows.DWORD, listed) orelse continue);
@@ -2267,14 +2284,15 @@ pub const Child = struct {
     /// left to the job's accounting; an id that ended and was given to a
     /// process outside the job is not held (`IsProcessInJob`).
     fn holdMember(child: *Child, id: windows.DWORD) void {
+        const sys = child.state.sys;
         const job = child.state.job orelse return;
         const members = &child.state.members;
-        for (members.slice()) |member| if (win32.GetProcessId(member) == id) return;
+        for (members.slice()) |member| if (sys.?.call(win32.GetProcessId, .{member}) == id) return;
         if (members.len == State.Members.capacity) return;
-        const handle = win32.OpenProcess(win32.synchronize | win32.process_query_limited_information, .FALSE, id) orelse return;
+        const handle = sys.?.call(win32.OpenProcess, .{ win32.synchronize | win32.process_query_limited_information, .FALSE, id }) orelse return;
         var in_job: windows.BOOL = .FALSE;
-        if (win32.IsProcessInJob(handle, job, &in_job) == .FALSE or in_job == .FALSE) {
-            windows.CloseHandle(handle);
+        if (sys.?.call(win32.IsProcessInJob, .{ handle, job, &in_job }) == .FALSE or in_job == .FALSE) {
+            sys.?.call(windows.CloseHandle, .{handle});
             return;
         }
         members.handles[members.len] = handle;
@@ -2283,8 +2301,9 @@ pub const Child = struct {
 
     /// A held member whose handle is not yet signaled: one that has not ended.
     fn liveMember(child: *Child) ?windows.HANDLE {
+        const sys = child.state.sys;
         for (child.state.members.slice()) |member| {
-            if (win32.WaitForSingleObject(member, 0) != win32.wait_object_0) return member;
+            if (sys.?.call(win32.WaitForSingleObject, .{ member, 0 }) != win32.wait_object_0) return member;
         }
         return null;
     }
@@ -2304,18 +2323,19 @@ pub const Child = struct {
     /// job, by the time it is opened: what is opened is held only if it is
     /// in this job (`IsProcessInJob`).
     fn jobMember(child: *Child) std.Io.UnexpectedError!JobMember {
+        const sys = child.state.sys;
         const job = child.state.job orelse return error.Unexpected;
         var list: win32.JobObjectBasicProcessIdList = undefined;
-        if (win32.QueryInformationJobObject(job, win32.job_object_basic_process_id_list, &list, @sizeOf(@TypeOf(list)), null) == .FALSE) switch (windows.GetLastError()) {
+        if (sys.?.call(win32.QueryInformationJobObject, .{ job, win32.job_object_basic_process_id_list, &list, @sizeOf(@TypeOf(list)), null }) == .FALSE) switch (sys.?.call(windows.GetLastError, .{})) {
             // More than the list holds: the first ones are listed.
             .MORE_DATA => {},
-            else => |err| return win32.unexpected(err),
+            else => |err| return door.unexpectedWin32(err),
         };
         var unopenable = false;
         for (list.ProcessIdList[0..@min(list.NumberOfProcessIdsInList, list.ProcessIdList.len)]) |listed| {
             const id = std.math.cast(windows.DWORD, listed) orelse continue;
-            const handle = win32.OpenProcess(win32.synchronize | win32.process_query_limited_information, .FALSE, id) orelse {
-                switch (windows.GetLastError()) {
+            const handle = sys.?.call(win32.OpenProcess, .{ win32.synchronize | win32.process_query_limited_information, .FALSE, id }) orelse {
+                switch (sys.?.call(windows.GetLastError, .{})) {
                     // No process has the id any more.
                     .INVALID_PARAMETER => {},
                     else => unopenable = true,
@@ -2323,8 +2343,8 @@ pub const Child = struct {
                 continue;
             };
             var in_job: windows.BOOL = .FALSE;
-            if (win32.IsProcessInJob(handle, job, &in_job) != .FALSE and in_job != .FALSE) return .{ .held = handle };
-            windows.CloseHandle(handle);
+            if (sys.?.call(win32.IsProcessInJob, .{ handle, job, &in_job }) != .FALSE and in_job != .FALSE) return .{ .held = handle };
+            sys.?.call(windows.CloseHandle, .{handle});
         }
         return if (unopenable) .unopenable else .gone;
     }
@@ -2355,12 +2375,13 @@ pub const Child = struct {
             try child.releaseJobSurvivors();
         }
         pub fn end(child: *Child) Child.TryWaitError!void {
+            const sys = child.state.sys;
             const job = child.state.job orelse return error.Unexpected;
             // Every member is held before the job is ended and after, so that
             // its end is read from its handle, not the job's accounting.
             try child.holdMembers();
-            if (win32.TerminateJobObject(job, 1) == .FALSE)
-                return win32.unexpected(windows.GetLastError());
+            if (sys.?.call(win32.TerminateJobObject, .{ job, 1 }) == .FALSE)
+                return door.unexpectedWin32(sys.?.call(windows.GetLastError, .{}));
             try child.holdMembers();
         }
         pub fn empty(child: *Child) Child.TryWaitError!bool {
@@ -2403,16 +2424,18 @@ pub const Child = struct {
     /// Release only kill-on-close, retaining every resource limit the caller
     /// chose. Failure leaves the process handles and status available to retry.
     fn releaseJobSurvivors(child: *Child) TryWaitError!void {
+        const sys = child.state.sys;
         const job = child.state.job orelse return;
         var limits: win32.JobObjectExtendedLimitInformation = undefined;
-        if (win32.QueryInformationJobObject(job, win32.job_object_extended_limit_information, &limits, @sizeOf(@TypeOf(limits)), null) == .FALSE)
-            return win32.unexpected(windows.GetLastError());
+        if (sys.?.call(win32.QueryInformationJobObject, .{ job, win32.job_object_extended_limit_information, &limits, @sizeOf(@TypeOf(limits)), null }) == .FALSE)
+            return door.unexpectedWin32(sys.?.call(windows.GetLastError, .{}));
         limits.BasicLimitInformation.LimitFlags &= ~win32.job_object_limit_kill_on_job_close;
-        if (win32.SetInformationJobObject(job, win32.job_object_extended_limit_information, &limits, @sizeOf(@TypeOf(limits))) == .FALSE)
-            return win32.unexpected(windows.GetLastError());
+        if (sys.?.call(win32.SetInformationJobObject, .{ job, win32.job_object_extended_limit_information, &limits, @sizeOf(@TypeOf(limits)) }) == .FALSE)
+            return door.unexpectedWin32(sys.?.call(windows.GetLastError, .{}));
     }
 
     fn killWindows(child: *Child, signal: Signal) KillError!void {
+        const sys = child.state.sys;
         const event: windows.DWORD = switch (signal) {
             .interrupt => win32.ctrl_c_event,
             .terminate => win32.ctrl_break_event,
@@ -2428,17 +2451,18 @@ pub const Child = struct {
             .interrupt => return error.Unsupported,
             else => return child.terminateWindows(),
         };
-        if (win32.GenerateConsoleCtrlEvent(event, group) != .FALSE) return;
-        return switch (windows.GetLastError()) {
+        if (sys.?.call(win32.GenerateConsoleCtrlEvent, .{ event, group }) != .FALSE) return;
+        return switch (sys.?.call(windows.GetLastError, .{})) {
             .ACCESS_DENIED => error.PermissionDenied,
             // The group is gone, which is the Windows spelling of "the child ended
             // between the check and here".
             .INVALID_PARAMETER, .INVALID_HANDLE => {},
-            else => |err| win32.unexpected(err),
+            else => |err| door.unexpectedWin32(err),
         };
     }
 
     fn terminateWindows(child: *Child) KillError!void {
+        const sys = child.state.sys;
         // The job rather than the process, so what the child started goes with it.
         // `TerminateJobObject` is the same uncatchable end as `TerminateProcess`,
         // applied to the whole set, and the exit code is the same 1.
@@ -2448,21 +2472,21 @@ pub const Child = struct {
             // and the kill goes on: a member not held is still ended with the
             // job, though a wait may then answer before its handle is signaled.
             child.holdMembers() catch |err| log.warn("the job's members could not be listed before its end ({t})", .{err});
-            if (win32.TerminateJobObject(job, 1) != .FALSE) {
+            if (sys.?.call(win32.TerminateJobObject, .{ job, 1 }) != .FALSE) {
                 child.holdMembers() catch |err| log.warn("the job's members could not be listed after its end ({t})", .{err});
                 return;
             }
         }
-        if (win32.TerminateProcess(child.state.id, 1) != .FALSE) return;
-        return switch (windows.GetLastError()) {
+        if (sys.?.call(win32.TerminateProcess, .{ child.state.id, 1 }) != .FALSE) return;
+        return switch (sys.?.call(windows.GetLastError, .{})) {
             .ACCESS_DENIED => {
                 // Usually this means the process has already exited. Observe it
                 // without reaping while signal delivery owns the identity.
-                if (win32.WaitForSingleObject(child.state.id, 0) == win32.wait_object_0) return;
+                if (sys.?.call(win32.WaitForSingleObject, .{ child.state.id, 0 }) == win32.wait_object_0) return;
                 return error.PermissionDenied;
             },
             .INVALID_HANDLE => {},
-            else => |err| win32.unexpected(err),
+            else => |err| door.unexpectedWin32(err),
         };
     }
 
@@ -2568,6 +2592,7 @@ pub const Child = struct {
     }
 
     test "output of an exited Darwin child needs no reader task" {
+        const sys: ?door.System = door.of(std.testing.io);
         if (is_windows) return error.SkipZigTest;
         if (!tree.Forks.supported) return error.SkipZigTest;
         const testing = std.testing;
@@ -2579,7 +2604,7 @@ pub const Child = struct {
         defer child.deinit(io);
         defer @import("testing/support.zig").reap(&child, io);
         const until: Deadline = .in(io, .fromSeconds(5));
-        while (child_exit.ask(child.state.id) == .running) {
+        while (child_exit.ask(sys.?, child.state.id) == .running) {
             if (until.remainingMs(io) == 0) return error.TestChildDidNotExit;
             try std.Io.sleep(io, .fromMilliseconds(1), .awake);
         }
@@ -2666,6 +2691,7 @@ pub const Child = struct {
     }
 
     test "a reap reported elsewhere retires the identity before kill can use its number" {
+        const sys: ?door.System = door.of(std.testing.io);
         if (is_windows) return error.SkipZigTest;
         const testing = std.testing;
         const io = testing.io;
@@ -2676,8 +2702,8 @@ pub const Child = struct {
         });
         defer child.deinit(io);
         var status: c_int = undefined;
-        while (c.waitpid(child.state.id, &status, 0) < 0) {
-            if (c.errno(@as(c_int, -1)) != .INTR) return error.TestWaitFailed;
+        while (sys.?.call(c.waitpid, .{ child.state.id, &status, 0 }) < 0) {
+            if (door.cErrno(@as(c_int, -1)) != .INTR) return error.TestWaitFailed;
         }
         try testing.expectError(error.ReapedElsewhere, child.tryWait(io));
         try testing.expectError(error.ReapedElsewhere, child.result());

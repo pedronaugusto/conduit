@@ -30,6 +30,20 @@
       "reason": "a Windows named pipe pair, made with the native calls that choose each end's overlapped mode"
     },
     {
+      "file": "src/libc.zig",
+      "rules": [
+        "P007"
+      ],
+      "reason": "the C library calls conduit makes that std.c does not declare"
+    },
+    {
+      "file": "src/door.zig",
+      "rules": [
+        "P007"
+      ],
+      "reason": "the one door to the system: every binding's call made through it, under an Io with no route"
+    },
+    {
       "file": "src/supervisor.zig",
       "rules": [
         "P007"

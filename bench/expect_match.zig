@@ -44,7 +44,7 @@ fn feed(io: Io, file: Io.File, total: usize) void {
 }
 
 fn wait(io: Io, gpa: std.mem.Allocator, row: Row, total: usize) !u64 {
-    const fds = try conduit.pipe(.{});
+    const fds = try conduit.pipe(io, .{});
     var read = conduit.held.own(fds[0]);
     defer read.deinit(io);
     var write = conduit.held.own(fds[1]);

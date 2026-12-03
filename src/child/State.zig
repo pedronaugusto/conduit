@@ -1,6 +1,7 @@
 //! The child lifecycle, shared only by the process implementation and Reaper.
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const aegis = @import("aegis");
 const Child = @import("contract.zig");
 const windows = std.os.windows;
@@ -25,6 +26,9 @@ stdout: ?OwnedFile = null,
 stderr: ?OwnedFile = null,
 pty: ?Pty.Master = null,
 gpa: std.mem.Allocator,
+/// The leave the child was spawned under, for every call made on it; null
+/// for a simulation's child, which the route answers for.
+sys: ?door.System = null,
 /// The spawn's one descendant lifecycle policy.
 descendants: Child.Descendants = .survive,
 /// Completion of the platform scope, independent of recovering root status.

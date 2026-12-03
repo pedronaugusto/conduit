@@ -50,6 +50,8 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
+const libc = @import("libc");
 const aegis = @import("aegis");
 const reactor = @import("reactor");
 const posix = std.posix;
@@ -80,6 +82,7 @@ pub fn pidOf(name: []const u8) ?posix.pid_t {
 }
 
 test "a /proc name is a process id or none" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // A Windows process is a handle, never a /proc name.
     try std.testing.expectEqual(@as(?posix.pid_t, 4012), pidOf("4012"));
     try std.testing.expectEqual(@as(?posix.pid_t, null), pidOf("self"));
     try std.testing.expectEqual(@as(?posix.pid_t, null), pidOf(""));
@@ -89,18 +92,25 @@ test "a /proc name is a process id or none" {
 
 /// The boot that gives a recorded directory inode its meaning.
 /// A complete UUID is required; a partial read never becomes an identity.
-pub fn bootIdentity() ?[36]u8 {
+/// `null` under `conduit.testing`'s `Io`, a simulation, which boots no
+/// system of its own.
+pub fn bootIdentity(io: std.Io) ?[36]u8 {
+    return bootIdentityOf(door.of(io) orelse return null);
+}
+
+/// `bootIdentity` on leave already had.
+pub fn bootIdentityOf(sys: door.System) ?[36]u8 {
     // FreeBSD has no boot id: its boot time, the same until the next boot.
-    if (comptime @import("freebsd.zig").supported) return @import("freebsd.zig").bootIdentity();
+    if (comptime @import("freebsd.zig").supported) return @import("freebsd.zig").bootIdentity(sys);
     if (comptime !supported) return null;
-    const fd = c.open("/proc/sys/kernel/random/boot_id", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    const fd = sys.callVariadic(c.open, .{ "/proc/sys/kernel/random/boot_id", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
     if (fd < 0) return null;
-    defer _ = c.close(fd);
+    defer _ = sys.call(c.close, .{fd});
     var boot: [36]u8 = undefined;
     var filled: usize = 0;
     while (filled < boot.len) {
-        const n = c.read(fd, boot[filled..].ptr, boot.len - filled);
-        if (n < 0 and c.errno(n) == .INTR) continue;
+        const n = sys.call(c.read, .{ fd, boot[filled..].ptr, boot.len - filled });
+        if (n < 0 and door.cErrno(n) == .INTR) continue;
         if (n <= 0) return null;
         filled += @intCast(n);
     }
@@ -131,12 +141,12 @@ test "a boot identity is a whole UUID and nothing else" {
     try std.testing.expect(parseBootIdentity("0f6c1c1e_8a3b-4d2e-9f10-2b7a5c4d3e21") == null);
     try std.testing.expect(parseBootIdentity("0f6c1c1e-8a3b-4d2e-9f10-2b7a5c4d3e2g") == null);
     if (comptime supported) {
-        if (bootIdentity()) |boot| try std.testing.expect(parseBootIdentity(&boot) != null);
+        if (bootIdentity(std.testing.io)) |boot| try std.testing.expect(parseBootIdentity(&boot) != null);
     } else if (comptime @import("freebsd.zig").supported) {
         // FreeBSD's is its boot time, not a UUID: always there, and one per boot.
-        const boot = bootIdentity() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqualStrings(&boot, &(bootIdentity() orelse return error.TestUnexpectedResult));
-    } else try std.testing.expect(bootIdentity() == null);
+        const boot = bootIdentity(std.testing.io) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(&boot, &(bootIdentity(std.testing.io) orelse return error.TestUnexpectedResult));
+    } else try std.testing.expect(bootIdentity(std.testing.io) == null);
 }
 
 /// Test builds only: what lets a test run a child on the walk where a cgroup
@@ -180,9 +190,9 @@ const Place = struct {
 
     /// Where a new cgroup may be made, or `null`: found on the first call,
     /// which another task waits for on `io`.
-    fn usable(io: std.Io) ?[:0]const u8 {
+    fn usable(io: std.Io, sys: door.System) ?[:0]const u8 {
         if (refused.load(.monotonic) == .refused) return null;
-        _ = found.getOrInit(io, {}, fill);
+        _ = found.getOrInit(io, sys, fill);
         return path();
     }
 
@@ -190,17 +200,17 @@ const Place = struct {
         refused.store(.refused, .monotonic);
     }
 
-    fn fill(_: void, place: *Found) void {
+    fn fill(sys: door.System, place: *Found) void {
         place.* = .{};
-        place.here = find(place);
+        place.here = find(sys, place);
     }
 
-    fn find(place: *Found) bool {
+    fn find(sys: door.System, place: *Found) bool {
         var own_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const own = ownCgroup(&own_buffer) orelse return false;
+        const own = ownCgroup(sys, &own_buffer) orelse return false;
         var mount_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const mount = cgroup2Mount(&mount_buffer, &root_buffer) orelse return false;
+        const mount = cgroup2Mount(sys, &mount_buffer, &root_buffer) orelse return false;
 
         // The hierarchy may be mounted from below its root (a bind mount of a
         // subtree), in which case this process's path starts with it.
@@ -221,20 +231,20 @@ const Place = struct {
         // cgroup at once, and this file does not pretend otherwise.
         var kill_buffer: [std.Io.Dir.max_path_bytes + 16]u8 = undefined;
         const kill_path = std.mem.printSentinel(&kill_buffer, "{s}/cgroup.kill", .{joined}, 0) catch return false;
-        return c.faccessat(c.AT.FDCWD, kill_path, 0, 0) == 0;
+        return sys.call(c.faccessat, .{ c.AT.FDCWD, kill_path, 0, 0 }) == 0;
     }
 };
 
 /// This process's path in the cgroup v2 hierarchy, from the `0::` line of
 /// `/proc/self/cgroup`. `null` on a system with no such line (cgroup v1
 /// only), or for a cgroup that has been removed.
-fn ownCgroup(buffer: []u8) ?[]const u8 {
-    const fd = c.open("/proc/self/cgroup", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+fn ownCgroup(sys: door.System, buffer: []u8) ?[]const u8 {
+    const fd = sys.callVariadic(c.open, .{ "/proc/self/cgroup", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
     if (fd < 0) return null;
-    defer _ = c.close(fd);
+    defer _ = sys.call(c.close, .{fd});
     var filled: usize = 0;
     while (filled < buffer.len) {
-        const n = c.read(fd, buffer[filled..].ptr, buffer.len - filled);
+        const n = sys.call(c.read, .{ fd, buffer[filled..].ptr, buffer.len - filled });
         if (n <= 0) break;
         filled += @intCast(n);
     }
@@ -270,18 +280,18 @@ const Mount = struct { point: []const u8, root: []const u8 };
 /// Where the cgroup v2 hierarchy is mounted, and from which of its
 /// directories: the first `cgroup2` line of `/proc/self/mountinfo`. Read a
 /// line at a time, since the file has no bound.
-fn cgroup2Mount(point_buffer: []u8, root_buffer: []u8) ?Mount {
-    const fd = c.open("/proc/self/mountinfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+fn cgroup2Mount(sys: door.System, point_buffer: []u8, root_buffer: []u8) ?Mount {
+    const fd = sys.callVariadic(c.open, .{ "/proc/self/mountinfo", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
     if (fd < 0) return null;
-    defer _ = c.close(fd);
-    return cgroup2MountIn(fd, point_buffer, root_buffer);
+    defer _ = sys.call(c.close, .{fd});
+    return cgroup2MountIn(sys, fd, point_buffer, root_buffer);
 }
 
 /// The longest `mountinfo` line read whole; a longer one is read past.
 const mountinfo_window = 8192;
 
 /// `cgroup2Mount`, over the `mountinfo` open at `fd`.
-fn cgroup2MountIn(fd: c.fd_t, point_buffer: []u8, root_buffer: []u8) ?Mount {
+fn cgroup2MountIn(sys: door.System, fd: c.fd_t, point_buffer: []u8, root_buffer: []u8) ?Mount {
     var window: [mountinfo_window]u8 = undefined;
     var held: usize = 0;
     var at_end = false;
@@ -290,7 +300,7 @@ fn cgroup2MountIn(fd: c.fd_t, point_buffer: []u8, root_buffer: []u8) ?Mount {
     var skipping = false;
     while (true) {
         if (!at_end and held < window.len) {
-            const n = c.read(fd, window[held..].ptr, window.len - held);
+            const n = sys.call(c.read, .{ fd, window[held..].ptr, window.len - held });
             if (n <= 0) at_end = true else held += @intCast(n);
         }
         const newline = std.mem.findScalar(u8, window[0..held], '\n') orelse {
@@ -466,7 +476,7 @@ fn Fuzz(comptime shakedown: type) type {
             defer handle.close(io);
             var point_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const found = cgroup2MountIn(handle.handle, &point_buffer, &root_buffer);
+            const found = cgroup2MountIn(door.of(std.testing.io).?, handle.handle, &point_buffer, &root_buffer);
             if (expected) |want| {
                 try std.testing.expectEqualStrings(want.root, found.?.root);
                 try std.testing.expectEqualStrings(want.point, found.?.point);
@@ -573,11 +583,11 @@ const Name = struct {
     }
 
     /// `true` once the cgroup is gone, whoever removed it.
-    fn remove(name: Name) bool {
+    fn remove(name: Name, sys: door.System) bool {
         var buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
         const at = name.path(&buffer) orelse return true;
-        if (c.rmdir(at) == 0) return true;
-        return c.errno(@as(c_int, -1)) != .BUSY;
+        if (sys.call(c.rmdir, .{at}) == 0) return true;
+        return door.cErrno(@as(c_int, -1)) != .BUSY;
     }
 };
 
@@ -597,7 +607,7 @@ const Leftovers = struct {
         };
         // Bounded retention: a directory past the bound remains for the
         // owner of this process's cgroup, with no later by-name removal.
-        _ = c.close(cgroup.dir);
+        if (cgroup.sys) |sys| _ = sys.call(c.close, .{cgroup.dir});
     }
 
     fn sweep() void {
@@ -610,7 +620,7 @@ const Leftovers = struct {
             } else if (cgroup.namedIdentity() == .gone) {
                 // The original is gone or no longer has our name. Retire
                 // only its handle; the replacement belongs to somebody else.
-                _ = c.close(cgroup.dir);
+                if (cgroup.sys) |sys| _ = sys.call(c.close, .{cgroup.dir});
                 slot.* = null;
             }
         };
@@ -630,15 +640,18 @@ const LinuxCgroup = struct {
     dir: posix.fd_t,
     /// Private: the directory's name, and the process that owns it.
     name: Name,
+    /// Private: the leave it was made under, for the calls made on it;
+    /// null for none.
+    sys: ?door.System,
 
-    fn init(dir: posix.fd_t, name: Name) LinuxCgroup {
-        return .{ .dir = dir, .name = name };
+    fn init(sys: door.System, dir: posix.fd_t, name: Name) LinuxCgroup {
+        return .{ .dir = dir, .name = name, .sys = sys };
     }
 
     pub const Recorded = LinuxRecorded;
 
     /// No cgroup: the directory is -1, and the name is not owned.
-    pub const none: LinuxCgroup = .{ .dir = -1, .name = .{ .owner = -1, .sequence = std.math.maxInt(u32) } };
+    pub const none: LinuxCgroup = .{ .dir = -1, .name = .{ .owner = -1, .sequence = std.math.maxInt(u32) }, .sys = null };
 
     pub fn active(cgroup: *const LinuxCgroup) bool {
         return cgroup.dir >= 0;
@@ -647,7 +660,8 @@ const LinuxCgroup = struct {
     /// The directory inode that identifies this cgroup for this boot.
     pub fn id(cgroup: *const LinuxCgroup) ?u64 {
         if (!cgroup.active()) return null;
-        return inodeAt(cgroup.dir, "", std.os.linux.AT.EMPTY_PATH);
+        const sys = cgroup.sys orelse return null;
+        return inodeAt(sys, cgroup.dir, "", std.os.linux.AT.EMPTY_PATH);
     }
 
     /// Open a cgroup recorded by an earlier run only while `path` still
@@ -655,8 +669,8 @@ const LinuxCgroup = struct {
     /// directory for all member operations; a replacement at the same path
     /// can never become their target. The caller must also compare a recorded
     /// boot id, since inode identities are only valid within one boot.
-    pub fn openRecorded(path_name: []const u8, recorded_id: u64) ?Recorded {
-        return Recorded.open(path_name, recorded_id);
+    pub fn openRecorded(io: std.Io, path_name: []const u8, recorded_id: u64) ?Recorded {
+        return Recorded.open(door.of(io) orelse return null, path_name, recorded_id);
     }
 
     /// A new cgroup for a child about to be started, and the descriptor the
@@ -664,17 +678,18 @@ const LinuxCgroup = struct {
     /// one, and from then on.
     pub fn prepare(io: std.Io) ?Pending {
         if (builtin.is_test and testing_hook.cgroups.load(.monotonic) == .off) return null;
-        _ = Place.usable(io) orelse return null;
+        const sys = door.of(io) orelse return null;
+        _ = Place.usable(io, sys) orelse return null;
         Leftovers.sweep();
 
-        const owner = c.getpid();
+        const owner = sys.call(c.getpid, .{});
         var tries: u8 = 0;
         const name: Name = while (tries < 8) : (tries += 1) {
             const candidate: Name = .{ .owner = owner, .sequence = sequence.fetchAddWrapping(.fromRaw(1), .monotonic).raw() };
             var buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
             const at = candidate.path(&buffer) orelse return null;
-            if (c.mkdir(at, 0o755) == 0) break candidate;
-            switch (c.errno(@as(c_int, -1))) {
+            if (sys.call(c.mkdir, .{ at, 0o755 }) == 0) break candidate;
+            switch (door.cErrno(@as(c_int, -1))) {
                 // Left by an earlier process that had this pid.
                 .EXIST => continue,
                 // Read-only, not this process's to write, or gone: not here.
@@ -690,19 +705,19 @@ const LinuxCgroup = struct {
 
         var buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
         const at = name.path(&buffer) orelse return null;
-        const dir = c.open(at, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .PATH = true, .CLOEXEC = true });
+        const dir = sys.callVariadic(c.open, .{ at, std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .PATH = true, .CLOEXEC = true } });
         if (dir < 0) {
-            _ = name.remove();
+            _ = name.remove(sys);
             return null;
         }
-        const procs = c.openat(dir, "cgroup.procs", .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
+        const procs = sys.callVariadic(c.openat, .{ dir, "cgroup.procs", std.c.O{ .ACCMODE = .WRONLY, .CLOEXEC = true } });
         if (procs < 0) {
-            _ = c.close(dir);
-            _ = name.remove();
+            _ = sys.call(c.close, .{dir});
+            _ = name.remove(sys);
             Place.refuse();
             return null;
         }
-        return Pending.init(init(dir, name), procs);
+        return Pending.init(sys, init(sys, dir, name), procs);
     }
 
     /// Where the cgroup is, for a report or a test.
@@ -714,13 +729,14 @@ const LinuxCgroup = struct {
     const NamedIdentity = enum { matching, gone, unknown };
 
     fn namedIdentity(cgroup: *const LinuxCgroup) NamedIdentity {
+        const sys = cgroup.sys orelse return .unknown;
         const owned_id = cgroup.id() orelse return .unknown;
         var buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
         const at = cgroup.path(&buffer) orelse return .unknown;
-        const current = c.open(at, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .PATH = true, .NOFOLLOW = true, .CLOEXEC = true });
-        if (current < 0) return if (c.errno(@as(c_int, -1)) == .NOENT) .gone else .unknown;
-        defer _ = c.close(current);
-        const check = init(current, cgroup.name);
+        const current = sys.callVariadic(c.open, .{ at, std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .PATH = true, .NOFOLLOW = true, .CLOEXEC = true } });
+        if (current < 0) return if (door.cErrno(@as(c_int, -1)) == .NOENT) .gone else .unknown;
+        defer _ = sys.call(c.close, .{current});
+        const check = init(sys, current, cgroup.name);
         const named_id = check.id() orelse return .unknown;
         return if (named_id == owned_id) .matching else .gone;
     }
@@ -731,34 +747,35 @@ const LinuxCgroup = struct {
     /// replacement between verification and removal can change the final entry.
     pub fn remove(cgroup: *LinuxCgroup) bool {
         if (!cgroup.active()) return true;
+        const sys = cgroup.sys orelse return true;
         if (cgroup.namedIdentity() != .matching) return false;
         var buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
         const at = cgroup.path(&buffer) orelse return false;
-        if (c.rmdir(at) != 0) return false;
-        _ = c.close(cgroup.dir);
+        if (sys.call(c.rmdir, .{at}) != 0) return false;
+        _ = sys.call(c.close, .{cgroup.dir});
         cgroup.* = none;
         return true;
     }
 
     pub fn kill(cgroup: *const LinuxCgroup) bool {
-        return (MemberOps{ .dir = cgroup.dir }).kill();
+        return (MemberOps{ .dir = cgroup.dir, .sys = cgroup.sys }).kill();
     }
 
     pub fn signalMembers(cgroup: *const LinuxCgroup, sig: posix.SIG, leader: posix.pid_t, in_group: ?posix.pid_t) std.mem.Allocator.Error!?usize {
-        return (MemberOps{ .dir = cgroup.dir }).signalMembers(sig, leader, in_group);
+        return (MemberOps{ .dir = cgroup.dir, .sys = cgroup.sys }).signalMembers(sig, leader, in_group);
     }
 
     pub fn populated(cgroup: *const LinuxCgroup) Populated {
-        return (MemberOps{ .dir = cgroup.dir }).populated();
+        return (MemberOps{ .dir = cgroup.dir, .sys = cgroup.sys }).populated();
     }
 
     pub fn waitEmpty(cgroup: *const LinuxCgroup, io: std.Io, timeout: std.Io.Timeout) std.Io.Cancelable!bool {
-        return (MemberOps{ .dir = cgroup.dir }).waitEmpty(io, timeout);
+        return (MemberOps{ .dir = cgroup.dir, .sys = cgroup.sys }).waitEmpty(io, timeout);
     }
 
     /// As `waitEmpty`, and ended early by `wake`: `.woken` when it is signaled first.
     pub fn waitEmptyOrWoken(cgroup: *const LinuxCgroup, io: std.Io, timeout: std.Io.Timeout, wake: *reactor.Wake) std.Io.Cancelable!Emptied {
-        return (MemberOps{ .dir = cgroup.dir }).waitEmptyOr(io, timeout, wake);
+        return (MemberOps{ .dir = cgroup.dir, .sys = cgroup.sys }).waitEmptyOr(io, timeout, wake);
     }
 
     /// Lets go of the cgroup and removes it, or leaves it to be removed once
@@ -800,8 +817,10 @@ const LinuxRecorded = struct {
     name_len: usize,
     /// Private: the directory inode recorded with the path, checked on open.
     recorded_id: u64,
+    /// Private: the leave it was opened under, for the calls made on it.
+    sys: door.System,
 
-    fn open(path_name: []const u8, recorded_id: u64) ?LinuxRecorded {
+    fn open(sys: door.System, path_name: []const u8, recorded_id: u64) ?LinuxRecorded {
         if (recorded_id == 0 or path_name.len < 2 or path_name.len >= std.Io.Dir.max_path_bytes or path_name[0] != '/' or
             std.mem.findScalar(u8, path_name, 0) != null) return null;
         const slash = std.mem.findScalarLast(u8, path_name, '/') orelse return null;
@@ -813,25 +832,25 @@ const LinuxRecorded = struct {
         const parent_len = if (slash == 0) 1 else slash;
         @memcpy(parent_name[0..parent_len], path_name[0..parent_len]);
         parent_name[parent_len] = 0;
-        const parent = c.open(parent_name[0..parent_len :0], .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .PATH = true, .CLOEXEC = true });
+        const parent = sys.callVariadic(c.open, .{ parent_name[0..parent_len :0], std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .PATH = true, .CLOEXEC = true } });
         if (parent < 0) return null;
         var keep = false;
         defer {
-            if (!keep) _ = c.close(parent);
+            if (!keep) _ = sys.call(c.close, .{parent});
         }
 
-        var result: LinuxRecorded = .{ .parent = parent, .dir = -1, .name = undefined, .name_len = base.len, .recorded_id = recorded_id };
+        var result: LinuxRecorded = .{ .parent = parent, .dir = -1, .name = undefined, .name_len = base.len, .recorded_id = recorded_id, .sys = sys };
         @memcpy(result.name[0..base.len], base);
         result.name[base.len] = 0;
-        result.dir = c.openat(parent, result.name[0..base.len :0], .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .PATH = true, .NOFOLLOW = true, .CLOEXEC = true });
+        result.dir = sys.callVariadic(c.openat, .{ parent, result.name[0..base.len :0], std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .PATH = true, .NOFOLLOW = true, .CLOEXEC = true } });
         if (result.dir < 0) return null;
         defer {
-            if (!keep) _ = c.close(result.dir);
+            if (!keep) _ = sys.call(c.close, .{result.dir});
         }
         if (result.id() != recorded_id or !result.namedIdentityMatches()) return null;
-        const events = c.openat(result.dir, "cgroup.events", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        const events = sys.callVariadic(c.openat, .{ result.dir, "cgroup.events", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
         if (events < 0) return null;
-        _ = c.close(events);
+        _ = sys.call(c.close, .{events});
         keep = true;
         return result;
     }
@@ -841,14 +860,16 @@ const LinuxRecorded = struct {
     }
 
     pub fn id(recorded: *const LinuxRecorded) ?u64 {
+        const sys = recorded.sys;
         if (!recorded.active()) return null;
-        return inodeAt(recorded.dir, "", std.os.linux.AT.EMPTY_PATH);
+        return inodeAt(sys, recorded.dir, "", std.os.linux.AT.EMPTY_PATH);
     }
 
     /// Whether the name in the held parent is still the recorded
     /// directory: `statx` on the name, not following a link.
     fn namedIdentityMatches(recorded: *const LinuxRecorded) bool {
-        return inodeAt(recorded.parent, recorded.name[0..recorded.name_len :0], std.os.linux.AT.SYMLINK_NOFOLLOW) == recorded.recorded_id;
+        const sys = recorded.sys;
+        return inodeAt(sys, recorded.parent, recorded.name[0..recorded.name_len :0], std.os.linux.AT.SYMLINK_NOFOLLOW) == recorded.recorded_id;
     }
 
     /// Remove the empty directory through the held parent only if its name
@@ -856,44 +877,48 @@ const LinuxRecorded = struct {
     /// check and unlinkat can still change the final entry; Linux has no
     /// conditional unlinkat that compares the inode atomically.
     pub fn remove(recorded: *LinuxRecorded) bool {
+        const sys = recorded.sys;
         if (!recorded.active()) return true;
         if (!recorded.namedIdentityMatches()) return false;
-        if (c.unlinkat(recorded.parent, recorded.name[0..recorded.name_len :0], c.AT.REMOVEDIR) != 0) return false;
-        _ = c.close(recorded.dir);
-        _ = c.close(recorded.parent);
+        if (sys.call(c.unlinkat, .{ recorded.parent, recorded.name[0..recorded.name_len :0], c.AT.REMOVEDIR }) != 0) return false;
+        _ = sys.call(c.close, .{recorded.dir});
+        _ = sys.call(c.close, .{recorded.parent});
         recorded.dir = -1;
         recorded.parent = -1;
         return true;
     }
 
     pub fn close(recorded: *LinuxRecorded) void {
+        const sys = recorded.sys;
         if (!recorded.active()) return;
         if (recorded.remove()) return;
-        _ = c.close(recorded.dir);
-        _ = c.close(recorded.parent);
+        _ = sys.call(c.close, .{recorded.dir});
+        _ = sys.call(c.close, .{recorded.parent});
         recorded.dir = -1;
         recorded.parent = -1;
     }
 
     pub fn kill(recorded: *const LinuxRecorded) bool {
-        return (MemberOps{ .dir = recorded.dir }).kill();
+        return (MemberOps{ .dir = recorded.dir, .sys = recorded.sys }).kill();
     }
 
     pub fn signalMembers(recorded: *const LinuxRecorded, sig: posix.SIG, leader: posix.pid_t, in_group: ?posix.pid_t) std.mem.Allocator.Error!?usize {
-        return (MemberOps{ .dir = recorded.dir }).signalMembers(sig, leader, in_group);
+        return (MemberOps{ .dir = recorded.dir, .sys = recorded.sys }).signalMembers(sig, leader, in_group);
     }
 
     pub fn populated(recorded: *const LinuxRecorded) Populated {
-        return (MemberOps{ .dir = recorded.dir }).populated();
+        return (MemberOps{ .dir = recorded.dir, .sys = recorded.sys }).populated();
     }
 
     pub fn waitEmpty(recorded: *const LinuxRecorded, io: std.Io, timeout: std.Io.Timeout) std.Io.Cancelable!bool {
-        return (MemberOps{ .dir = recorded.dir }).waitEmpty(io, timeout);
+        return (MemberOps{ .dir = recorded.dir, .sys = recorded.sys }).waitEmpty(io, timeout);
     }
 };
 
 const MemberOps = struct {
     dir: posix.fd_t,
+    /// The leave of the cgroup's owner; null for none, whose directory is -1.
+    sys: ?door.System,
 
     fn active(ops: *const MemberOps) bool {
         return ops.dir >= 0;
@@ -902,10 +927,11 @@ const MemberOps = struct {
     /// Ends everything in the cgroup, the child with it: `cgroup.kill`.
     /// `false` if the kernel refused, and the caller has the walk.
     pub fn kill(cgroup: *const MemberOps) bool {
-        const fd = c.openat(cgroup.dir, "cgroup.kill", .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
+        const sys = cgroup.sys orelse return false;
+        const fd = sys.callVariadic(c.openat, .{ cgroup.dir, "cgroup.kill", std.c.O{ .ACCMODE = .WRONLY, .CLOEXEC = true } });
         if (fd < 0) return false;
-        defer _ = c.close(fd);
-        return c.write(fd, "1", 1) == 1;
+        defer _ = sys.call(c.close, .{fd});
+        return sys.call(c.write, .{ fd, "1", 1 }) == 1;
     }
 
     /// Sends `sig` to every member but `leader` and those in the process
@@ -919,6 +945,7 @@ const MemberOps = struct {
         leader: posix.pid_t,
         in_group: ?posix.pid_t,
     ) std.mem.Allocator.Error!?usize {
+        const sys = cgroup.sys orelse return null;
         var storage: [64 * 1024]u8 = undefined;
         var scratch = std.heap.FixedBufferAllocator.init(&storage);
         const gpa = scratch.allocator();
@@ -929,16 +956,16 @@ const MemberOps = struct {
 
         var captured: std.ArrayList(Held) = .empty;
         defer {
-            for (captured.items) |held| _ = c.close(held.pidfd);
+            for (captured.items) |held| _ = sys.call(c.close, .{held.pidfd});
             captured.deinit(gpa);
         }
         for (named.items) |pid| {
-            if (pid == leader or pid <= 1 or pid == c.getpid()) continue;
-            if (in_group) |pgid| if (getpgid(pid) == pgid) continue;
-            const rc = std.os.linux.pidfd_open(pid, 0);
-            if (std.os.linux.errno(rc) != .SUCCESS) continue;
+            if (pid == leader or pid <= 1 or pid == sys.call(c.getpid, .{})) continue;
+            if (in_group) |pgid| if (sys.call(libc.getpgid, .{pid}) == pgid) continue;
+            const rc = sys.call(std.os.linux.pidfd_open, .{ pid, 0 });
+            if (door.linuxErrno(rc) != .SUCCESS) continue;
             captured.append(gpa, .{ .pid = pid, .pidfd = @intCast(rc) }) catch |err| {
-                _ = c.close(@intCast(rc));
+                _ = sys.call(c.close, .{@intCast(rc)});
                 return err;
             };
         }
@@ -953,8 +980,8 @@ const MemberOps = struct {
         var reached: usize = 0;
         for (captured.items) |held| {
             if (std.sort.binarySearch(posix.pid_t, named.items, held.pid, orderPid) == null) continue;
-            const rc = std.os.linux.pidfd_send_signal(held.pidfd, sig, null, 0);
-            if (std.os.linux.errno(rc) == .SUCCESS) reached += 1;
+            const rc = sys.call(std.os.linux.pidfd_send_signal, .{ held.pidfd, sig, null, 0 });
+            if (door.linuxErrno(rc) == .SUCCESS) reached += 1;
         }
         return reached;
     }
@@ -971,13 +998,14 @@ const MemberOps = struct {
         gpa: std.mem.Allocator,
         into: *std.ArrayList(posix.pid_t),
     ) std.mem.Allocator.Error!bool {
-        const fd = c.openat(cgroup.dir, "cgroup.procs", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        const sys = cgroup.sys orelse return false;
+        const fd = sys.callVariadic(c.openat, .{ cgroup.dir, "cgroup.procs", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
         if (fd < 0) return false;
-        defer _ = c.close(fd);
+        defer _ = sys.call(c.close, .{fd});
         var window: [4096]u8 = undefined;
         var held: usize = 0;
         while (true) {
-            const n = c.read(fd, window[held..].ptr, window.len - held);
+            const n = sys.call(c.read, .{ fd, window[held..].ptr, window.len - held });
             if (n < 0) return false;
             held += @intCast(n);
             // Whole lines only; a number cut by the end of a read waits for
@@ -1001,11 +1029,12 @@ const MemberOps = struct {
     /// `cgroup.events`. A process that has ended and waits to be reaped is
     /// not.
     pub fn populated(cgroup: *const MemberOps) Populated {
-        const fd = c.openat(cgroup.dir, "cgroup.events", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        const sys = cgroup.sys orelse return .unknown;
+        const fd = sys.callVariadic(c.openat, .{ cgroup.dir, "cgroup.events", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
         if (fd < 0) return .unknown;
-        defer _ = c.close(fd);
+        defer _ = sys.call(c.close, .{fd});
         var text: [256]u8 = undefined;
-        const n = c.read(fd, &text, text.len);
+        const n = sys.call(c.read, .{ fd, &text, text.len });
         if (n <= 0) return .unknown;
         return parsePopulated(text[0..@intCast(n)]);
     }
@@ -1026,13 +1055,14 @@ const MemberOps = struct {
     /// Until the cgroup is empty, `timeout` passes, or `wake` is signaled.
     pub fn waitEmptyOr(cgroup: *const MemberOps, io: std.Io, timeout: std.Io.Timeout, wake: ?*reactor.Wake) std.Io.Cancelable!Emptied {
         if (!cgroup.active()) return .empty;
+        const sys = cgroup.sys orelse return .empty;
         const deadline: Deadline = .of(io, timeout);
-        const events = c.openat(cgroup.dir, "cgroup.events", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        const events = sys.callVariadic(c.openat, .{ cgroup.dir, "cgroup.events", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
         defer {
-            if (events >= 0) _ = c.close(events);
+            if (events >= 0) _ = sys.call(c.close, .{events});
         }
         if (events >= 0) watched: while (true) {
-            switch (populatedAt(events)) {
+            switch (populatedAt(sys, events)) {
                 .none => return .empty,
                 .unknown => break :watched,
                 .others => {},
@@ -1068,17 +1098,17 @@ const MemberOps = struct {
 /// start.
 /// The inode of `name` in `dir` (`""` with `AT.EMPTY_PATH`: `dir` itself), by
 /// `statx`; null where it fails or names no inode.
-fn inodeAt(dir: posix.fd_t, name: [:0]const u8, flags: u32) ?u64 {
+fn inodeAt(sys: door.System, dir: posix.fd_t, name: [:0]const u8, flags: u32) ?u64 {
     var st: std.os.linux.Statx = undefined;
-    const rc = std.os.linux.statx(dir, name, flags, .{ .INO = true }, &st);
-    if (std.os.linux.errno(rc) != .SUCCESS) return null;
+    const rc = sys.call(std.os.linux.statx, .{ dir, name, flags, .{ .INO = true }, &st });
+    if (door.linuxErrno(rc) != .SUCCESS) return null;
     return if (st.ino == 0) null else st.ino;
 }
 
-fn populatedAt(fd: posix.fd_t) Populated {
-    if (std.os.linux.errno(std.os.linux.lseek(fd, 0, std.os.linux.SEEK.SET)) != .SUCCESS) return .unknown;
+fn populatedAt(sys: door.System, fd: posix.fd_t) Populated {
+    if (door.linuxErrno(sys.call(std.os.linux.lseek, .{ fd, 0, std.os.linux.SEEK.SET })) != .SUCCESS) return .unknown;
     var text: [256]u8 = undefined;
-    const n = c.read(fd, &text, text.len);
+    const n = sys.call(c.read, .{ fd, &text, text.len });
     if (n <= 0) return .unknown;
     return parsePopulated(text[0..@intCast(n)]);
 }
@@ -1097,9 +1127,11 @@ pub const Pending = struct {
     cgroup: Cgroup,
     /// Private: its `cgroup.procs`, open for the join; -1 once started or abandoned.
     procs: posix.fd_t,
+    /// Private: the leave of the spawn it was made for.
+    sys: door.System,
 
-    fn init(cgroup: Cgroup, procs: posix.fd_t) Pending {
-        return .{ .cgroup = cgroup, .procs = procs };
+    fn init(sys: door.System, cgroup: Cgroup, procs: posix.fd_t) Pending {
+        return .{ .cgroup = cgroup, .procs = procs, .sys = sys };
     }
 
     /// Borrows the join descriptor until started or abandon consumes it; -1 afterwards.
@@ -1138,7 +1170,7 @@ pub const Pending = struct {
         const fd = pending.procs;
         pending.procs = -1;
         if (fd < 0) return false;
-        _ = c.close(fd);
+        _ = pending.sys.call(c.close, .{fd});
         return true;
     }
 };
@@ -1147,14 +1179,14 @@ pub const Pending = struct {
 /// The supervisor owns only this descriptor, never the caller's Cgroup state.
 pub fn supervisorKillDescriptor(pending: Pending) ?posix.fd_t {
     if (!supported) return null;
-    const fd = c.openat(pending.cgroup.dir, "cgroup.kill", .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
+    const fd = pending.sys.callVariadic(c.openat, .{ pending.cgroup.dir, "cgroup.kill", std.c.O{ .ACCMODE = .WRONLY, .CLOEXEC = true } });
     return if (fd >= 0) fd else null;
 }
 
 /// Puts the calling process in the cgroup `procs` is the `cgroup.procs` of.
 /// For the fork child: one `write`, async-signal-safe.
-pub fn join(procs: posix.fd_t) bool {
-    return c.write(procs, "0", 1) == 1;
+pub fn join(sys: door.System, procs: posix.fd_t) bool {
+    return sys.call(c.write, .{ procs, "0", 1 }) == 1;
 }
 
 const NoCgroup = struct {
@@ -1171,7 +1203,8 @@ const NoCgroup = struct {
         return null;
     }
 
-    pub fn openRecorded(path_name: []const u8, recorded_id: u64) ?Recorded {
+    pub fn openRecorded(io: std.Io, path_name: []const u8, recorded_id: u64) ?Recorded {
+        _ = io;
         _ = path_name;
         _ = recorded_id;
         return null;
@@ -1261,8 +1294,6 @@ const NoRecorded = struct {
     }
 };
 
-extern "c" fn getpgid(pid: posix.pid_t) posix.pid_t;
-
 test "a cgroup2 line of mountinfo names its mount point and root, and nothing else does" {
     var point: [64]u8 = undefined;
     var root: [64]u8 = undefined;
@@ -1305,7 +1336,7 @@ test "deferred cgroup cleanup keeps directory ownership instead of removing a re
         fn sweep() void {}
     };
     Replacement.retained = null;
-    var cgroup = LinuxCgroup.init(7, .{ .owner = 123, .sequence = 1 });
+    var cgroup = LinuxCgroup.init(door.of(std.testing.io).?, 7, .{ .owner = 123, .sequence = 1 });
     cgroup.closeWith(Replacement);
     try std.testing.expect(!cgroup.active());
     var retained = Replacement.retained orelse return error.TestDirectoryOwnerLost;
@@ -1315,18 +1346,19 @@ test "deferred cgroup cleanup keeps directory ownership instead of removing a re
 
 test "a consumed cgroup handoff cannot close a recycled join descriptor" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-    const ends = try tty.pipe(.{});
-    defer _ = c.close(ends[0]);
-    var pending = Pending.init(.none, ends[1]);
+    const sys = door.of(std.testing.io).?;
+    const ends = try tty.pipe(std.testing.io, .{});
+    defer _ = sys.call(c.close, .{ends[0]});
+    var pending = Pending.init(sys, .none, ends[1]);
     errdefer pending.abandon();
     var kept = pending.started(true);
     defer kept.close();
 
     // Force the just-closed descriptor to name a different, live pipe end.
     // No allocator or clock decides whether reuse happens in this test.
-    try std.testing.expectEqual(ends[1], c.dup2(ends[0], ends[1]));
-    defer _ = c.close(ends[1]);
+    try std.testing.expectEqual(ends[1], sys.call(c.dup2, .{ ends[0], ends[1] }));
+    defer _ = sys.call(c.close, .{ends[1]});
     pending.abandon();
     _ = pending.started(true);
-    try std.testing.expect(c.fcntl(ends[1], c.F.GETFD, @as(c_int, 0)) >= 0);
+    try std.testing.expect(sys.callVariadic(c.fcntl, .{ ends[1], c.F.GETFD, @as(c_int, 0) }) >= 0);
 }

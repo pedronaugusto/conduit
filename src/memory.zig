@@ -1,6 +1,8 @@
 //! How much memory a live process holds, asked of the operating system by the
 //! process's identity: `Child.memory` is the public entry.
 const std = @import("std");
+const door = @import("door");
+const libc = @import("libc");
 const builtin = @import("builtin");
 
 const c = std.c;
@@ -39,17 +41,17 @@ pub const Error = error{
 };
 
 /// Linux, Darwin and FreeBSD take the process id, Windows the process handle.
-pub fn of(identity: if (builtin.target.os.tag == .windows) windows.HANDLE else posix.pid_t) Error!Memory {
+pub fn of(sys: door.System, identity: if (builtin.target.os.tag == .windows) windows.HANDLE else posix.pid_t) Error!Memory {
     switch (builtin.target.os.tag) {
-        .linux => return linuxMemory(identity),
-        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => return darwinMemory(identity),
-        .windows => return windowsMemory(identity),
-        .freebsd => return if (freebsd.supported) freebsdMemory(identity) else error.Unsupported,
+        .linux => return linuxMemory(sys, identity),
+        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => return darwinMemory(sys, identity),
+        .windows => return windowsMemory(sys, identity),
+        .freebsd => return if (freebsd.supported) freebsdMemory(sys, identity) else error.Unsupported,
         else => return error.Unsupported,
     }
 }
 
-fn linuxMemory(pid: posix.pid_t) Error!Memory {
+fn linuxMemory(sys: door.System, pid: posix.pid_t) Error!Memory {
     // `/proc/<pid>/status`, built from the pid: the buffer holds the longest.
     const prefix = "/proc/";
     const suffix = "/status";
@@ -59,20 +61,20 @@ fn linuxMemory(pid: posix.pid_t) Error!Memory {
     path_buffer[end..][0..suffix.len].* = suffix.*;
     path_buffer[end + suffix.len] = 0;
     const path = path_buffer[0 .. end + suffix.len :0];
-    const fd = c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    if (fd < 0) return switch (c.errno(fd)) {
+    const fd = sys.callVariadic(c.open, .{ path, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
+    if (fd < 0) return switch (door.cErrno(fd)) {
         .NOENT, .SRCH => error.ProcessEnded,
         else => error.Unexpected,
     };
-    defer _ = c.close(fd);
+    defer _ = sys.call(c.close, .{fd});
     // The status file is about 1.5 KiB; the two lines come early in it.
     var text: [8192]u8 = undefined;
     var filled: usize = 0;
     while (filled < text.len) {
-        const n = c.read(fd, text[filled..].ptr, text.len - filled);
+        const n = sys.call(c.read, .{ fd, text[filled..].ptr, text.len - filled });
         if (n < 0) {
-            if (c.errno(n) == .INTR) continue;
-            return if (c.errno(n) == .SRCH) error.ProcessEnded else error.Unexpected;
+            if (door.cErrno(n) == .INTR) continue;
+            return if (door.cErrno(n) == .SRCH) error.ProcessEnded else error.Unexpected;
         }
         if (n == 0) break;
         filled += @intCast(n);
@@ -138,11 +140,10 @@ const RusageInfoV4 = extern struct {
     runnable_time: u64,
 };
 const rusage_info_v4 = 4;
-extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *RusageInfoV4) c_int;
 
-fn darwinMemory(pid: posix.pid_t) Error!Memory {
+fn darwinMemory(sys: door.System, pid: posix.pid_t) Error!Memory {
     var info: RusageInfoV4 = undefined;
-    if (proc_pid_rusage(pid, rusage_info_v4, &info) != 0) return switch (c.errno(@as(c_int, -1))) {
+    if (sys.call(libc.proc_pid_rusage, .{ pid, rusage_info_v4, &info }) != 0) return switch (door.cErrno(@as(c_int, -1))) {
         .SRCH => error.ProcessEnded,
         else => error.Unexpected,
     };
@@ -151,19 +152,19 @@ fn darwinMemory(pid: posix.pid_t) Error!Memory {
     return .{ .current = info.phys_footprint, .peak = @max(info.lifetime_max_phys_footprint, info.phys_footprint) };
 }
 
-fn freebsdMemory(pid: posix.pid_t) Error!Memory {
-    const entry = freebsd.process(pid) orelse return error.ProcessEnded;
+fn freebsdMemory(sys: door.System, pid: posix.pid_t) Error!Memory {
+    const entry = freebsd.process(sys, pid) orelse return error.ProcessEnded;
     if (entry.zombie) return error.ProcessEnded;
     const current = std.math.mul(u64, entry.resident_pages, std.heap.pageSize()) catch return error.Unexpected;
     const peak = std.math.mul(u64, entry.max_resident_kib, 1024) catch return error.Unexpected;
     return .{ .current = current, .peak = @max(peak, current) };
 }
 
-fn windowsMemory(process: windows.HANDLE) Error!Memory {
+fn windowsMemory(sys: door.System, process: windows.HANDLE) Error!Memory {
     var counters: win32.ProcessMemoryCounters = undefined;
     counters.cb = @sizeOf(win32.ProcessMemoryCounters);
     // K32GetProcessMemoryInfo writes the counters `cb` sizes where it answers TRUE
-    if (win32.K32GetProcessMemoryInfo(process, &counters, @sizeOf(win32.ProcessMemoryCounters)) == .FALSE) return error.Unexpected;
+    if (sys.call(win32.K32GetProcessMemoryInfo, .{ process, &counters, @sizeOf(win32.ProcessMemoryCounters) }) == .FALSE) return error.Unexpected;
     return .{ .current = counters.working_set_size, .peak = counters.peak_working_set_size };
 }
 

@@ -29,6 +29,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const close_on_exec = @import("close_on_exec.zig");
 const held = @import("held.zig");
 const win32 = @import("win32");
@@ -56,19 +57,26 @@ pub const Channel = struct {
         ProcessFdQuotaExceeded,
         SystemFdQuotaExceeded,
         SystemResources,
+        /// The `Io` is `conduit.testing`'s, a simulation, whose processes
+        /// take no channel of the system's.
+        Unsupported,
     } || std.Io.UnexpectedError;
 
     /// A new channel. Neither end is inherited by any child but through
     /// `SpawnOptions.channel`: close-on-exec on POSIX, not inheritable on
     /// Windows.
-    pub fn open() OpenError!Channel {
-        return if (is_windows) openWindows() else openPosix();
+    pub fn open(io: std.Io) OpenError!Channel {
+        const sys = door.of(io) orelse return error.Unsupported;
+        return if (is_windows) openWindows(sys) else openPosix(sys);
     }
 
     pub const InheritedError = error{
         /// The variable names no channel: not a number, or nothing open at
         /// that number that a channel could be.
         NotAChannel,
+        /// The `Io` is `conduit.testing`'s, a simulation, which hands a
+        /// process no channel of the system's.
+        Unsupported,
     } || std.Io.UnexpectedError;
 
     /// The child's half: its end of the channel its parent named in
@@ -79,14 +87,15 @@ pub const Channel = struct {
     /// not inheritable on Windows, so a program this one starts does not keep
     /// the channel open behind it. The variable is left in place. The end is
     /// the caller's, closed with `deinit(io)`.
-    pub fn inherited(environ: *const std.process.Environ.Map, variable: []const u8) InheritedError!?held.OwnedFile {
+    pub fn inherited(io: std.Io, environ: *const std.process.Environ.Map, variable: []const u8) InheritedError!?held.OwnedFile {
         const value = environ.get(variable) orelse return null;
-        return try fromValue(value);
+        return try fromValue(io, value);
     }
 
     /// The end a variable's value names: `inherited` without the lookup.
-    pub fn fromValue(value: []const u8) InheritedError!held.OwnedFile {
-        return if (is_windows) fromValueWindows(value) else fromValuePosix(value);
+    pub fn fromValue(io: std.Io, value: []const u8) InheritedError!held.OwnedFile {
+        const sys = door.of(io) orelse return error.Unsupported;
+        return if (is_windows) fromValueWindows(sys, value) else fromValuePosix(sys, value);
     }
 
     /// The variable's value for an end the child holds at `handle`: a decimal
@@ -203,55 +212,55 @@ comptime {
     if (!is_windows and !socket_flag) aegis.assert.invariant(close_on_exec.opening_is_two_calls, "close_on_exec.opening_is_two_calls");
 }
 
-fn openPosix() Channel.OpenError!Channel {
+fn openPosix(sys: door.System) Channel.OpenError!Channel {
     var ends: [2]posix.fd_t = undefined;
     if (socket_flag) {
-        try opened(system.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0, &ends));
+        try opened(sys.call(system.socketpair, .{ posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0, &ends }));
     } else {
-        try close_on_exec.ForkGap.hold(pairMarked, .{&ends});
+        try close_on_exec.ForkGap.hold(pairMarked, .{ sys, &ends });
     }
     return .{ .parent = held.own(ends[0]), .child = held.own(ends[1]) };
 }
 
-fn pairMarked(ends: *[2]posix.fd_t) Channel.OpenError!void {
-    try opened(system.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, ends));
+fn pairMarked(sys: door.System, ends: *[2]posix.fd_t) Channel.OpenError!void {
+    try opened(sys.call(system.socketpair, .{ posix.AF.UNIX, posix.SOCK.STREAM, 0, ends }));
     errdefer for (ends) |fd| {
-        _ = system.close(fd);
+        _ = sys.call(system.close, .{fd});
     };
-    for (ends) |fd| try markPrivate(fd);
+    for (ends) |fd| try markPrivate(sys, fd);
 }
 
 fn opened(rc: anytype) Channel.OpenError!void {
-    switch (posix.errno(rc)) {
+    switch (door.errno(rc)) {
         .SUCCESS => {},
         .MFILE => return error.ProcessFdQuotaExceeded,
         .NFILE => return error.SystemFdQuotaExceeded,
         .NOBUFS, .NOMEM => return error.SystemResources,
-        else => |err| return posix.unexpectedErrno(err),
+        else => |err| return door.unexpectedErrno(err),
     }
 }
 
-fn markPrivate(fd: posix.fd_t) std.Io.UnexpectedError!void {
-    switch (posix.errno(system.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC)))) {
+fn markPrivate(sys: door.System, fd: posix.fd_t) std.Io.UnexpectedError!void {
+    switch (door.errno(sys.callVariadic(system.fcntl, .{ fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC) }))) {
         .SUCCESS => {},
-        else => |err| return posix.unexpectedErrno(err),
+        else => |err| return door.unexpectedErrno(err),
     }
 }
 
-fn fromValuePosix(value: []const u8) Channel.InheritedError!held.OwnedFile {
+fn fromValuePosix(sys: door.System, value: []const u8) Channel.InheritedError!held.OwnedFile {
     const fd = std.fmt.parseInt(posix.fd_t, value, 10) catch return error.NotAChannel;
     if (fd < 0) return error.NotAChannel;
     // A stream socket is what `open` makes; anything else at that number --
     // nothing, a file, a pipe -- is not the channel the variable promises.
     var kind: i32 = undefined;
     var len: posix.socklen_t = @sizeOf(i32);
-    switch (posix.errno(system.getsockopt(fd, posix.SOL.SOCKET, posix.SO.TYPE, std.mem.asBytes(&kind), &len))) {
+    switch (door.errno(sys.call(system.getsockopt, .{ fd, posix.SOL.SOCKET, posix.SO.TYPE, std.mem.asBytes(&kind), &len }))) {
         .SUCCESS => {},
         .BADF, .NOTSOCK => return error.NotAChannel,
-        else => |err| return posix.unexpectedErrno(err),
+        else => |err| return door.unexpectedErrno(err),
     }
     if (kind != posix.SOCK.STREAM) return error.NotAChannel;
-    try markPrivate(fd);
+    try markPrivate(sys, fd);
     return held.own(fd);
 }
 
@@ -259,44 +268,44 @@ fn fromValuePosix(value: []const u8) Channel.InheritedError!held.OwnedFile {
 // Windows
 //======================================================================
 
-fn openWindows() Channel.OpenError!Channel {
+fn openWindows(sys: door.System) Channel.OpenError!Channel {
     // Both ends overlapped, as each side of a channel reads while it may write.
-    const ends = try win32.pipe.create(.{
+    const ends = try sys.call(win32.pipe.create, .{.{
         .server = .{ .overlapped = true },
         .client = .{ .overlapped = true },
         .inbound = true,
         .outbound = true,
-    });
+    }});
     return .{
         .parent = .init(.{ .handle = ends[0], .flags = .{ .nonblocking = true } }),
         .child = .init(.{ .handle = ends[1], .flags = .{ .nonblocking = true } }),
     };
 }
 
-fn fromValueWindows(value: []const u8) Channel.InheritedError!held.OwnedFile {
+fn fromValueWindows(sys: door.System, value: []const u8) Channel.InheritedError!held.OwnedFile {
     const number = std.fmt.parseInt(usize, value, 10) catch return error.NotAChannel;
     if (number == 0) return error.NotAChannel;
     const handle: windows.HANDLE = @ptrFromInt(number);
-    if (win32.GetFileType(handle) != win32.file_type_pipe) return error.NotAChannel;
+    if (sys.call(win32.GetFileType, .{handle}) != win32.file_type_pipe) return error.NotAChannel;
 
     // How the handle was opened decides how a read on it is made: a parent
     // that made the end synchronous gets a synchronous file.
     var mode: windows.FILE.MODE = undefined;
     var status_block: windows.IO_STATUS_BLOCK = undefined;
     // NtQueryInformationFile writes the status block and the mode where it answers SUCCESS
-    switch (windows.ntdll.NtQueryInformationFile(handle, &status_block, &mode, @sizeOf(windows.FILE.MODE), .Mode)) {
+    switch (sys.call(windows.ntdll.NtQueryInformationFile, .{ handle, &status_block, &mode, @sizeOf(windows.FILE.MODE), .Mode })) {
         .SUCCESS => {},
         .INVALID_HANDLE, .OBJECT_TYPE_MISMATCH => return error.NotAChannel,
-        else => |status| return windows.unexpectedStatus(status),
+        else => |status| return door.unexpectedStatus(status),
     }
-    switch (windows.ntdll.NtSetInformationObject(
+    switch (sys.call(windows.ntdll.NtSetInformationObject, .{
         handle,
         .HandleFlag,
         &windows.OBJECT.HANDLE_FLAG{ .INHERIT = false },
         @sizeOf(windows.OBJECT.HANDLE_FLAG),
-    )) {
+    })) {
         .SUCCESS => {},
-        else => |status| return windows.unexpectedStatus(status),
+        else => |status| return door.unexpectedStatus(status),
     }
     return .init(.{ .handle = handle, .flags = .{ .nonblocking = mode.IO == .ASYNCHRONOUS } });
 }

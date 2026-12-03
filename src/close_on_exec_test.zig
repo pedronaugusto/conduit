@@ -22,7 +22,7 @@ fn nonblocking(fd: posix.fd_t) bool {
 test "a pipe is close-on-exec at both ends, and nonblocking only when asked" {
     if (is_windows) return error.SkipZigTest;
     inline for (.{ false, true }) |asked| {
-        const ends = try tty.pipe(.{ .nonblocking = asked });
+        const ends = try tty.pipe(std.testing.io, .{ .nonblocking = asked });
         defer for (ends) |fd| {
             _ = posix.system.close(fd);
         };
@@ -39,7 +39,7 @@ const Made = struct {
     done: std.atomic.Value(bool) = .init(false),
 
     fn open(made: *Made) void {
-        made.ends = tty.pipe(.{});
+        made.ends = tty.pipe(std.testing.io, .{});
         made.done.store(true, .release);
     }
 
@@ -77,7 +77,7 @@ test "the fork gap is left however the call inside it returns" {
     try testing.expectError(error.TestFailedInside, tty.ForkGap.hold(Failing.call, .{}));
     if (is_windows) return;
     // Taken again, which would spin for ever had the failure kept it.
-    const ends = try tty.pipe(.{});
+    const ends = try tty.pipe(std.testing.io, .{});
     for (ends) |fd| {
         _ = posix.system.close(fd);
     }

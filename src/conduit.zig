@@ -252,6 +252,8 @@ pub const ReadAvailableError = @import("handles.zig").ReadAvailableError;
 /// it. Ids are reused: pair the id with `startTime` (Linux and Darwin) to
 /// tell a process from a successor given its number.
 pub const processExists = @import("process_exists.zig").processExists;
+/// What `processExists` can meet.
+pub const ProcessExistsError = @import("process_exists.zig").Error;
 
 /// The name this machine goes by: POSIX `gethostname`'s, and on Windows the
 /// DNS host name without its domain (what Winsock's `gethostname` returns),

@@ -136,7 +136,7 @@ makes one from bytes the caller allocated.
 
 `conduit.Cgroup` is the cgroup a Linux child holds. Both cgroup handle types
 keep their descriptors in private fields and allocate nothing. `cgroup.id()` gives its
-directory identity. `Cgroup.openRecorded(path, id)` returns a separate
+directory identity. `Cgroup.openRecorded(io, path, id)` returns a separate
 `Cgroup.Recorded` handle only when the saved inode matches. It holds both the
 cgroup and its parent by descriptor, and copies only the final name into a
 fixed buffer; it allocates nothing. `recorded.remove()` checks the name's
@@ -144,7 +144,7 @@ inode through that parent and removes an empty cgroup with `unlinkat`;
 `recorded.close()` tries removal and closes both descriptors. A replacement
 between the inode check and `unlinkat` can still change the final entry.
 The caller must also compare the boot id saved with the inode:
-`conduit.bootIdentity()` is this boot's, read whole and checked, and
+`conduit.bootIdentity(io)` is this boot's, read whole and checked, and
 `conduit.parseBootIdentity(bytes)` checks one read back from a record; a record
 whose boot is not exactly a UUID proves no boot. On systems without cgroups,
 `openRecorded` returns `null`, and `bootIdentity` is `null` everywhere but Linux.
@@ -251,7 +251,7 @@ No names or scans of init's children are used to guess the lost edge.
 The native test measures immediate double-forks and repeats them with a
 controlled observer delay; successful runs do not prove the race absent.
 
-Linux subreaping is explicit: call `reaper.enableSubreaper(gpa)` before spawning
+Linux subreaping is explicit: call `reaper.enableSubreaper(gpa, io)` before spawning
 into the Child address passed to `Reaper.init`, then call `start`. It needs
 Linux 5.4 or later and readable procfs. One Reaper owns the process setting;
 a second owner, including `Orphans.start`, is refused with `AlreadyStarted`.
@@ -332,9 +332,9 @@ standard handles stay unnamed.
 
 `channel` is a stream both ways between the parent and the child, beside
 whatever `stdio` is, a terminal included: bytes, with no protocol of its
-own. `Channel.open` makes one; its `child` end goes in `.channel` with the
+own. `Channel.open(io)` makes one; its `child` end goes in `.channel` with the
 name of an environment variable, and the child opens its end with
-`Channel.inherited(environ_map, name)`. On POSIX it is a pair of Unix stream
+`Channel.inherited(io, environ_map, name)`. On POSIX it is a pair of Unix stream
 sockets, the child's end the descriptor after the `extra_fds` and the
 variable its number. On Windows it is a duplex pipe with no name, made as the
 standard library makes a child's pipes, so nothing else can open it; the
@@ -450,17 +450,17 @@ there.
 child when the thread that spawned it ends, however it ends: Linux's
 `PR_SET_PDEATHSIG`, and `error.Unsupported` anywhere else. Where there is no
 such thing, a program that must not leave children running behind a crash
-writes down each child's pid and `conduit.startTime(pid)`, and the next time
+writes down each child's pid and `conduit.startTime(io, pid)`, and the next time
 it runs uses `conduit.killRecorded` to end what it can still prove belongs to
 that process. A recorded cgroup reaches the complete Linux tree.
-`conduit.captureStarted(pid, start)` holds such a process by a pidfd on Linux
+`conduit.captureStarted(io, pid, start)` holds such a process by a pidfd on Linux
 and a stable unique process id on Darwin, taken before the start time is checked (Linux)
 or with it in one lookup (Darwin), so the signal it sends reaches that
 process or nothing; it is `null` for a start time that does not match.
-`conduit.processExists(pid)` says whether any process has an id now, on POSIX
+`conduit.processExists(io, pid)` says whether any process has an id now, on POSIX
 and Windows; one that has ended but is not yet reaped still has it, and a
 reused id is told apart only by the start time written down beside it.
-`conduit.hostName(&buf)` gives the machine's name to write down beside a
+`conduit.hostName(io, &buf)` gives the machine's name to write down beside a
 pid in a lock (POSIX `gethostname`'s; on Windows the DNS host name Winsock's
 `gethostname` returns, as WTF-8).
 `CapturedPid` exposes no token or handle. `captured.processId()` reads its
@@ -563,14 +563,16 @@ otherwise it returns `error.BufferTooSmall`.
 ### Terminal helpers
 
 `conduit.console` exposes Windows `InputRecord` and `KeyEvent`, with
-`keyDown()`, `waitInput(io, handle, timeout)`, `peekInput(handle, buffer)` and
-`readInput(handle, buffer)` for programs reading console input records.
+`keyDown()`, `waitInput(io, handle, timeout)`, `peekInput(io, handle, buffer)` and
+`readInput(io, handle, buffer)` for programs reading console input records.
 
-`rawMode(handle)`, `restore(handle, saved)`, `winSize(handle)`, `isTty(handle)`,
-and — POSIX only — `setWinSize(handle, size)`, `ttyName(handle, buffer)` and
-`foregroundGroup(handle)`, which asks not whether a handle is a terminal but
+`rawMode(io, handle)`, `restore(io, handle, saved)`, `winSize(io, handle)`,
+`isTty(io, handle)`, and — POSIX only — `setWinSize(io, handle, size)`,
+`ttyName(io, handle, buffer)` and `foregroundGroup(io, handle)`, which asks not whether a handle is a terminal but
 whether anything is running *on* it. They take a handle rather than a
-`std.Io.File`: none of them is an operation `std.Io` abstracts. A Windows
+`std.Io.File`: none of them is an operation `std.Io` abstracts. The `Io` says
+whose terminal it is: under `conduit.testing`'s, a simulated pair's window is
+the simulation's to read and set, and the rest are `error.Unsupported`. A Windows
 console is two handles with two unrelated sets of mode flags, so `rawMode` is
 called once for each and works out which it was given, and `winSize` wants the
 output one.
@@ -587,7 +589,7 @@ with no `std.Io` to hand, a panic handler among it, has `std.os.windows`'s
 neither waits for the output to drain, so a terminal that has stopped reading
 cannot hold a program there, on its way out or in a panic.
 
-For a program's own wait on its terminal, POSIX only: `pipe(.{ .nonblocking = true })`
+For a program's own wait on its terminal, POSIX only: `pipe(io, .{ .nonblocking = true })`
 is a pipe with both ends close-on-exec, for a wake such as a resize. Darwin
 has no `pipe2`, so there it is two calls, made under the lock conduit's own
 spawns take, and no child conduit starts is handed it unmarked. A program
@@ -728,8 +730,12 @@ on files; `kill` ends it as a signal it does not catch would, `wait`,
 `waitTimeout`, `tryWait` and a `Reaper` wait for it on the simulation's clock,
 and the run repeats from its seed. What a simulation cannot be (credentials,
 resource and job limits, a parent-death signal) is `error.Unsupported`, and a
-simulated child's own children are not ended with it. Under bay your tests link one
-shakedown and one aegis; without bay, pin the aegis release shakedown pins
+simulated child's own children are not ended with it. No call conduit makes
+reaches the system under that `Io`: every one goes through one door that asks
+the `Io` for the route first. What conduit has of the system's alone (a
+terminal's modes, a channel, the host's name, processes by number, cgroups,
+orphans, Windows consoles) answers `error.Unsupported` there, or `null` where
+its answer is optional. Under bay your tests link one shakedown and one aegis; without bay, pin the aegis release shakedown pins
 (shakedown's README says how).
 
 ```zig

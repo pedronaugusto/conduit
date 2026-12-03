@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const aegis = @import("aegis");
 const posix = std.posix;
 const windows = std.os.windows;
@@ -839,6 +840,6 @@ pub fn execError(err: posix.E) SpawnError {
         .NOEXEC => error.InvalidExe,
         .TXTBSY => error.FileBusy,
         .NOMEM, .@"2BIG" => error.SystemResources,
-        else => posix.unexpectedErrno(err),
+        else => door.unexpectedErrno(err),
     };
 }

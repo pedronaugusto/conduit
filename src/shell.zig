@@ -8,6 +8,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const Allocator = std.mem.Allocator;
 
 const Child = @import("child.zig").Child;
@@ -109,7 +110,7 @@ pub fn spawnShell(gpa: Allocator, io: std.Io, options: Options) SpawnShellError!
     var owned_program: ?[]u8 = null;
     defer if (owned_program) |program| gpa.free(program);
     const program = options.program orelse program: {
-        owned_program = try defaultShell(gpa);
+        owned_program = try defaultShell(gpa, door.of(io));
         break :program owned_program.?;
     };
 
@@ -151,10 +152,12 @@ pub fn spawnShell(gpa: Allocator, io: std.Io, options: Options) SpawnShellError!
     return Shell.init(pty, child);
 }
 
-/// The user's shell, or the one every system is guaranteed to have.
-fn defaultShell(gpa: Allocator) Allocator.Error![]u8 {
-    if (try fromEnvironment(gpa, if (is_windows) "COMSPEC" else "SHELL")) |program| {
-        return program;
+/// The user's shell, or the one every system is guaranteed to have. Under
+/// `conduit.testing`'s `Io` (`leave` null) the latter: a simulation's
+/// processes have none of this process's environment.
+fn defaultShell(gpa: Allocator, leave: ?door.System) Allocator.Error![]u8 {
+    if (leave) |sys| {
+        if (try fromEnvironment(gpa, sys, if (is_windows) "COMSPEC" else "SHELL")) |program| return program;
     }
     return gpa.dupe(u8, if (is_windows) "cmd.exe" else "/bin/sh");
 }
@@ -165,7 +168,7 @@ fn defaultShell(gpa: Allocator) Allocator.Error![]u8 {
 /// copied rather than pointed at. `GetEnvironmentVariableW` does the copying:
 /// one call, rather than a walk of the process environment block under the
 /// loader's lock with an assertion about every entry it passes.
-fn fromEnvironment(gpa: Allocator, name: []const u8) Allocator.Error!?[]u8 {
+fn fromEnvironment(gpa: Allocator, sys: door.System, name: []const u8) Allocator.Error!?[]u8 {
     if (is_windows) {
         var value: [max_program_units]u16 = undefined;
         // Three bytes of WTF-8 for every WTF-16 unit is the worst case.
@@ -175,12 +178,12 @@ fn fromEnvironment(gpa: Allocator, name: []const u8) Allocator.Error!?[]u8 {
         const name_len = std.unicode.wtf8ToWtf16Le(&name_w, name) catch return null;
         name_w[name_len] = 0;
 
-        const written = win32.GetEnvironmentVariableW(
+        const written = sys.call(win32.GetEnvironmentVariableW, .{
             name_w[0..name_len :0].ptr,
             // RegQueryValueExW writes `written` bytes of the value where it answers SUCCESS
             &value,
             value.len,
-        );
+        });
         // Zero is "there is no such variable" and the fall-back is used
         // instead. A count at or past the buffer's length is the variable not
         // fitting, which for a program name means it is not one this package
@@ -207,7 +210,7 @@ fn fromEnvironment(gpa: Allocator, name: []const u8) Allocator.Error!?[]u8 {
 }
 
 test "the default shell is a program that exists" {
-    const program = try defaultShell(std.testing.allocator);
+    const program = try defaultShell(std.testing.allocator, door.of(std.testing.io));
     defer std.testing.allocator.free(program);
     try std.testing.expect(program.len > 0);
     if (!is_windows) try std.testing.expect(std.mem.findScalar(u8, program, '/') != null);
@@ -216,9 +219,9 @@ test "the default shell is a program that exists" {
 test "default shell calls retain independent values" {
     if (!is_windows) return error.SkipZigTest;
 
-    const first = try defaultShell(std.testing.allocator);
+    const first = try defaultShell(std.testing.allocator, door.of(std.testing.io));
     defer std.testing.allocator.free(first);
-    const second = try defaultShell(std.testing.allocator);
+    const second = try defaultShell(std.testing.allocator, door.of(std.testing.io));
     defer std.testing.allocator.free(second);
     try std.testing.expect(first.ptr != second.ptr);
     if (first.len > 0 and second.len > 0) {

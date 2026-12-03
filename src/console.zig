@@ -6,6 +6,7 @@
 //! conduit's exports).
 
 const std = @import("std");
+const door = @import("door");
 const reactor = @import("reactor");
 const win32 = @import("win32");
 const aegis = @import("aegis");
@@ -42,10 +43,15 @@ comptime {
     aegis.assert.invariant(@offsetOf(InputRecord, "event") == 4, "@offsetOf(InputRecord, \"event\") == 4");
 }
 
-extern "kernel32" fn PeekConsoleInputW(handle: windows.HANDLE, buffer: [*]InputRecord, capacity: windows.DWORD, read_count: *windows.DWORD) callconv(.winapi) windows.BOOL;
-extern "kernel32" fn ReadConsoleInputW(handle: windows.HANDLE, buffer: [*]InputRecord, capacity: windows.DWORD, read_count: *windows.DWORD) callconv(.winapi) windows.BOOL;
-
 pub const WaitResult = enum { ready, timed_out };
+
+/// What `peekInput` and `readInput` can meet.
+pub const InputError = error{
+    /// The call failed for a reason the system did not name.
+    Unexpected,
+    /// The `Io` is `conduit.testing`'s, whose console is none of the system's.
+    Unsupported,
+};
 
 /// What `waitInput` can meet.
 pub const WaitInputError = error{
@@ -71,19 +77,21 @@ pub fn waitInput(io: std.Io, handle: windows.HANDLE, timeout: std.Io.Timeout) Wa
 
 /// Look at queued records without consuming them. A caller can ignore
 /// non-key records and then drain them with `readInput` before waiting again.
-pub fn peekInput(handle: windows.HANDLE, buffer: []InputRecord) std.Io.UnexpectedError!usize {
+pub fn peekInput(io: std.Io, handle: windows.HANDLE, buffer: []InputRecord) InputError!usize {
+    const sys = door.of(io) orelse return error.Unsupported;
     if (buffer.len == 0) return 0;
     var count: windows.DWORD = 0;
-    if (PeekConsoleInputW(handle, buffer.ptr, @intCast(@min(buffer.len, std.math.maxInt(windows.DWORD))), &count) == .FALSE)
-        return win32.unexpected(windows.GetLastError());
+    if (sys.call(win32.PeekConsoleInputW, .{ handle, @ptrCast(buffer.ptr), @intCast(@min(buffer.len, std.math.maxInt(windows.DWORD))), &count }) == .FALSE)
+        return door.unexpectedWin32(sys.call(windows.GetLastError, .{}));
     return count;
 }
 
 /// Consume up to `buffer.len` records from a console input buffer.
-pub fn readInput(handle: windows.HANDLE, buffer: []InputRecord) std.Io.UnexpectedError!usize {
+pub fn readInput(io: std.Io, handle: windows.HANDLE, buffer: []InputRecord) InputError!usize {
+    const sys = door.of(io) orelse return error.Unsupported;
     if (buffer.len == 0) return 0;
     var count: windows.DWORD = 0;
-    if (ReadConsoleInputW(handle, buffer.ptr, @intCast(@min(buffer.len, std.math.maxInt(windows.DWORD))), &count) == .FALSE)
-        return win32.unexpected(windows.GetLastError());
+    if (sys.call(win32.ReadConsoleInputW, .{ handle, @ptrCast(buffer.ptr), @intCast(@min(buffer.len, std.math.maxInt(windows.DWORD))), &count }) == .FALSE)
+        return door.unexpectedWin32(sys.call(windows.GetLastError, .{}));
     return count;
 }

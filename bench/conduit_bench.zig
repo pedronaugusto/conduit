@@ -172,7 +172,7 @@ fn ptyRoundTrip(x: *Context, end: PtyEnd) !u64 {
     const io = x.io();
     var pty = try conduit.Pty.open(x.gpa(), x.io(), .{ .rows = 24, .cols = 80 });
     defer pty.close(io);
-    _ = try conduit.rawMode(pty.readHandle().?);
+    _ = try conduit.rawMode(io, pty.readHandle().?);
     var child = try conduit.Child.spawn(x.gpa(), io, .{
         .argv = &.{x.cat},
         .stdio = .{ .pty = &pty },
@@ -225,7 +225,7 @@ fn throughputSetup(x: *Context) !void {
     const io = x.io();
     x.pty = try conduit.Pty.open(x.gpa(), x.io(), .{ .rows = 24, .cols = 80 });
     errdefer x.pty.close(io);
-    _ = try conduit.rawMode(x.pty.readHandle().?);
+    _ = try conduit.rawMode(x.io(), x.pty.readHandle().?);
     try x.spawn(.{ .argv = &.{x.cat}, .stdio = .{ .pty = &x.pty }, .detach = true });
     errdefer x.release();
     x.pty.closeSlave(io);
@@ -352,7 +352,7 @@ fn recordedSetup(x: *Context) !void {
     try treeSetup(x);
     errdefer x.release();
     x.pid = x.child.processId().?;
-    x.started = (try conduit.startTime(x.pid)) orelse return error.NoStartTime;
+    x.started = (try conduit.startTime(x.io(), x.pid)) orelse return error.NoStartTime;
 }
 
 fn endRecorded(x: *Context, units: u64) !void {

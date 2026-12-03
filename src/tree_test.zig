@@ -1,4 +1,10 @@
 const std = @import("std");
+const door = @import("door");
+
+/// The leave the tests' own system calls are made on.
+fn leave() door.System {
+    return door.of(std.testing.io).?;
+}
 const reap = @import("testing/support.zig").reap;
 const builtin = @import("builtin");
 const posix = std.posix;
@@ -44,8 +50,8 @@ test "a descendant snapshot cannot authorize a signal to an unrelated captured i
     // alone proves nothing about its relation to the root.
     access.snapshot(witness.state.id);
     defer access.snapshot(null);
-    try testing.expectEqual(@as(usize, 0), try signalDescendants(root.state.id, .CONT, null));
-    var captured = access.capture(root.state.id).?;
+    try testing.expectEqual(@as(usize, 0), try signalDescendants(leave(), root.state.id, .CONT, null));
+    var captured = access.capture(leave(), root.state.id).?;
     defer captured.deinit();
     try testing.expectEqual(@as(usize, 0), try captured.signalDescendants(.CONT, null));
 }
@@ -64,11 +70,11 @@ test "a group member held before KILL is accounted for while still visible" {
     var buffer: [32]u8 = undefined;
     var output = child.stdoutFile().?.reader(testing.io, &buffer);
     const descendant = try std.fmt.parseInt(posix.pid_t, (try output.interface.takeDelimiter('\n')).?, 10);
-    const since = (try startTime(child.state.id)).?;
-    const descendant_start = (try startTime(descendant)).?;
-    try testing.expectEqual(@as(usize, 1), try signalGroupSinceImpl(child.state.id, child.state.id, since, @fromBackingInt(@intCast(0)), &.{}));
-    try testing.expectEqual(@as(usize, 0), try signalGroupSinceImpl(child.state.id, child.state.id, since, @fromBackingInt(@intCast(0)), &.{.{ .pid = descendant, .start = descendant_start }}));
-    try testing.expectEqual(@as(usize, 1), try signalGroupSinceImpl(child.state.id, child.state.id, since, @fromBackingInt(@intCast(0)), &.{.{ .pid = descendant, .start = descendant_start +% 1 }}));
+    const since = (try startTime(std.testing.io, child.state.id)).?;
+    const descendant_start = (try startTime(std.testing.io, descendant)).?;
+    try testing.expectEqual(@as(usize, 1), try signalGroupSinceImpl(leave(), child.state.id, child.state.id, since, @fromBackingInt(@intCast(0)), &.{}));
+    try testing.expectEqual(@as(usize, 0), try signalGroupSinceImpl(leave(), child.state.id, child.state.id, since, @fromBackingInt(@intCast(0)), &.{.{ .pid = descendant, .start = descendant_start }}));
+    try testing.expectEqual(@as(usize, 1), try signalGroupSinceImpl(leave(), child.state.id, child.state.id, since, @fromBackingInt(@intCast(0)), &.{.{ .pid = descendant, .start = descendant_start +% 1 }}));
 }
 
 test "the descendants of this process include a child it just started" {
@@ -97,7 +103,7 @@ test "the descendants of this process include a child it just started" {
         for (found.items) |*process| process.deinit();
         found.deinit(allocator);
     }
-    try collect(allocator, c.getpid(), null, &found);
+    try collect(leave(), allocator, c.getpid(), null, &found);
     for (found.items) |process| {
         if (process.pid == child.state.id) return;
     }
@@ -126,11 +132,11 @@ test "a group is empty but for its leader once what the leader started has ended
 
     // Membership announces nothing: it is looked at until it holds, for as
     // long as it takes, and a member that never shows meets the watchdog.
-    while (members(pgid, child.state.id) != .others) {
+    while (members(leave(), pgid, child.state.id) != .others) {
         try std.Io.sleep(testing.io, .fromMilliseconds(2), .awake);
     }
     child.closeStdin(testing.io);
-    while (members(pgid, child.state.id) != .none) {
+    while (members(leave(), pgid, child.state.id) != .none) {
         try std.Io.sleep(testing.io, .fromMilliseconds(2), .awake);
     }
 }
@@ -146,7 +152,7 @@ test "a Linux process with a child of its own is said to have one, and one witho
     });
     defer leaf.deinit(testing.io);
     defer reap(&leaf, testing.io);
-    try testing.expect(!hasChildren(leaf.state.id));
+    try testing.expect(!hasChildren(leave(), leaf.state.id));
 
     // The `;` keeps the shell from replacing itself with `sleep`.
     var parent = try Child.spawn(testing.allocator, testing.io, .{
@@ -156,12 +162,12 @@ test "a Linux process with a child of its own is said to have one, and one witho
     defer parent.deinit(testing.io);
     defer reap(&parent, testing.io);
     // A child announces nothing: looked at until it shows, however long.
-    while (!hasChildren(parent.state.id)) {
+    while (!hasChildren(leave(), parent.state.id)) {
         try std.Io.sleep(testing.io, .fromMilliseconds(2), .awake);
     }
 
     // Nothing to read is not "nothing below it": the answer is the walk.
-    try testing.expect(hasChildren(std.math.maxInt(posix.pid_t)));
+    try testing.expect(hasChildren(leave(), std.math.maxInt(posix.pid_t)));
 }
 
 test "a process's start time is its own: the same while it runs, gone once it is reaped" {
@@ -170,8 +176,8 @@ test "a process's start time is its own: the same while it runs, gone once it is
         .linux, .macos => {},
         else => return error.SkipZigTest,
     }
-    const own = (try startTime(c.getpid())).?;
-    try std.testing.expectEqual(own, (try startTime(c.getpid())).?);
+    const own = (try startTime(std.testing.io, c.getpid())).?;
+    try std.testing.expectEqual(own, (try startTime(std.testing.io, c.getpid())).?);
 
     const Child = @import("child.zig").Child;
     var child = try Child.spawn(testing.allocator, testing.io, .{
@@ -180,13 +186,13 @@ test "a process's start time is its own: the same while it runs, gone once it is
     });
     defer child.deinit(testing.io);
     const pid = child.state.id;
-    const started = (try startTime(pid)).?;
-    try std.testing.expectEqual(started, (try startTime(pid)).?);
+    const started = (try startTime(std.testing.io, pid)).?;
+    try std.testing.expectEqual(started, (try startTime(std.testing.io, pid)).?);
     // a process started after this one did not start before it
     try std.testing.expect(started >= own);
     child.closeStdin(testing.io);
     _ = try child.wait(testing.io);
-    try std.testing.expectEqual(@as(?u64, null), try startTime(pid));
+    try std.testing.expectEqual(@as(?u64, null), try startTime(std.testing.io, pid));
 }
 
 test "a captured pid stays bound to the recorded process, and a start time that does not match refuses" {
@@ -202,10 +208,10 @@ test "a captured pid stays bound to the recorded process, and a start time that 
     });
     defer child.deinit(testing.io);
     defer reap(&child, testing.io);
-    const started = (try startTime(child.state.id)).?;
-    try testing.expect((try captureStarted(child.state.id, started + 1)) == null);
-    try testing.expect((try captureStarted(child.state.id, started -% 1)) == null);
-    var captured = (try captureStarted(child.state.id, started)).?;
+    const started = (try startTime(std.testing.io, child.state.id)).?;
+    try testing.expect((try captureStarted(std.testing.io, child.state.id, started + 1)) == null);
+    try testing.expect((try captureStarted(std.testing.io, child.state.id, started -% 1)) == null);
+    var captured = (try captureStarted(std.testing.io, child.state.id, started)).?;
     defer captured.deinit();
     try testing.expectEqual(child.state.id, captured.processId());
     try testing.expect(captured.alive());
@@ -219,7 +225,7 @@ test "a captured pid stays bound to the recorded process, and a start time that 
     // Ended and reaped: the capture reaches nothing, whoever has the number.
     try testing.expect(!captured.alive());
     try testing.expect(!captured.signal(.CONT));
-    try testing.expect((try captureStarted(child.state.id, started)) == null);
+    try testing.expect((try captureStarted(std.testing.io, child.state.id, started)) == null);
 }
 
 test "a captured pid wait expires while it runs and wakes when it ends" {
@@ -235,8 +241,8 @@ test "a captured pid wait expires while it runs and wakes when it ends" {
     });
     defer child.deinit(testing.io);
     defer reap(&child, testing.io);
-    const since = (try startTime(child.state.id)).?;
-    var captured = (try captureStarted(child.state.id, since)).?;
+    const since = (try startTime(std.testing.io, child.state.id)).?;
+    var captured = (try captureStarted(std.testing.io, child.state.id, since)).?;
     defer captured.deinit();
     if (try captured.wait(testing.io, Deadline.within(.fromMilliseconds(20)))) return error.TestCapturedWaitEndedTooSoon;
     try testing.expect(captured.signal(.TERM));
@@ -260,17 +266,17 @@ test "killRecorded waits for a recorded root and a descendant it captured" {
     var buffer: [32]u8 = undefined;
     var output = child.stdoutFile().?.reader(testing.io, &buffer);
     const descendant = try std.fmt.parseInt(posix.pid_t, (try output.interface.takeDelimiter('\n')).?, 10);
-    const since = (try startTime(child.state.id)).?;
+    const since = (try startTime(std.testing.io, child.state.id)).?;
     var stage: []const u8 = "rejecting a mismatched start time";
     errdefer std.debug.print("recorded tree: {s} failed; root {d} start {?d}, descendant {d} start {?d}\n", .{
-        stage,      child.state.id,                   startTime(child.state.id) catch null,
-        descendant, startTime(descendant) catch null,
+        stage,      child.state.id,                                   startTime(std.testing.io, child.state.id) catch null,
+        descendant, startTime(std.testing.io, descendant) catch null,
     });
-    var captured = (try captureStarted(descendant, (try startTime(descendant)).?)).?;
+    var captured = (try captureStarted(std.testing.io, descendant, (try startTime(std.testing.io, descendant)).?)).?;
     defer captured.deinit();
     defer _ = captured.signal(.KILL);
     try testing.expect(!try killRecorded(testing.io, .{ .pid = child.state.id, .start = since +% 1, .grace = .literal("20ms") }));
-    try testing.expect((try startTime(child.state.id)) != null);
+    try testing.expect((try startTime(std.testing.io, child.state.id)) != null);
     stage = "ending the recorded tree";
     try testing.expect(try killRecorded(testing.io, .{ .pid = child.state.id, .start = since, .grace = .literal("20ms") }));
     stage = "observing the descendant's exit";
@@ -278,7 +284,7 @@ test "killRecorded waits for a recorded root and a descendant it captured" {
     // the held identity's exit is waited on, not a time, which a loaded
     // machine overruns. A descendant that never ends meets the watchdog.
     if (!try captured.wait(testing.io, .none)) return error.TestDescendantStayed;
-    try testing.expect((try startTime(descendant)) == null);
+    try testing.expect((try startTime(std.testing.io, descendant)) == null);
     _ = try child.wait(testing.io);
 }
 
@@ -298,8 +304,8 @@ test "a failed tree fixture releases the descendant it still owns" {
     var buffer: [64]u8 = undefined;
     var output = child.stderrFile().?.reader(testing.io, &buffer);
     const descendant = try std.fmt.parseInt(posix.pid_t, (try output.interface.takeDelimiter('\n')).?, 10);
-    const since = (try startTime(descendant)) orelse return error.TestFixtureDescendantMissing;
-    var held = (try captureStarted(descendant, since)) orelse return error.TestFixtureDescendantMissing;
+    const since = (try startTime(std.testing.io, descendant)) orelse return error.TestFixtureDescendantMissing;
+    var held = (try captureStarted(std.testing.io, descendant, since)) orelse return error.TestFixtureDescendantMissing;
     defer held.deinit();
     defer _ = held.signal(.KILL);
     try child.stdinFile().?.writeStreamingAll(testing.io, "x");
@@ -321,23 +327,23 @@ test "a leaderless Linux group keeps the child its leader started" {
     defer leader.deinit(testing.io);
     defer reap(&leader, testing.io);
     const group = leader.state.pgid.?;
-    const since = (try startTime(leader.state.id)).?;
-    var captured = (try captureStarted(leader.state.id, since)).?;
+    const since = (try startTime(std.testing.io, leader.state.id)).?;
+    var captured = (try captureStarted(std.testing.io, leader.state.id, since)).?;
     defer captured.deinit();
     var buffer: [32]u8 = undefined;
     var output = leader.stdoutFile().?.reader(testing.io, &buffer);
     const member = try std.fmt.parseInt(posix.pid_t, (try output.interface.takeDelimiter('\n')).?, 10);
     try testing.expectEqual(@as(usize, 1), try captured.signalGroupSince(group, since, .CONT));
     errdefer {
-        if (members(group, leader.state.id) == .others) _ = c.kill(-group, .KILL);
+        if (members(leave(), group, leader.state.id) == .others) _ = c.kill(-group, .KILL);
     }
     leader.closeStdin(testing.io);
     _ = try leader.wait(testing.io);
-    try testing.expectEqual(Members.others, members(group, leader.state.id));
-    try testing.expectEqual(@as(usize, 1), try signalGroupSince(group, leader.state.id, since, .KILL));
+    try testing.expectEqual(Members.others, members(leave(), group, leader.state.id));
+    try testing.expectEqual(@as(usize, 1), try signalGroupSince(leave(), group, leader.state.id, since, .KILL));
     // A killed member that is not a child announces nothing: its start
     // time is looked at until it is gone, however long that takes.
-    while ((try startTime(member)) != null) {
+    while ((try startTime(std.testing.io, member)) != null) {
         try testing.io.sleep(.fromMilliseconds(20), .awake);
     }
 }
@@ -357,8 +363,8 @@ test "a captured process keeps its identity across exec" {
     var reader = child.stdoutFile().?.reader(io, &buffer);
     try testing.expectEqualStrings("before", (try reader.interface.takeDelimiter('\n')).?);
     const pid = child.processId().?;
-    const since = (try startTime(pid)).?;
-    var captured = (try captureStarted(pid, since)).?;
+    const since = (try startTime(std.testing.io, pid)).?;
+    var captured = (try captureStarted(std.testing.io, pid, since)).?;
     defer captured.deinit();
     try child.stdinFile().?.writeStreamingAll(io, "exec\n");
     try testing.expectEqualStrings("after", (try reader.interface.takeDelimiter('\n')).?);
@@ -385,7 +391,7 @@ test "Darwin token delivery refreshes after a concurrent exec and refuses a diff
     var buffer: [64]u8 = undefined;
     var reader = child.stdoutFile().?.reader(io, &buffer);
     try testing.expectEqualStrings("before", (try reader.interface.takeDelimiter('\n')).?);
-    var process = DarwinProcess.capture(child.processId().?).?;
+    var process = DarwinProcess.capture(leave(), child.processId().?).?;
     const version = access.current(&process).?.unique.id_version;
     const Exec = struct {
         var child_ptr: *Child = undefined;
@@ -426,8 +432,8 @@ test "Darwin lineage proves the captured birth parent rather than its pid" {
     });
     defer child.deinit(std.testing.io);
     defer reap(&child, std.testing.io);
-    const held = DarwinProcess.capture(child.state.id).?;
-    var parent = DarwinProcess.capture(c.getpid()).?;
+    const held = DarwinProcess.capture(leave(), child.state.id).?;
+    var parent = DarwinProcess.capture(leave(), c.getpid()).?;
     try std.testing.expect(held.childOf(&parent));
     parent.unique_id +%= 1;
     try std.testing.expect(!held.childOf(&parent));

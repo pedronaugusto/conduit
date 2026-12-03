@@ -20,6 +20,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const reap = @import("../testing/support.zig").reap;
 const test_options = @import("conduit_test_options");
 const posix = std.posix;
@@ -788,7 +789,7 @@ test "end_tree: a child that ended before its Reaper started still takes what it
     defer _ = c.kill(left, .KILL);
 
     var deadline: Deadline = .in(io, budget);
-    while (child_exit.ask(child.state.id) != .ended) {
+    while (child_exit.ask(door.of(std.testing.io).?, child.state.id) != .ended) {
         if (deadline.remainingMs(io) == 0) return error.TestChildDidNotExit;
         try std.Io.sleep(io, .fromMilliseconds(2), .awake);
     }
@@ -1068,11 +1069,11 @@ test "shellStatus says an end as a shell's $? does, and signalNumber names every
 
 test "processExists says whether a process has an id, until it is reaped" {
     const own: Child.Id = if (is_windows) std.os.windows.GetCurrentProcessId() else std.c.getpid();
-    try testing.expectEqual(@as(?bool, true), conduit.processExists(own));
+    try testing.expectEqual(@as(?bool, true), try conduit.processExists(std.testing.io, own));
     if (!is_windows) {
         // Zero and below address groups, not a process.
-        try testing.expectEqual(@as(?bool, false), conduit.processExists(0));
-        try testing.expectEqual(@as(?bool, false), conduit.processExists(-1));
+        try testing.expectEqual(@as(?bool, false), try conduit.processExists(std.testing.io, 0));
+        try testing.expectEqual(@as(?bool, false), try conduit.processExists(std.testing.io, -1));
     }
 
     var child = try Child.spawn(gpa, io, .{
@@ -1081,14 +1082,14 @@ test "processExists says whether a process has an id, until it is reaped" {
     });
     defer child.deinit(io);
     const pid = child.processId().?;
-    try testing.expectEqual(@as(?bool, true), conduit.processExists(pid));
+    try testing.expectEqual(@as(?bool, true), try conduit.processExists(std.testing.io, pid));
     _ = try child.killWait(io, .fromRaw(0));
     // Reaped on POSIX: the id is given back, and a pid is taken again only
     // once the counter wraps. On Windows the reap closes the Child's handle,
     // and the id goes back whenever the system lets the ended process go,
     // which it does not promise to do by any moment, so there is nothing to
     // ask there.
-    if (!is_windows) try testing.expectEqual(@as(?bool, false), conduit.processExists(pid));
+    if (!is_windows) try testing.expectEqual(@as(?bool, false), try conduit.processExists(std.testing.io, pid));
 }
 
 //======================================================================
@@ -1620,8 +1621,8 @@ test "a recorded cgroup opens only at its original directory identity and remove
     var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
     const path = child.state.cgroup.path(&where).?;
     const identity = child.state.cgroup.id().?;
-    try testing.expect(cgroup.Cgroup.openRecorded(path, identity +% 1) == null);
-    var recorded = cgroup.Cgroup.openRecorded(path, identity).?;
+    try testing.expect(cgroup.Cgroup.openRecorded(std.testing.io, path, identity +% 1) == null);
+    var recorded = cgroup.Cgroup.openRecorded(std.testing.io, path, identity).?;
     defer recorded.close();
     try testing.expectEqual(identity, recorded.id().?);
     try testing.expectEqual(cgroup.Populated.others, recorded.populated());
@@ -1629,7 +1630,7 @@ test "a recorded cgroup opens only at its original directory identity and remove
 
     _ = try child.killWait(io, .fromRaw(0));
     try testing.expect(recorded.remove());
-    try testing.expect(cgroup.Cgroup.openRecorded(path, identity) == null);
+    try testing.expect(cgroup.Cgroup.openRecorded(std.testing.io, path, identity) == null);
 }
 
 test "a recorded cgroup whose name now holds another is not removed through it" {
@@ -1639,7 +1640,7 @@ test "a recorded cgroup whose name now holds another is not removed through it" 
     defer reap(&child, io);
     var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
     const path = child.state.cgroup.path(&where).?;
-    var recorded = cgroup.Cgroup.openRecorded(path, child.state.cgroup.id().?).?;
+    var recorded = cgroup.Cgroup.openRecorded(std.testing.io, path, child.state.cgroup.id().?).?;
     defer recorded.close();
 
     // The recorded cgroup empties and goes, and a new empty one takes its
@@ -1658,7 +1659,7 @@ test "a recorded cgroup waits on population changes" {
     defer child.deinit(io);
     defer reap(&child, io);
     var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
-    var recorded = cgroup.Cgroup.openRecorded(child.state.cgroup.path(&where).?, child.state.cgroup.id().?).?;
+    var recorded = cgroup.Cgroup.openRecorded(std.testing.io, child.state.cgroup.path(&where).?, child.state.cgroup.id().?).?;
     defer recorded.close();
     try testing.expect(!try recorded.waitEmpty(io, Deadline.within(.fromMilliseconds(20))));
     _ = try child.killWait(io, .fromRaw(0));
@@ -1675,9 +1676,9 @@ test "killRecorded ends a verified Linux cgroup and its detached grandchild" {
     defer child.deinit(io);
     defer reap(&child, io);
     var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
-    var recorded = cgroup.Cgroup.openRecorded(child.state.cgroup.path(&where).?, child.state.cgroup.id().?).?;
+    var recorded = cgroup.Cgroup.openRecorded(std.testing.io, child.state.cgroup.path(&where).?, child.state.cgroup.id().?).?;
     defer recorded.close();
-    const since = (try tree.startTime(child.state.id)).?;
+    const since = (try tree.startTime(std.testing.io, child.state.id)).?;
     try testing.expect(try conduit.killRecorded(io, .{
         .pid = child.state.id,
         .start = since,
@@ -1953,11 +1954,11 @@ test "an orphan that forked twice and called setsid is adopted, reaped at condui
         orphans.deinit();
     }
     if (!Orphans.supported) {
-        try testing.expectError(error.Unsupported, orphans.start());
+        try testing.expectError(error.Unsupported, orphans.start(std.testing.io));
         return error.SkipZigTest;
     }
     if (setsidProgram() == null) return error.SkipZigTest;
-    orphans.start() catch |err| switch (err) {
+    orphans.start(std.testing.io) catch |err| switch (err) {
         error.Unsupported => return error.SkipZigTest,
         else => return err,
     };
@@ -1981,7 +1982,7 @@ test "an orphan that forked twice and called setsid is adopted, reaped at condui
     const identities = try orphans.list(io, &names);
     try testing.expectEqual(@as(usize, 1), identities.len);
     try testing.expectEqual(kept, identities[0].pid);
-    try testing.expectEqual((try conduit.startTime(kept)).?, identities[0].start);
+    try testing.expectEqual((try conduit.startTime(std.testing.io, kept)).?, identities[0].start);
     try testing.expectEqual(0, (try orphans.list(io, names[0..0])).len);
 
     // One that has ended by the time the child that left it is reaped: the
@@ -2056,7 +2057,7 @@ test "an idle Orphans wakes for nothing: no look runs over a quiet second" {
         orphans.stop(io) catch unreachable;
         orphans.deinit();
     }
-    orphans.start() catch |err| switch (err) {
+    orphans.start(std.testing.io) catch |err| switch (err) {
         error.Unsupported => return error.SkipZigTest,
         else => return err,
     };
@@ -2091,7 +2092,7 @@ test "an adoption sets the owner's event through the Io of the call whose look f
         orphans.stop(io) catch unreachable;
         orphans.deinit();
     }
-    orphans.start() catch |err| switch (err) {
+    orphans.start(std.testing.io) catch |err| switch (err) {
         error.Unsupported => return error.SkipZigTest,
         else => return err,
     };
@@ -2156,7 +2157,7 @@ test "a Child's status is never taken by the reaping of orphans, however the two
         orphans.stop(io) catch unreachable;
         orphans.deinit();
     }
-    orphans.start() catch |err| switch (err) {
+    orphans.start(std.testing.io) catch |err| switch (err) {
         error.Unsupported => return error.SkipZigTest,
         else => return err,
     };
@@ -2788,7 +2789,7 @@ test "a detached pty child is the terminal's foreground process group, and an at
 
     // `exec`, so the group the shell made is now the one `sleep` is in, and
     // the child's process id is that group's id.
-    try testing.expectEqual(child.state.id, try conduit.foregroundGroup(pty.readHandle().?));
+    try testing.expectEqual(child.state.id, try conduit.foregroundGroup(std.testing.io, pty.readHandle().?));
 
     // The other half of the claim, and the reason this is worth asking at all:
     // a child on a pair without `detach` sees a terminal that has no
@@ -2808,7 +2809,7 @@ test "a detached pty child is the terminal's foreground process group, and an at
 
     try testing.expectError(
         error.NoForegroundGroup,
-        conduit.foregroundGroup(quiet.readHandle().?),
+        conduit.foregroundGroup(std.testing.io, quiet.readHandle().?),
     );
 }
 
@@ -4437,7 +4438,7 @@ test "a child talks both ways over its channel, named after its extra files" {
     var f = try tmp.dir.createFile(io, "out", .{});
     defer f.close(io);
 
-    var channel = try conduit.Channel.open();
+    var channel = try conduit.Channel.open(std.testing.io);
     defer channel.parent.deinit(io);
     var given = true;
     defer if (given) channel.child.deinit(io);
@@ -4465,7 +4466,7 @@ test "a child talks both ways over its channel, named after its extra files" {
 test "a child on a terminal has its channel beside it" {
     var pty = try Pty.open(std.testing.allocator, std.testing.io, .{ .rows = 24, .cols = 80 });
     defer pty.close(io);
-    var channel = try conduit.Channel.open();
+    var channel = try conduit.Channel.open(std.testing.io);
     defer channel.parent.deinit(io);
     var given = true;
     defer if (given) channel.child.deinit(io);
@@ -4493,7 +4494,7 @@ test "a child on a terminal has its channel beside it" {
 }
 
 test "a channel's variable must be one an environment can hold" {
-    var channel = try conduit.Channel.open();
+    var channel = try conduit.Channel.open(std.testing.io);
     defer channel.parent.deinit(io);
     defer channel.child.deinit(io);
     for ([_][]const u8{ "", "A=B", "A\x00B" }) |variable| {
@@ -4660,7 +4661,7 @@ test "a detached child on a pty takes posix_spawn where the platform can give it
     // A session and a group of its own, and the terminal's foreground group.
     try testing.expectEqual(child.state.id, getpgid(child.state.id));
     try testing.expectEqual(child.state.id, getsid(child.state.id));
-    try testing.expectEqual(child.state.id, try conduit.foregroundGroup(pty.readHandle().?));
+    try testing.expectEqual(child.state.id, try conduit.foregroundGroup(std.testing.io, pty.readHandle().?));
 
     // Ended, and what it started with it.
     _ = try child.killWait(io, .fromRaw(0));
@@ -4882,7 +4883,7 @@ test "output reads a published result before watching a retired process number" 
 test "Orphans list copies the held identity for a record kept after reaping" {
     if (!Orphans.supported) return error.SkipZigTest;
     var orphans: Orphans = .init(gpa);
-    try orphans.start();
+    try orphans.start(std.testing.io);
     defer {
         orphans.stop(io) catch unreachable;
         orphans.deinit();
@@ -4902,12 +4903,12 @@ test "Orphans list copies the held identity for a record kept after reaping" {
     try testing.expectEqual(@as(usize, 1), listed.len);
     const saved = listed[0];
     try testing.expectEqual(kept, saved.pid);
-    try testing.expectEqual((try conduit.startTime(kept)).?, saved.start);
+    try testing.expectEqual((try conduit.startTime(std.testing.io, kept)).?, saved.start);
     try testing.expectEqual(getpgid(kept), saved.group);
     try testing.expectEqual(getsid(kept), saved.session);
     try orphans.killAll(io, .fromRaw(0));
     try testing.expectEqual(@as(usize, 0), (try orphans.list(io, &records)).len);
-    try testing.expect((try conduit.captureStarted(saved.pid, saved.start)) == null);
+    try testing.expect((try conduit.captureStarted(std.testing.io, saved.pid, saved.start)) == null);
 }
 
 test "a pty master in a standard slot cannot close the child's replacement stream" {

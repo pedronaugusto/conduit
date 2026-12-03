@@ -93,13 +93,13 @@ test "bytes written to one terminal reach the program on the other, and back" {
     // back and confused with the child's output.
     var user = try Pty.open(std.testing.allocator, std.testing.io, .{ .rows = 24, .cols = 80 });
     defer user.close(io);
-    _ = try tty.rawMode(user.slaveHandle().?);
+    _ = try tty.rawMode(std.testing.io, user.slaveHandle().?);
 
     // The terminal the child runs on, also raw: `cat` is doing the echoing
     // here, and the terminal doing it too would double every line.
     var terminal = try Pty.open(std.testing.allocator, std.testing.io, .{ .rows = 24, .cols = 80 });
     defer terminal.close(io);
-    _ = try tty.rawMode(terminal.slaveHandle().?);
+    _ = try tty.rawMode(std.testing.io, terminal.slaveHandle().?);
 
     var child = try Child.spawn(gpa, io, .{
         .argv = &.{ "/bin/sh", "-c", "cat" },
@@ -141,7 +141,7 @@ test "a Ctrl-C typed at the proxy's input becomes SIGINT for the child" {
     // of a signal for this process, which is the whole claim being tested.
     var user = try Pty.open(std.testing.allocator, std.testing.io, .{ .rows = 24, .cols = 80 });
     defer user.close(io);
-    _ = try tty.rawMode(user.slaveHandle().?);
+    _ = try tty.rawMode(std.testing.io, user.slaveHandle().?);
 
     var terminal = try Pty.open(std.testing.allocator, std.testing.io, .{ .rows = 24, .cols = 80 });
     defer terminal.close(io);

@@ -5,6 +5,8 @@
 //! where the structure is `KINFO_PROC_SIZE`, 1088 bytes: every answer is
 //! checked against that size before a field is read.
 const std = @import("std");
+const door = @import("door");
+const libc = @import("libc");
 const builtin = @import("builtin");
 
 const c = std.c;
@@ -78,13 +80,13 @@ fn field(comptime T: type, entry: *const [kinfo_size]u8, offset: usize) T {
 
 /// The entry of `pid`, or null where no process has that number (or the
 /// kernel answers in a shape this file does not read).
-pub fn process(pid: posix.pid_t) ?Process {
+pub fn process(sys: door.System, pid: posix.pid_t) ?Process {
     comptime std.debug.assert(supported);
     if (pid <= 0) return null;
     var entry: [kinfo_size]u8 align(8) = undefined;
     var len: usize = entry.len;
     const name = [_]c_int{ ctl_kern, kern_proc, kern_proc_pid, pid };
-    if (c.sysctl(&name, name.len, &entry, &len, null, 0) != 0) return null;
+    if (sys.call(c.sysctl, .{ &name, name.len, &entry, &len, null, 0 }) != 0) return null;
     // No such process: the kernel answers nothing.
     if (len != kinfo_size) return null;
     const found = Process.read(&entry) orelse return null;
@@ -99,7 +101,7 @@ pub const ListError = std.mem.Allocator.Error || error{Unexpected};
 /// bounded workspace for the answer gives the copy an allocator of its own.
 /// The table can grow between the size asked and the copy, so the copy is
 /// asked again, larger, until it fits.
-pub fn list(raw: std.mem.Allocator, gpa: std.mem.Allocator, group: ?posix.pid_t, into: *std.ArrayList(Process)) ListError!void {
+pub fn list(sys: door.System, raw: std.mem.Allocator, gpa: std.mem.Allocator, group: ?posix.pid_t, into: *std.ArrayList(Process)) ListError!void {
     comptime std.debug.assert(supported);
     const name_all = [_]c_int{ ctl_kern, kern_proc, kern_proc_proc, 0 };
     const name_group = [_]c_int{ ctl_kern, kern_proc, kern_proc_pgrp, group orelse 0 };
@@ -107,13 +109,13 @@ pub fn list(raw: std.mem.Allocator, gpa: std.mem.Allocator, group: ?posix.pid_t,
     var attempts: usize = 0;
     while (attempts < 8) : (attempts += 1) {
         var len: usize = 0;
-        if (c.sysctl(name.ptr, @intCast(name.len), null, &len, null, 0) != 0) return error.Unexpected;
+        if (sys.call(c.sysctl, .{ name.ptr, @intCast(name.len), null, &len, null, 0 }) != 0) return error.Unexpected;
         // Room for the processes started while the copy is made.
         len += len / 4 + kinfo_size * 8;
         const bytes = try raw.alignedAlloc(u8, .of(u64), len);
         defer raw.free(bytes);
-        if (c.sysctl(name.ptr, @intCast(name.len), bytes.ptr, &len, null, 0) != 0) {
-            if (c.errno(@as(c_int, -1)) == .NOMEM) continue;
+        if (sys.call(c.sysctl, .{ name.ptr, @intCast(name.len), bytes.ptr, &len, null, 0 }) != 0) {
+            if (door.cErrno(@as(c_int, -1)) == .NOMEM) continue;
             return error.Unexpected;
         }
         if (len % kinfo_size != 0) return error.Unexpected;
@@ -136,14 +138,14 @@ pub const Others = enum { others, none, unknown };
 /// and seven more. A copy that does not fit is cut at what fits (`ENOMEM`),
 /// and what it holds still answers `others`; with nobody else in it, the rest
 /// is `unknown`.
-pub fn othersInGroup(group: posix.pid_t, leader: posix.pid_t) Others {
+pub fn othersInGroup(sys: door.System, group: posix.pid_t, leader: posix.pid_t) Others {
     comptime std.debug.assert(supported);
     if (group <= 0) return .unknown;
     var entries: [8 * kinfo_size]u8 align(8) = undefined;
     var len: usize = entries.len;
     const name = [_]c_int{ ctl_kern, kern_proc, kern_proc_pgrp, group };
-    const cut = c.sysctl(&name, name.len, &entries, &len, null, 0) != 0;
-    if (cut and c.errno(@as(c_int, -1)) != .NOMEM) return .unknown;
+    const cut = sys.call(c.sysctl, .{ &name, name.len, &entries, &len, null, 0 }) != 0;
+    if (cut and door.cErrno(@as(c_int, -1)) != .NOMEM) return .unknown;
     if (len % kinfo_size != 0) return .unknown;
     var offset: usize = 0;
     while (offset < len) : (offset += kinfo_size) {
@@ -163,8 +165,6 @@ const proc_reap_acquire = 2;
 const proc_reap_status = 4;
 const proc_reap_getpids = 5;
 const proc_reap_kill = 6;
-
-extern "c" fn procctl(idtype: c_int, id: i64, cmd: c_int, data: ?*anyopaque) c_int;
 
 /// `struct procctl_reaper_status`.
 pub const ReaperStatus = extern struct {
@@ -219,50 +219,50 @@ comptime {
 /// Makes this process the reaper of what it starts: a descendant whose parent
 /// ends comes to it, never to init, and stays in its tree until it reaps it.
 /// The one request a process makes only of itself.
-pub fn acquireReaper() posix.E {
+pub fn acquireReaper(sys: door.System) posix.E {
     comptime std.debug.assert(supported);
-    if (procctl(p_pid, c.getpid(), proc_reap_acquire, null) == 0) return .SUCCESS;
-    return c.errno(@as(c_int, -1));
+    if (sys.call(libc.procctl, .{ p_pid, sys.call(c.getpid, .{}), proc_reap_acquire, null }) == 0) return .SUCCESS;
+    return door.cErrno(@as(c_int, -1));
 }
 
 /// This reaper's tree, counted. Null where the kernel does not answer.
-pub fn reaperStatus() ?ReaperStatus {
+pub fn reaperStatus(sys: door.System) ?ReaperStatus {
     comptime std.debug.assert(supported);
     var status = std.mem.zeroes(ReaperStatus);
-    if (procctl(p_pid, c.getpid(), proc_reap_status, &status) != 0) return null;
+    if (sys.call(libc.procctl, .{ p_pid, sys.call(c.getpid, .{}), proc_reap_status, &status }) != 0) return null;
     return status;
 }
 
 /// This reaper's tree, up to `into.len` of its processes. Null where the
 /// kernel does not answer.
-pub fn reaperPids(into: []ReaperPid) ?[]ReaperPid {
+pub fn reaperPids(sys: door.System, into: []ReaperPid) ?[]ReaperPid {
     comptime std.debug.assert(supported);
     @memset(into, std.mem.zeroes(ReaperPid));
     var request: ReaperPids = .{ .count = std.math.cast(c_uint, into.len) orelse return null, .pad = @splat(0), .pids = into.ptr };
-    if (procctl(p_pid, c.getpid(), proc_reap_getpids, &request) != 0) return null;
+    if (sys.call(libc.procctl, .{ p_pid, sys.call(c.getpid, .{}), proc_reap_getpids, &request }) != 0) return null;
     return into;
 }
 
 /// Sends `sig` to every process of this reaper's tree, at once, in the
 /// kernel: nothing the tree forks meanwhile escapes it. True when the tree
 /// was reached or was already empty.
-pub fn reaperKill(sig: posix.SIG) bool {
+pub fn reaperKill(sys: door.System, sig: posix.SIG) bool {
     comptime std.debug.assert(supported);
     var request = std.mem.zeroes(ReaperKill);
     request.sig = @intCast(@backingInt(sig));
-    if (procctl(p_pid, c.getpid(), proc_reap_kill, &request) == 0) return true;
-    return c.errno(@as(c_int, -1)) == .SRCH;
+    if (sys.call(libc.procctl, .{ p_pid, sys.call(c.getpid, .{}), proc_reap_kill, &request }) == 0) return true;
+    return door.cErrno(@as(c_int, -1)) == .SRCH;
 }
 
 /// `kern.boottime` as 36 characters, the width of a Linux boot id: the
 /// seconds and microseconds of this boot, the same until the next.
-pub fn bootIdentity() ?[36]u8 {
+pub fn bootIdentity(sys: door.System) ?[36]u8 {
     comptime std.debug.assert(supported);
     const kern_boottime = 21;
     var boot: extern struct { sec: i64, usec: i64 } = undefined;
     var len: usize = @sizeOf(@TypeOf(boot));
     const name = [_]c_int{ ctl_kern, kern_boottime };
-    if (c.sysctl(&name, name.len, &boot, &len, null, 0) != 0 or len != @sizeOf(@TypeOf(boot))) return null;
+    if (sys.call(c.sysctl, .{ &name, name.len, &boot, &len, null, 0 }) != 0 or len != @sizeOf(@TypeOf(boot))) return null;
     const sec = std.math.cast(u64, boot.sec) orelse return null;
     const usec = std.math.cast(u64, boot.usec) orelse return null;
     var text: [36]u8 = undefined;
@@ -272,60 +272,57 @@ pub fn bootIdentity() ?[36]u8 {
 
 test "this process becomes a reaper of an empty tree, and the boot it runs in has one identity" {
     if (!supported) return error.SkipZigTest;
+    const sys = door.of(std.testing.io).?;
     // In a child of its own, so the test runner is never made a reaper.
-    const pid = c.fork();
+    const pid = sys.call(c.fork, .{});
     if (pid < 0) return error.SkipZigTest;
     if (pid == 0) {
-        const ok = acquireReaper() == .SUCCESS and
-            (if (reaperStatus()) |status| status.descendants == 0 and status.reaper == c.getpid() else false) and
-            reaperKill(.TERM);
-        c._exit(if (ok) 0 else 1);
+        const ok = acquireReaper(sys) == .SUCCESS and
+            (if (reaperStatus(sys)) |status| status.descendants == 0 and status.reaper == sys.call(c.getpid, .{}) else false) and
+            reaperKill(sys, .TERM);
+        sys.call(c._exit, .{if (ok) 0 else 1});
     }
     var status: c_int = 0;
-    while (c.waitpid(pid, &status, 0) < 0 and c.errno(@as(c_int, -1)) == .INTR) {}
+    while (sys.call(c.waitpid, .{ pid, &status, 0 }) < 0 and door.cErrno(@as(c_int, -1)) == .INTR) {}
     try std.testing.expect(posix.W.IFEXITED(@bitCast(status)) and posix.W.EXITSTATUS(@bitCast(status)) == 0);
-    const boot = bootIdentity() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(&boot, &(bootIdentity() orelse return error.TestUnexpectedResult));
+    const boot = bootIdentity(sys) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(&boot, &(bootIdentity(sys) orelse return error.TestUnexpectedResult));
 }
-
-/// What a test compares the table with; std declares neither.
-const own = struct {
-    extern "c" fn getpgrp() posix.pid_t;
-    extern "c" fn getsid(pid: posix.pid_t) posix.pid_t;
-};
 
 test "the table's entry for this process names it, its parent, group and session, and when it started" {
     if (!supported) return error.SkipZigTest;
-    const self = c.getpid();
-    const me = process(self) orelse return error.TestUnexpectedResult;
+    const sys = door.of(std.testing.io).?;
+    const self = sys.call(c.getpid, .{});
+    const me = process(sys, self) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(self, me.pid);
-    try std.testing.expectEqual(c.getppid(), me.parent);
+    try std.testing.expectEqual(sys.call(c.getppid, .{}), me.parent);
     // The group and session the kernel answers for this process itself. Not
     // "above zero": a process whose ancestry never called setsid, as under a
     // first process that is not FreeBSD's init, is in session 0, proc0's.
-    try std.testing.expectEqual(own.getpgrp(), me.group);
-    try std.testing.expectEqual(own.getsid(0), me.session);
+    try std.testing.expectEqual(sys.call(libc.getpgrp, .{}), me.group);
+    try std.testing.expectEqual(sys.call(libc.getsid, .{0}), me.session);
     try std.testing.expect(!me.zombie);
     try std.testing.expect(me.start_seconds > 0 and me.start_microseconds < 1_000_000);
     try std.testing.expect(me.resident_pages > 0 and me.max_resident_kib > 0);
     // Asked again, the entry is the same process.
-    const again = process(self) orelse return error.TestUnexpectedResult;
+    const again = process(sys, self) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(me.start_seconds, again.start_seconds);
     try std.testing.expectEqual(me.start_microseconds, again.start_microseconds);
-    try std.testing.expectEqual(@as(?Process, null), process(std.math.maxInt(posix.pid_t)));
+    try std.testing.expectEqual(@as(?Process, null), process(sys, std.math.maxInt(posix.pid_t)));
 }
 
 test "the whole table holds this process, and its group's holds it too" {
     if (!supported) return error.SkipZigTest;
+    const sys = door.of(std.testing.io).?;
     const gpa = std.testing.allocator;
     var all: std.ArrayList(Process) = .empty;
     defer all.deinit(gpa);
-    try list(gpa, gpa, null, &all);
+    try list(sys, gpa, gpa, null, &all);
     var group: std.ArrayList(Process) = .empty;
     defer group.deinit(gpa);
-    const me = process(c.getpid()) orelse return error.TestUnexpectedResult;
-    try list(gpa, gpa, me.group, &group);
-    const self = c.getpid();
+    const me = process(sys, sys.call(c.getpid, .{})) orelse return error.TestUnexpectedResult;
+    try list(sys, gpa, gpa, me.group, &group);
+    const self = sys.call(c.getpid, .{});
     var in_all = false;
     for (all.items) |p| in_all = in_all or p.pid == self;
     var in_group = false;
@@ -336,6 +333,6 @@ test "the whole table holds this process, and its group's holds it too" {
     try std.testing.expect(in_all and in_group);
     // This process leads no group of its own here, or leads one alone: either
     // way, asked as the leader of its group, the answer is not `unknown`.
-    try std.testing.expect(othersInGroup(me.group, self) != .unknown);
-    try std.testing.expectEqual(Others.unknown, othersInGroup(0, self));
+    try std.testing.expect(othersInGroup(sys, me.group, self) != .unknown);
+    try std.testing.expectEqual(Others.unknown, othersInGroup(sys, 0, self));
 }
