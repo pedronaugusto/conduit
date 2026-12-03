@@ -231,7 +231,7 @@ fn waitCaptured(io: std.Io, process: *const Process, deadline: Deadline) std.Io.
     const target: reactor.Waitable = if (builtin.target.os.tag == .linux) .{ .readable = process.pidfd } else watch: {
         opened = reactor.Process.open(io, process.pid) catch |err| switch (err) {
             error.ProcessNotFound => return true,
-            error.SystemResources, error.Unexpected => return lookCaptured(io, process, deadline),
+            error.SystemResources, error.Unsupported, error.Unexpected => return lookCaptured(io, process, deadline),
         };
         break :watch .{ .process = &opened.? };
     };

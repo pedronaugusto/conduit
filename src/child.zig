@@ -1568,7 +1568,7 @@ pub const Child = struct {
             // Reaped already, or about to be, by a task holding its reap: it
             // has ended, and its term is read as the streams are drained.
             error.ProcessNotFound => return child.outputPolled(io, sinks, options, until, null, null),
-            error.SystemResources, error.Unexpected => return error.Unexpected,
+            error.SystemResources, error.Unsupported, error.Unexpected => return error.Unexpected,
         };
         defer opened.close(io);
         return child.outputPolled(io, sinks, options, until, .{ .process = &opened }, null);

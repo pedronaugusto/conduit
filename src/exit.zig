@@ -72,7 +72,7 @@ pub fn wait(
         // Not a child of this process, or one reaped already: the reap says so.
         opened = reactor.Process.open(io, id) catch |err| return switch (err) {
             error.ProcessNotFound => .ended,
-            error.SystemResources, error.Unexpected => error.Unexpected,
+            error.SystemResources, error.Unsupported, error.Unexpected => error.Unexpected,
         };
         break :process &opened.?;
     };
