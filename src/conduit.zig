@@ -128,6 +128,7 @@ pub const bootIdentity = @import("cgroup.zig").bootIdentity;
 /// For a boot read back from a record: anything else proves no boot.
 pub const parseBootIdentity = @import("cgroup.zig").parseBootIdentity;
 /// Windows console input records and bounded waits on a console input handle.
+/// Windows only: elsewhere an empty namespace.
 pub const console = tty.console;
 /// A byte pump, and a window-size forwarder, between a pseudo-terminal master
 /// and a pair of files.

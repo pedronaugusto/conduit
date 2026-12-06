@@ -1,7 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const console = @import("conduit.tty").console;
 
 test "a key-down input record has the Windows layout" {
+    // `console` is Windows': elsewhere an empty namespace.
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
     const InputRecord = console.InputRecord;
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(InputRecord));
     try std.testing.expectEqual(@as(usize, 4), @offsetOf(InputRecord, "event"));

@@ -287,7 +287,7 @@ test "Darwin measures the fork then exit registration race" {
     if (builtin.target.os.tag != .macos or !test_options.measure) return error.SkipZigTest;
     const attempts = 100;
     const hook = &lineage.testing_hook.delay;
-    defer hook.store(0, .release);
+    defer hook.store(.fromRaw(0), .release);
     for ([_]u32{ 0, 20 }) |delay_ms| {
         hook.store(.fromRaw(delay_ms), .release);
         var escapes: usize = 0;
