@@ -68,7 +68,7 @@ test "exchange keeps no more than max_bytes and says the rest was dropped" {
 }
 
 test "exchange says a stream something else still holds is held, not truncated: nothing was dropped" {
-    const is_windows = @import("builtin").os.tag == .windows;
+    const is_windows = @import("builtin").target.os.tag == .windows;
     const argv: []const []const u8 = if (is_windows) &.{ "cmd.exe", "/c", "set /p line=& exit 0" } else &.{ "/bin/sh", "-c", "read x; exit 0" };
     var child = try Child.spawn(gpa, io, .{
         .argv = argv,
