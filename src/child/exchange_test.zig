@@ -67,6 +67,35 @@ test "exchange keeps no more than max_bytes and says the rest was dropped" {
     try testing.expectEqualSlices(u8, input[0..100], result.stdout());
 }
 
+test "exchange says a stream something else still holds is held, not truncated: nothing was dropped" {
+    const is_windows = @import("builtin").os.tag == .windows;
+    const argv: []const []const u8 = if (is_windows) &.{ "cmd.exe", "/c", "set /p line=& exit 0" } else &.{ "/bin/sh", "-c", "read x; exit 0" };
+    var child = try Child.spawn(gpa, io, .{
+        .argv = argv,
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .ignore, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    defer @import("../testing/support.zig").reap(&child, io);
+    // A live writer holds the output past the child's end, as a grandchild the
+    // child started with the stream would (a credential helper git left
+    // running as it died), without leaving an orphan behind.
+    var writer = try Child.spawn(gpa, io, .{
+        .argv = argv,
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
+    });
+    defer writer.deinit(io);
+    defer @import("../testing/support.zig").reap(&writer, io);
+    child.state.stdout = writer.state.stdout;
+    writer.state.stdout = null;
+    var result = try child.exchange(gpa, io, "", .{ .timeout = within_budget, .drain = .literal("20ms"), .max_bytes = .fromRaw(1 << 20) });
+    defer result.deinit();
+    try testing.expect(Child.succeeded(result.term()));
+    try testing.expect(!result.timedOut());
+    try testing.expect(result.stdoutHeld());
+    try testing.expect(!result.stdoutTruncated());
+    try testing.expect(!result.stderrHeld());
+}
+
 test "input a child never reads is not an error" {
     const input = try bulk();
     defer gpa.free(input);

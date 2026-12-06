@@ -1526,6 +1526,8 @@ pub const Child = struct {
                 .stderr = stderr_bytes,
                 .stdout_truncated = ended.stdout_truncated,
                 .stderr_truncated = ended.stderr_truncated,
+                .stdout_held = ended.stdout_held,
+                .stderr_held = ended.stderr_held,
                 .term = ended.term,
                 .timed_out = ended.timed_out,
             });
@@ -1743,8 +1745,10 @@ pub const Child = struct {
             return .{
                 .term = term,
                 .timed_out = timed_out,
-                .stdout_truncated = out.truncated or !out.done,
-                .stderr_truncated = err.truncated or !err.done,
+                .stdout_truncated = out.truncated,
+                .stderr_truncated = err.truncated,
+                .stdout_held = !out.done,
+                .stderr_held = !err.done,
             };
         }
     };
@@ -2677,10 +2681,13 @@ pub const Child = struct {
         // Said whole on a failure: a drain that ended early, with the writer
         // gone, is the writer's doing, not the drain's (seen once on Windows
         // on ARM, beside a shell's "Not enough quota" on the suite's output).
-        if (!ended.stdout_truncated or took.nanoseconds < std.Io.Duration.fromMilliseconds(20).nanoseconds or
+        // Held, not truncated: the writer kept the stream open, and nothing past
+        // `max_bytes` was dropped.
+        if (!ended.stdout_held or ended.stdout_truncated or took.nanoseconds < std.Io.Duration.fromMilliseconds(20).nanoseconds or
             took.nanoseconds >= std.Io.Duration.fromSeconds(5).nanoseconds)
         {
-            std.debug.print("drain: stdout truncated {}, took {f}, {d} bytes read, the writer {s}\n", .{
+            std.debug.print("drain: stdout held {}, truncated {}, took {f}, {d} bytes read, the writer {s}\n", .{
+                ended.stdout_held,
                 ended.stdout_truncated,
                 took,
                 collecting.out.written().len,

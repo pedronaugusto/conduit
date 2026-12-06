@@ -1,5 +1,5 @@
-//! What a run collected: both streams, whether either was cut short, and how
-//! the child ended. `Child.output` and `Child.exchange` return one.
+//! What a run collected: both streams, whether either was cut short or still
+//! held open by something the child started, and how the child ended. `Child.output` and `Child.exchange` return one.
 
 const std = @import("std");
 const contract = @import("contract.zig");
@@ -11,6 +11,8 @@ pub const Parts = struct {
     stderr: []u8,
     stdout_truncated: bool,
     stderr_truncated: bool,
+    stdout_held: bool,
+    stderr_held: bool,
     term: contract.Term,
     timed_out: bool,
 };
@@ -54,13 +56,24 @@ pub const Output = struct {
         return taken;
     }
 
-    /// Whether bytes were dropped or the stream outlived the drain budget.
+    /// Whether bytes past `max_bytes` were dropped.
     pub fn stdoutTruncated(collected: *const Output) bool {
         return collected.parts.stdout_truncated;
     }
 
     pub fn stderrTruncated(collected: *const Output) bool {
         return collected.parts.stderr_truncated;
+    }
+
+    /// Whether the stream was still open when the drain ended, held by
+    /// something the child started (`contract.Ended.stdout_held`): all the
+    /// child wrote is there, and nothing was dropped.
+    pub fn stdoutHeld(collected: *const Output) bool {
+        return collected.parts.stdout_held;
+    }
+
+    pub fn stderrHeld(collected: *const Output) bool {
+        return collected.parts.stderr_held;
     }
 
     /// How the child ended.
@@ -89,6 +102,8 @@ test "Output frees what was not taken and hands over what was" {
         .stderr = try gpa.dupe(u8, "err"),
         .stdout_truncated = false,
         .stderr_truncated = true,
+        .stdout_held = false,
+        .stderr_held = false,
         .term = .{ .exited = 3 },
         .timed_out = false,
     });

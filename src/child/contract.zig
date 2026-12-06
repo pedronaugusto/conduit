@@ -756,7 +756,8 @@ pub const OutputOptions = struct {
     /// inherited that end and is still running — and then a read that waited
     /// for end of file would wait for the grandchild, which is not what a call
     /// with a timeout on it means. So the drain is bounded too, and a stream
-    /// that has not finished is reported as truncated.
+    /// that has not finished is reported as held (`Ended.stdout_held`), what
+    /// was read of it kept: nothing was dropped, and it is not truncated.
     drain: Duration = .literal("1s"),
 };
 
@@ -810,10 +811,15 @@ pub const Ended = struct {
     term: Term,
     /// The run's budget ran out and the child was killed.
     timed_out: bool,
-    /// Bytes past `max_bytes` were read and dropped, or the stream had not
-    /// finished when the drain ended.
+    /// Bytes past `max_bytes` were read and dropped.
     stdout_truncated: bool,
     stderr_truncated: bool,
+    /// The stream had not ended when the drain did: something the child
+    /// started holds its other end, and may write on. What the child wrote is
+    /// all there, as its end closed when it ended; what the holder wrote by
+    /// then is there too, and what it writes after is not read.
+    stdout_held: bool,
+    stderr_held: bool,
 };
 
 pub const ExchangeIntoError = CollectError || error{
