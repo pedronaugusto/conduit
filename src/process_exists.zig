@@ -3,7 +3,6 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const door = @import("door");
-const posix = std.posix;
 const Id = @import("child/contract.zig").Id;
 
 const is_windows = builtin.target.os.tag == .windows;
