@@ -65,10 +65,9 @@ const is_darwin = builtin.target.os.tag.isDarwin();
 const win32 = if (is_windows) @import("win32") else struct {};
 const windows = std.os.windows;
 
-/// A Windows console's input records, and a bounded wait for the next. Windows
-/// only: elsewhere an empty namespace, as a console is Windows', so no build for
-/// another system analyzes calls it has no console for.
-pub const console = if (is_windows) @import("console.zig") else struct {};
+/// A Windows console's input records, and a bounded wait for the next. The
+/// records are data on every system; off Windows each call is refused.
+pub const console = @import("console.zig");
 
 /// How this package holds a file: owned and closed once, or lent by the
 /// owner that closes it; and a raw handle made one or the other.

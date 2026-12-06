@@ -1,16 +1,21 @@
 //! A Windows console's input: its records, a key going down among them, and
 //! a bounded wait for the next one, for a program that reads keys from the
-//! console itself. Nothing here is reached off Windows.
+//! console itself. The records are data on every system, so a program reads
+//! a queue it was handed anywhere; the calls that wait and read are Windows',
+//! and elsewhere each returns `error.Unsupported` without reaching the system.
 //!
 //! The kernel32 calls behind it are private (`win32`, a module neither of
 //! conduit's exports).
 
+const builtin = @import("builtin");
 const std = @import("std");
 const door = @import("door");
 const reactor = @import("reactor");
-const win32 = @import("win32");
 const aegis = @import("aegis");
 const windows = std.os.windows;
+
+const is_windows = builtin.target.os.tag == .windows;
+const win32 = if (is_windows) @import("win32") else struct {};
 
 /// A key event from a Windows console input buffer. Other input record
 /// kinds are retained in `InputRecord.raw` so they can be discarded without
@@ -49,7 +54,8 @@ pub const WaitResult = enum { ready, timed_out };
 pub const InputError = error{
     /// The call failed for a reason the system did not name.
     Unexpected,
-    /// The `Io` is `conduit.testing`'s, whose console is none of the system's.
+    /// The system is not Windows, which alone has a console; or the `Io` is
+    /// `conduit.testing`'s, whose console is none of the system's.
     Unsupported,
 };
 
@@ -59,6 +65,8 @@ pub const WaitInputError = error{
     Unexpected,
     /// The task was cancelled.
     Canceled,
+    /// The system is not Windows, which alone has a console.
+    Unsupported,
 };
 
 /// Wait for any console input record to arrive, up to `timeout`. A zero
@@ -66,6 +74,21 @@ pub const WaitInputError = error{
 /// handle as an object: on a runtime it holds no thread, and either way a
 /// cancel ends it.
 pub fn waitInput(io: std.Io, handle: windows.HANDLE, timeout: std.Io.Timeout) WaitInputError!WaitResult {
+    return if (is_windows) waitWindows(io, handle, timeout) else error.Unsupported;
+}
+
+/// Look at queued records without consuming them. A caller can ignore
+/// non-key records and then drain them with `readInput` before waiting again.
+pub fn peekInput(io: std.Io, handle: windows.HANDLE, buffer: []InputRecord) InputError!usize {
+    return if (is_windows) peekWindows(io, handle, buffer) else error.Unsupported;
+}
+
+/// Consume up to `buffer.len` records from a console input buffer.
+pub fn readInput(io: std.Io, handle: windows.HANDLE, buffer: []InputRecord) InputError!usize {
+    return if (is_windows) readWindows(io, handle, buffer) else error.Unsupported;
+}
+
+fn waitWindows(io: std.Io, handle: windows.HANDLE, timeout: std.Io.Timeout) WaitInputError!WaitResult {
     reactor.wait(io, .{ .object = handle }, timeout) catch |err| return switch (err) {
         error.Timeout => .timed_out,
         error.Canceled => error.Canceled,
@@ -75,9 +98,7 @@ pub fn waitInput(io: std.Io, handle: windows.HANDLE, timeout: std.Io.Timeout) Wa
     return .ready;
 }
 
-/// Look at queued records without consuming them. A caller can ignore
-/// non-key records and then drain them with `readInput` before waiting again.
-pub fn peekInput(io: std.Io, handle: windows.HANDLE, buffer: []InputRecord) InputError!usize {
+fn peekWindows(io: std.Io, handle: windows.HANDLE, buffer: []InputRecord) InputError!usize {
     const sys = door.of(io) orelse return error.Unsupported;
     if (buffer.len == 0) return 0;
     var count: windows.DWORD = 0;
@@ -86,8 +107,7 @@ pub fn peekInput(io: std.Io, handle: windows.HANDLE, buffer: []InputRecord) Inpu
     return count;
 }
 
-/// Consume up to `buffer.len` records from a console input buffer.
-pub fn readInput(io: std.Io, handle: windows.HANDLE, buffer: []InputRecord) InputError!usize {
+fn readWindows(io: std.Io, handle: windows.HANDLE, buffer: []InputRecord) InputError!usize {
     const sys = door.of(io) orelse return error.Unsupported;
     if (buffer.len == 0) return 0;
     var count: windows.DWORD = 0;

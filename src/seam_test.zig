@@ -121,10 +121,13 @@ fn everyEntry(io: Io) !void {
     var orphans: conduit.Orphans = .init(gpa);
     defer orphans.deinit();
     try testing.expectError(error.Unsupported, orphans.start(io));
-    if (is_windows) {
+    {
+        // Any handle: none is read, on Windows or elsewhere.
+        var cell: u8 = 0;
+        const handle: std.os.windows.HANDLE = if (is_windows) Io.File.stdin().handle else &cell;
         var records: [1]conduit.console.InputRecord = undefined;
-        try testing.expectError(error.Unsupported, conduit.console.peekInput(io, Io.File.stdin().handle, &records));
-        try testing.expectError(error.Unsupported, conduit.console.readInput(io, Io.File.stdin().handle, &records));
+        try testing.expectError(error.Unsupported, conduit.console.peekInput(io, handle, &records));
+        try testing.expectError(error.Unsupported, conduit.console.readInput(io, handle, &records));
     }
 }
 
