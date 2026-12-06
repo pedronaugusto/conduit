@@ -507,7 +507,7 @@ pub const Reaper = struct {
         const interval: std.Io.Timeout = if (reaper.orphans != null) .{ .duration = .{ .raw = adoption_interval, .clock = .awake } } else .none;
         const watch: ?*const reactor.Process = if (reaper.child.state.exit_watch) |*existing| existing else null;
         const wake: ?*reactor.Wake = if (reaper.wake) |*existing| existing else null;
-        while (true) switch (try child_exit.wait(io, reaper.child.state.id, watch, wake, interval)) {
+        while (true) switch (try child_exit.wait(io, reaper.child.state.spawned, watch, wake, interval)) {
             .ended => break,
             // `stop` or `deinit`: the owner is done with this child.
             .woken => return error.Canceled,
@@ -546,7 +546,7 @@ pub const Reaper = struct {
         switch (contained.populated()) {
             .none => return,
             .others => {
-                const asked = if (contained.signalMembers(.TERM, reaper.child.state.id, null)) |_| true else |err| switch (err) {
+                const asked = if (contained.signalMembers(.TERM, reaper.child.state.spawned.pid(), null)) |_| true else |err| switch (err) {
                     // No list of the members, so none was asked and there is no
                     // grace to give them: the kill below needs no list.
                     error.OutOfMemory => false,
@@ -567,7 +567,7 @@ pub const Reaper = struct {
     /// What the child left in its group: asked, given the grace, then made.
     /// A cancel ends the grace and is returned.
     fn endGroup(reaper: *Reaper, io: std.Io, pgid: posix.pid_t) std.Io.Cancelable!void {
-        const leader = reaper.child.state.id;
+        const leader = reaper.child.state.spawned.pid();
         const sys = reaper.child.state.sys.?;
         // A group holding nothing but the child is the usual case, and is the
         // one that sends nothing.
@@ -629,7 +629,7 @@ pub const Reaper = struct {
                 error.Canceled => return error.Canceled,
                 error.Timeout => {},
             } else try io.sleep(pass.duration.raw, .awake);
-            if (reach.empty(reaper.child.state.sys.?, reaper.child.state.id)) return .empty;
+            if (reach.empty(reaper.child.state.sys.?, reaper.child.state.spawned.pid())) return .empty;
             slice_ms = @min(slice_ms * 2, tree_slice_ms);
         }
     }

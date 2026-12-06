@@ -23,8 +23,8 @@ const Observer = struct {
         _ = probe.reaper.waitTimeout(std.testing.io, Deadline.within(.fromMilliseconds(20))) catch {};
         probe.retired = child.state.reaped.load(.acquire) == .reaped or if (is_windows) retired: {
             var code: windows.DWORD = undefined;
-            break :retired win32.GetExitCodeProcess(child.state.id, &code) == .FALSE;
-        } else c.kill(child.state.id, @fromBackingInt(@intCast(0))) != 0 and c.errno(@as(c_int, -1)) == .SRCH;
+            break :retired win32.GetExitCodeProcess(child.state.spawned, &code) == .FALSE;
+        } else c.kill(child.state.spawned.pid(), @fromBackingInt(@intCast(0))) != 0 and c.errno(@as(c_int, -1)) == .SRCH;
     }
 };
 test "a Reaper cannot retire the identity while kill is delivering a signal" {

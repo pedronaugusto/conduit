@@ -44,6 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The process a child's state spawned and reaps, which under a private supervisor is the supervisor, has a type of its own, apart from the child's id (`processId`), which under a supervisor is the root it started: a pid on POSIX that a wait, a signal or a reap takes, where both were the same integer type and one could be stored or used for the other. Nothing public changes.
 - conduit's own development holds it to the family's policy: `"policy": "family"` in ci/preflight.json, beside the hardened profile ci/workflow.json declares; the hardened and hardened-tsan legs pass.
 - Pins aegis 0.5.0 and reactor 3ed43d7; development on shakedown fc6717c and preflight e793930, each on aegis 0.5.0, and the workflow generated for that preflight's ci, release and nightly tiers. aegis 0.5.0's `Signal.set` answers whether it set the signal: the writer's close, a completion's arrival and a child's answer each assert they set theirs.
 - `Child.killWait` and `Reaper.kill` send the `.kill` at once when the system refuses the `.terminate` (Windows: a child that shares no console with this process), where they waited out the whole grace for a request nobody received. A walk too large to hold still asked the child itself, and its grace stands.

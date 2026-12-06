@@ -461,7 +461,7 @@ test "dropping a contained child ends and reaps its private supervisor" {
         .descendants = .contain,
         .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .ignore, .stderr = .ignore } },
     });
-    const scope = child.state.id;
+    const scope = child.state.spawned.pid();
     var status: c_int = 0;
     defer {
         while (std.c.waitpid(scope, &status, 0) < 0 and std.posix.errno(-1) == .INTR) {}
@@ -475,7 +475,7 @@ test "a private supervisor has its own session and process group" {
     if (!supervised) return error.SkipZigTest;
     var fixture = try Fixture.start(.contain, "--race");
     defer fixture.deinit();
-    const scope = fixture.child.state.id;
+    const scope = fixture.child.state.spawned.pid();
     try std.testing.expectEqual(scope, getsid(scope));
     try std.testing.expectEqual(scope, getpgid(scope));
     try std.testing.expect(getsid(scope) != getsid(0));
@@ -489,7 +489,7 @@ test "every catchable supervisor stop ends and reaps its detached adoptee" {
     inline for (.{ std.posix.SIG.HUP, std.posix.SIG.INT, std.posix.SIG.QUIT, std.posix.SIG.TERM, std.posix.SIG.TSTP }) |signal| {
         var fixture = try Fixture.start(.contain, "--race");
         defer fixture.deinit();
-        try std.testing.expectEqual(@as(c_int, 0), std.c.kill(fixture.child.state.id, signal));
+        try std.testing.expectEqual(@as(c_int, 0), std.c.kill(fixture.child.state.spawned.pid(), signal));
         const term = try fixture.child.waitTimeout(io, within_budget);
         try std.testing.expectEqual(Child.Term{ .signal = .KILL }, term.?);
         try std.testing.expect(!fixture.daemon.alive());
@@ -501,11 +501,11 @@ test "a failed private scope finish keeps ownership for retry" {
     const supervisor = @import("../supervisor.zig");
     var fixture = try Fixture.start(.contain, "--race");
     defer fixture.deinit();
-    const scope = fixture.child.state.id;
+    const scope = fixture.child.state.spawned.pid();
     supervisor.testing_hook.request.store(.fail, .monotonic);
     defer supervisor.testing_hook.request.store(.normal, .monotonic);
     try std.testing.expectError(error.Unexpected, fixture.finish());
-    try std.testing.expectEqual(scope, fixture.child.state.id);
+    try std.testing.expectEqual(scope, fixture.child.state.spawned.pid());
     try std.testing.expect(fixture.daemon.alive());
     supervisor.testing_hook.request.store(.normal, .monotonic);
     try fixture.finish();

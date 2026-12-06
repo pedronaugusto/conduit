@@ -10,7 +10,7 @@ const tree = @import("../tree.zig");
 const spin = @import("../spin.zig");
 const cgroups = @import("../cgroup.zig");
 const reactor = @import("reactor");
-const Id = std.process.Child.Id;
+const Spawned = @import("../exit.zig").Spawned;
 const Pty = @import("../pty.zig").Pty;
 const OwnedFile = @import("conduit.tty").OwnedFile;
 const Supervisor = @import("../supervisor.zig").Supervisor;
@@ -37,20 +37,24 @@ scope_complete: bool = false,
 /// A termination request owns tree cleanup even if the child catches it and
 /// exits normally. Protected by identity alongside signal delivery and reap.
 end_descendants: bool = false,
+/// The child's id, as `Child.processId` reports it: under a private
+/// supervisor the root the supervisor started, which is not a child of this
+/// process, so it is never waited for or reaped from here.
 process_id: Child.Id,
-/// The operating system's name for the child.
+/// The process this one spawned, and alone waits for, signals and reaps:
+/// the child, or under a private supervisor the supervisor. Its own type, so
+/// that neither is stored or used for the other.
 ///
 /// On POSIX this stays meaningful after the child is reaped only as a label:
 /// the operating system may have handed the number to an unrelated process by
 /// then. On Windows it is a handle, and it is closed once the child is reaped
 /// — see `handles_open`.
-// std's id: process_id on POSIX, a handle on Windows; both are kept
-id: Id,
+spawned: Spawned,
 /// Windows only: the handle to the child's initial thread, which
 /// `CreateProcessW` hands back and nothing else here uses. It is closed
-/// alongside `id`.
+/// alongside `spawned`.
 thread: if (is_windows) windows.HANDLE else void,
-/// Windows only: whether `id` and `thread` are still open handles.
+/// Windows only: whether `spawned` and `thread` are still open handles.
 ///
 /// Reaping a child closes them, and a closed handle must not be closed again.
 /// POSIX has no such thing: a process id is a number.

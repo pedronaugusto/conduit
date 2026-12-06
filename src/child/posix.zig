@@ -262,7 +262,7 @@ fn watchStarted(
     };
     errdefer if (tracker) |owned| owned.destroy(io);
     const record: ?Child.SupervisorRecord = if (supervised) supervisorRecord(sys, pid) orelse return error.Unexpected else null;
-    var exit_watch = exit.open(io, pid);
+    var exit_watch = exit.open(io, .of(pid));
     errdefer if (exit_watch) |*watch| watch.close(io);
     var forks: tree.Forks = .none;
     if (go) |ends| {
@@ -483,7 +483,7 @@ fn started(
         .sys = sys,
         .descendants = options.descendants,
         .process_id = pid,
-        .id = pid,
+        .spawned = .of(pid),
         .thread = {},
         .handles_open = {},
         .job = {},

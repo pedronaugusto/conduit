@@ -40,8 +40,28 @@ pub const Wait = enum {
 
 pub const WaitError = std.Io.Cancelable || std.Io.UnexpectedError;
 
-/// Opens the watch on the child `pid`, which nobody has reaped, to be held for
-/// as long as the child is. `null` where none could be had, which a child of
+/// The process this one spawned and alone may reap: the child itself, or,
+/// where a private supervisor holds the child, the supervisor. On POSIX it is
+/// a pid of its own type, never the child's id (`Child.Id`) under another
+/// name: under a supervisor the two are different processes, and only this
+/// one is a child of the caller, to wait for, ask, signal while it is
+/// unreaped, and reap. On Windows it is the process handle.
+pub const Spawned = if (is_windows) std.os.windows.HANDLE else enum(posix.pid_t) {
+    _,
+
+    /// The process numbered `number`, which this one spawned.
+    pub fn of(number: posix.pid_t) Spawned {
+        return @fromBackingInt(number);
+    }
+
+    /// Its number, for a system call.
+    pub fn pid(spawned: Spawned) posix.pid_t {
+        return @backingInt(spawned);
+    }
+};
+
+/// Opens the watch on the child `spawned`, which nobody has reaped, to be
+/// held for as long as the child is. `null` where none could be had, which a child of
 /// this process unreaped always can: `wait` then opens one itself.
 ///
 /// It is opened when the child is spawned, and on Darwin before the child can
@@ -49,28 +69,28 @@ pub const WaitError = std.Io.Cancelable || std.Io.UnexpectedError;
 /// for a moment more than that, the system still says the child has not ended
 /// when asked. A watch that was there first is told of the end however soon it
 /// comes.
-pub fn open(io: std.Io, pid: posix.pid_t) ?reactor.Process {
-    return reactor.Process.open(io, pid) catch null;
+pub fn open(io: std.Io, spawned: Spawned) ?reactor.Process {
+    return reactor.Process.open(io, spawned.pid()) catch null;
 }
 
-/// Waits until the child `id` has ended, or `timeout` passes, or `wake` is
-/// signalled, which the wait reports first when both have come. `id` is a child
+/// Waits until the child `spawned` has ended, or `timeout` passes, or `wake` is
+/// signalled, which the wait reports first when both have come. `spawned` is a child
 /// of this process that nobody has reaped, and stays unreaped. `watch` is the
 /// one `open` made for it, or `null`. The wait is reactor's, which waits on a
 /// process on every `Io`.
 pub fn wait(
     io: std.Io,
-    id: std.process.Child.Id,
+    spawned: Spawned,
     watch: ?*const reactor.Process,
     wake: ?*reactor.Wake,
     timeout: std.Io.Timeout,
 ) WaitError!Wait {
-    if (is_windows) return finished(reactor.wait(io, .{ .object = id }, timeout));
+    if (is_windows) return finished(reactor.wait(io, .{ .object = spawned }, timeout));
     var opened: ?reactor.Process = null;
     defer if (opened) |*held| held.close(io);
     const process = watch orelse process: {
         // Not a child of this process, or one reaped already: the reap says so.
-        opened = reactor.Process.open(io, id) catch |err| return switch (err) {
+        opened = reactor.Process.open(io, spawned.pid()) catch |err| return switch (err) {
             error.ProcessNotFound => .ended,
             error.SystemResources, error.Unsupported, error.Unexpected => error.Unexpected,
         };
@@ -106,17 +126,17 @@ pub const Ended = enum {
     unknown,
 };
 
-/// Asks whether `pid`, a child of this process that nobody has reaped, has
+/// Asks whether `spawned`, a child of this process that nobody has reaped, has
 /// ended: `waitid` with `WNOWAIT`, so the child stays unreaped. Never blocks.
 ///
 /// On Darwin a child that ended before a kqueue could watch it is refused by
 /// that kqueue with `ESRCH`; this is how a caller that holds the reap tells that
 /// case apart from a child that is running.
-pub fn ask(sys: door.System, pid: posix.pid_t) Ended {
+pub fn ask(sys: door.System, spawned: Spawned) Ended {
     const flags = waitid_flags orelse return .unknown;
     while (true) {
         var info = std.mem.zeroes(c.siginfo_t);
-        if (sys.call(libc.waitid, .{ p_pid, @intCast(pid), &info, flags }) == 0) {
+        if (sys.call(libc.waitid, .{ p_pid, @intCast(spawned.pid()), &info, flags }) == 0) {
             // With `WNOHANG` and nothing to report, the fields stay zero.
             return if (infoPid(&info) == 0) .running else .ended;
         }

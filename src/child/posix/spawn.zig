@@ -457,7 +457,7 @@ fn absent(sys: door.System, path: [*:0]const u8) bool {
 
 /// The watches on a child started suspended, and the child resumed.
 fn started(io: std.Io, sys: door.System, pid: posix.pid_t) SpawnError!Started {
-    var exit_watch = exit.open(io, pid);
+    var exit_watch = exit.open(io, .of(pid));
     if (!tree.Forks.supported) return .{ .pid = pid, .forks = .none, .exit_watch = exit_watch };
     var forks: tree.Forks = .watch(sys, pid);
     if (sys.call(c.kill, .{ pid, .CONT }) != 0) {

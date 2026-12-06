@@ -488,7 +488,7 @@ test "a Reaper started after reaping never watches a reused identity" {
     // The published term is final. Replace the old numeric labels with a
     // live witness's, as if the OS had reused them: no watch or tree cleanup
     // may use those labels after retirement.
-    child.state.id = witness.state.id;
+    child.state.spawned = witness.state.spawned;
     child.state.pgid = witness.state.pgid;
     var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true });
     try reaper.start(io);
@@ -789,7 +789,7 @@ test "end_tree: a child that ended before its Reaper started still takes what it
     defer _ = c.kill(left, .KILL);
 
     var deadline: Deadline = .in(io, budget);
-    while (child_exit.ask(door.of(std.testing.io).?, child.state.id) != .ended) {
+    while (child_exit.ask(door.of(std.testing.io).?, child.state.spawned) != .ended) {
         if (deadline.remainingMs(io) == 0) return error.TestChildDidNotExit;
         try std.Io.sleep(io, .fromMilliseconds(2), .awake);
     }
@@ -1678,9 +1678,9 @@ test "killRecorded ends a verified Linux cgroup and its detached grandchild" {
     var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
     var recorded = cgroup.Cgroup.openRecorded(std.testing.io, child.state.cgroup.path(&where).?, child.state.cgroup.id().?).?;
     defer recorded.close();
-    const since = (try tree.startTime(std.testing.io, child.state.id)).?;
+    const since = (try tree.startTime(std.testing.io, child.state.spawned.pid())).?;
     try testing.expect(try conduit.killRecorded(io, .{
-        .pid = child.state.id,
+        .pid = child.state.spawned.pid(),
         .start = since,
         .group = child.state.pgid,
         .cgroup = &recorded,
@@ -1725,11 +1725,11 @@ test "a grandchild that double-forks and setsid()s away is still ended with the 
         // Orphaned and in a session of its own before the kill: the case a
         // group signal and a walk down from the child both miss.
         const deadline: Deadline = .in(io, budget);
-        while (parentOf(orphan) == c.getpid() or parentOf(orphan) == child.state.id or getsid(orphan) != orphan) {
+        while (parentOf(orphan) == c.getpid() or parentOf(orphan) == child.state.spawned.pid() or getsid(orphan) != orphan) {
             if (deadline.remainingMs(io) == 0) return error.TestGrandchildNeverLeft;
             try std.Io.sleep(io, .fromMilliseconds(2), .awake);
         }
-        try testing.expect(getpgid(orphan) != child.state.id);
+        try testing.expect(getpgid(orphan) != child.state.spawned.pid());
 
         var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
         const path = try gpa.dupeSentinel(u8, child.state.cgroup.path(&where).?, 0);
@@ -2164,7 +2164,7 @@ test "a Child's status is never taken by the reaping of orphans, however the two
 
     // Ended, and looked at, before it is waited for.
     before.closeStdin(io);
-    try expectZombie(before.state.id);
+    try expectZombie(before.state.spawned.pid());
     _ = try orphans.count(io);
     try testing.expectEqual(Child.Term{ .exited = 4 }, (try before.waitTimeout(io, within_budget)) orelse
         return error.TestChildDidNotExit);
@@ -2386,10 +2386,10 @@ test "waitTree says the tree has ended, and does not say it early" {
     // then ask it to end. The child's own handle is what says it has exited,
     // and looking at a handle reaps nothing.
     const deadline: Deadline = .in(io, budget);
-    while (deadline.remainingMs(io) > 0 and runningNow(child.state.id)) {
+    while (deadline.remainingMs(io) > 0 and runningNow(child.state.spawned)) {
         try std.Io.sleep(io, .fromMilliseconds(10), .awake);
     }
-    try testing.expect(!runningNow(child.state.id));
+    try testing.expect(!runningNow(child.state.spawned));
 
     // The child is gone and the tree is not, which is the whole of the
     // difference between this wait and `wait`.
@@ -2540,11 +2540,11 @@ test "a detached child's process group is the one the operating system reports" 
     defer child.deinit(io);
     defer reap(&child, io);
 
-    try testing.expectEqual(child.state.id, child.state.pgid.?);
-    try testing.expectEqual(child.state.id, getpgid(child.state.id));
+    try testing.expectEqual(child.state.spawned.pid(), child.state.pgid.?);
+    try testing.expectEqual(child.state.spawned.pid(), getpgid(child.state.spawned.pid()));
     // Which is the point of it: a signal to this process's group, the one a
     // terminal sends on Ctrl-C, does not reach the child.
-    try testing.expect(getpgid(0) != child.state.id);
+    try testing.expect(getpgid(0) != child.state.spawned.pid());
 }
 
 test "an attached child shares the parent's process group" {
@@ -2558,7 +2558,7 @@ test "an attached child shares the parent's process group" {
     defer child.deinit(io);
     defer reap(&child, io);
 
-    try testing.expectEqual(getpgid(0), getpgid(child.state.id));
+    try testing.expectEqual(getpgid(0), getpgid(child.state.spawned.pid()));
 }
 
 test "killWait with no grace goes straight to the signal nothing survives" {
@@ -2789,7 +2789,7 @@ test "a detached pty child is the terminal's foreground process group, and an at
 
     // `exec`, so the group the shell made is now the one `sleep` is in, and
     // the child's process id is that group's id.
-    try testing.expectEqual(child.state.id, try conduit.foregroundGroup(std.testing.io, pty.readHandle().?));
+    try testing.expectEqual(child.state.spawned.pid(), try conduit.foregroundGroup(std.testing.io, pty.readHandle().?));
 
     // The other half of the claim, and the reason this is worth asking at all:
     // a child on a pair without `detach` sees a terminal that has no
@@ -3547,7 +3547,7 @@ test "spawnShell starts the user's shell on a pair" {
 /// The child's operating-system name as a number, for a trace line that has to
 /// compile on both systems: a process id on POSIX, a handle on Windows.
 fn childId(child: Child) usize {
-    return if (is_windows) @intFromPtr(child.state.id) else @intCast(child.state.id);
+    return if (is_windows) @intFromPtr(child.state.spawned) else @intCast(child.state.spawned.pid());
 }
 
 /// `getpgid` is not declared in `std.c`, and two of the tests above are about
@@ -3623,8 +3623,8 @@ test "both spawn paths start the same child" {
         errdefer reap(&child, io);
 
         // Detached either way, and the group is the child's own.
-        try testing.expectEqual(child.state.id, child.state.pgid.?);
-        try testing.expectEqual(child.state.id, getpgid(child.state.id));
+        try testing.expectEqual(child.state.spawned.pid(), child.state.pgid.?);
+        try testing.expectEqual(child.state.spawned.pid(), getpgid(child.state.spawned.pid()));
 
         var result = try child.output(gpa, io, .{ .timeout = within_budget });
         defer result.deinit();
@@ -3921,7 +3921,7 @@ test "a Windows child with every stream closed inherits no unrelated handle" {
     });
     defer child.deinit(io);
     defer reap(&child, io);
-    const found = probe(child.state.id, secret);
+    const found = probe(child.state.spawned, secret);
     // A child that had already gone would hold nothing and prove nothing.
     if (try child.tryWait(io)) |term| {
         std.debug.print("the child ended before it was asked: {any}\n", .{term});
@@ -4549,7 +4549,7 @@ test "a fork spawn resets an ignored real-time signal in the child" {
     });
     defer child.deinit(io);
     defer reap(&child, io);
-    try testing.expectEqual(@as(c_int, 0), c.kill(child.state.id, signal));
+    try testing.expectEqual(@as(c_int, 0), c.kill(child.state.spawned.pid(), signal));
     try testing.expectEqual(Child.Term{ .signal = signal }, try waitWithin(&child));
 }
 
@@ -4659,9 +4659,9 @@ test "a detached child on a pty takes posix_spawn where the platform can give it
     const grandchild = try readPid(&sink);
 
     // A session and a group of its own, and the terminal's foreground group.
-    try testing.expectEqual(child.state.id, getpgid(child.state.id));
-    try testing.expectEqual(child.state.id, getsid(child.state.id));
-    try testing.expectEqual(child.state.id, try conduit.foregroundGroup(std.testing.io, pty.readHandle().?));
+    try testing.expectEqual(child.state.spawned.pid(), getpgid(child.state.spawned.pid()));
+    try testing.expectEqual(child.state.spawned.pid(), getsid(child.state.spawned.pid()));
+    try testing.expectEqual(child.state.spawned.pid(), try conduit.foregroundGroup(std.testing.io, pty.readHandle().?));
 
     // Ended, and what it started with it.
     _ = try child.killWait(io, .fromRaw(0));
@@ -4680,7 +4680,7 @@ test "blocking waits and Reaper report status reaped elsewhere" {
         var child = try Child.spawn(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "exit 7" }, .stdio = .ignore });
         defer child.deinit(io);
         var status: c_int = undefined;
-        while (c.waitpid(child.state.id, &status, 0) < 0) {
+        while (c.waitpid(child.state.spawned.pid(), &status, 0) < 0) {
             if (c.errno(@as(c_int, -1)) != .INTR) return error.TestWaitFailed;
         }
         if (background) {
@@ -4748,7 +4748,7 @@ test "a Reaper started after status loss never watches a reused identity" {
     var child = try Child.spawn(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "exit 7" }, .stdio = .ignore });
     defer child.deinit(io);
     var status: c_int = undefined;
-    while (c.waitpid(child.state.id, &status, 0) < 0) {
+    while (c.waitpid(child.state.spawned.pid(), &status, 0) < 0) {
         if (c.errno(@as(c_int, -1)) != .INTR) return error.TestWaitFailed;
     }
     try testing.expectError(error.ReapedElsewhere, child.tryWait(io));
@@ -4756,7 +4756,7 @@ test "a Reaper started after status loss never watches a reused identity" {
     defer witness.deinit(io);
     defer reap(&witness, io);
     // Reuse a live witness's number deliberately instead of waiting for PID wrap.
-    child.state.id = witness.state.id;
+    child.state.spawned = witness.state.spawned;
     child.state.pgid = witness.state.pgid;
     var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true });
     try reaper.start(io);
@@ -4871,7 +4871,7 @@ test "output reads a published result before watching a retired process number" 
     defer reap(&witness, io);
     // A retired number may already name a live stranger. The published
     // answer must decide the wait before that number can open a watch.
-    child.state.id = witness.processId().?;
+    child.state.spawned = witness.state.spawned;
     var output = try child.output(gpa, io, .{ .timeout = Deadline.within(.fromMilliseconds(20)) });
     defer output.deinit();
     try testing.expectEqual(false, output.timedOut());

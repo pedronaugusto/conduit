@@ -131,7 +131,7 @@ fn started(
         .sys = sys,
         .descendants = options.descendants,
         .process_id = information.dwProcessId,
-        .id = information.hProcess,
+        .spawned = information.hProcess,
         .thread = information.hThread,
         .job = job.handle,
         .job_events = job.events,
