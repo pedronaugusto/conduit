@@ -1915,7 +1915,7 @@ pub const Child = struct {
         landings: [2]Landing,
         buffers: [2][]u8,
 
-        fn init(reads: *Reads, sys: door.System) error{SystemResources}!void {
+        fn init(reads: *Reads, sys: door.System) reactor.kernel.Overlapped.InitError!void {
             reads.sys = sys;
             reads.calls[0] = try .init();
             errdefer reads.calls[0].deinit();
@@ -1975,10 +1975,17 @@ pub const Child = struct {
             }
         }
     } else struct {
-        fn init(_: *Reads, _: door.System) error{SystemResources}!void {}
+        fn init(_: *Reads, _: door.System) reactor.kernel.Overlapped.InitError!void {}
         fn deinit(_: *Reads) void {}
         fn stop(_: *Reads) void {}
     };
+
+    test "the streams' reads fail as reactor's overlapped call does, on every system" {
+        // A set written out here fell behind reactor's when it grew `Unsupported`, and the
+        // Windows build stopped compiling while every other system's still did.
+        const returned = @typeInfo(@TypeOf(Reads.init)).@"fn".return_type.?;
+        try std.testing.expect(@typeInfo(returned).error_union.error_set == reactor.kernel.Overlapped.InitError);
+    }
 
     /// What an overlapped read of a stream is issued with.
     const ReadCall = struct { handle: std.Io.File.Handle, buffer: []u8, sys: door.System };
