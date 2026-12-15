@@ -8,7 +8,7 @@ it.
 
 ## Install
 
-Requires Zig 0.17.0.
+Requires Zig 0.17.1.
 
 ```sh
 zig fetch --save git+https://github.com/pedronaugusto/conduit
@@ -663,7 +663,7 @@ before `CreateProcessW`; otherwise Windows resolves it.
 
 ## Built with
 
-- [Zig](https://ziglang.org) 0.17.0 and its standard library. Off Windows the
+- [Zig](https://ziglang.org) 0.17.1 and its standard library. Off Windows the
   `conduit` module links libc, whose pseudo-terminal calls are the system's
   interface; `conduit.tty` links it only where the C library is the system
   interface, not on Linux. On Windows every call is a kernel32 import and

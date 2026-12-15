@@ -328,7 +328,6 @@ pub fn dev(b: *std.Build, tools: type) void {
         .package = "conduit",
         .program = p.path("ci/consumer.zig"),
         .modules = &.{ "conduit", "conduit.tty" },
-        .packages = &.{ aegis_package, reactor_package },
     });
 }
 
