@@ -41,11 +41,6 @@ const handles = @import("handles.zig");
 const tty = @import("conduit.tty");
 
 const is_windows = builtin.target.os.tag == .windows;
-/// Whether the terminal end's last close waits for what was written to it to
-/// be read, and throws away what was not once that wait is over: the BSDs and
-/// Darwin (FreeBSD after 1 s in which nothing is read, Darwin after 0.6 s).
-/// Linux keeps it for the master to read, and its close never waits.
-const last_close_waits = !is_windows and builtin.target.os.tag != .linux;
 const win32 = @import("win32");
 const seam = @import("seam");
 
@@ -53,6 +48,12 @@ const Size = tty.Size;
 const held = tty.held;
 
 pub const Pty = struct {
+    /// Private: whether the terminal end's last close waits for what was written to it to
+    /// be read, and throws away what was not once that wait is over: the BSDs and
+    /// Darwin (FreeBSD after 1 s in which nothing is read, Darwin after 0.6 s).
+    /// Linux keeps it for the master to read, and its close never waits.
+    pub const last_close_waits = !is_windows and builtin.target.os.tag != .linux;
+
     /// Private: the master's reading handle, or null once closed.
     read: ?std.Io.File.Handle,
     /// Private: the master's writing handle, or null once closed.
@@ -442,6 +443,9 @@ pub const Pty = struct {
     /// close, the wait is the system's own**: a program that then reads nothing
     /// for that long (1 s on FreeBSD, 0.6 s on Darwin) loses what is left.
     ///
+    /// A child spawned with `detach` on the BSDs and Darwin has the terminal end
+    /// already, and this does nothing: see `Child.SpawnOptions.detach`.
+    ///
     /// On Windows the pseudoconsole is not a descriptor the child inherited a copy
     /// of — it is the console, and `ClosePseudoConsole` ends the client attached
     /// to it. So this is called when the program is finished with the child, not
@@ -472,6 +476,16 @@ pub const Pty = struct {
             pty.closing = io.concurrent(closeRead, .{ io, sys, slave, holdOf(sys, master_fd) }) catch null;
             if (pty.closing != null) return;
         };
+        held.close(io, slave);
+    }
+
+    /// Private: the terminal end closed here, at once, for a child that has it
+    /// and waits for this process before it runs (`Child.spawn` with `detach`):
+    /// never the last close, so it waits for nobody.
+    pub fn handOver(pty: *Pty, io: std.Io) void {
+        if (is_windows) @compileError("Pty.handOver is POSIX-only: a pseudoconsole is not handed to a child");
+        const slave = pty.slave orelse return;
+        pty.slave = null;
         held.close(io, slave);
     }
 

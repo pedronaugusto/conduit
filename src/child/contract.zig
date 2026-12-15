@@ -176,7 +176,13 @@ pub const SpawnOptions = struct {
     /// gets a foreground process group, and Ctrl-C written to the master turns
     /// into `SIGINT` for the child. A child spawned on a pty without this
     /// still sees a terminal, but no signal the line discipline generates will
-    /// ever reach it. Without `.pty` the child calls `setpgid(0, 0)`: a new
+    /// ever reach it. On the BSDs and Darwin, where the leader's exit takes the
+    /// terminal from everyone who has it, the pair's terminal end is the
+    /// child's from the spawn: this process's is closed before the child runs
+    /// (`Pty.slaveHandle` is null from then on), as FreeBSD throws away what a
+    /// leader wrote and nobody had read yet where another descriptor is open
+    /// when it exits. A spawn that failed after that leaves the pair without a
+    /// terminal end. Without `.pty` the child calls `setpgid(0, 0)`: a new
     /// process group in the same session, the usual shape for a background
     /// helper.
     ///

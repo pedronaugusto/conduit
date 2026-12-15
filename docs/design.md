@@ -51,6 +51,18 @@ read of the master blocks instead of reporting end of file when the child
 exits. On Windows it is `ClosePseudoConsole`, which ends the child, so it is
 called when the program is done. `spawnShell` absorbs that.
 
+**A terminal's last close throws its output away on the BSDs and Darwin.** It
+waits for the output to be read first, 1 s on FreeBSD and 0.6 s on Darwin, so a
+last close on the task that reads next waits for itself. `Pty.closeSlave` makes
+it on a task of its own there, which `Pty.closeMaster` joins. A session leader
+that exits goes further: the kernel takes the terminal from everyone, and
+FreeBSD throws away what is unread at once if a descriptor besides the leader's
+is still open. So a child spawned with `detach` is given the terminal end: this
+process's is closed while the child waits to run, and a supervisor's before the
+root it starts does. What is left is the system's own second: a program that
+reads nothing for that long after its child exits loses what it had not read.
+On Linux the output stays until it is read.
+
 **On Windows the master has to be read.** The console host writes into a pipe
 this process holds the other end of, and both `ResizePseudoConsole` and
 `ClosePseudoConsole` wait for the host, so a program that has stopped reading

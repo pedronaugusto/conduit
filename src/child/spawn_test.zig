@@ -3075,6 +3075,37 @@ test "what a child wrote to a terminal is read whole though it exited before the
     }
 }
 
+test "what a detached child wrote to its terminal is read though it was exiting before anyone read" {
+    if (is_windows) return error.SkipZigTest;
+
+    // Alone, and under a supervisor, which starts with a copy of the terminal.
+    for ([_]Child.Descendants{ .survive, .contain }) |descendants| {
+        var pty = try Pty.open(std.testing.allocator, std.testing.io, .{ .rows = 24, .cols = 80 });
+        defer pty.close(io);
+        var child = try Child.spawn(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "printf 'the last words'" },
+            .stdio = .{ .pty = &pty },
+            .detach = true,
+            .descendants = descendants,
+        });
+        defer child.deinit(io);
+        errdefer reap(&child, io);
+        // Where the leader's exit revokes the terminal, no descriptor of this
+        // process's is left for FreeBSD to throw the output away over.
+        try testing.expectEqual(!Pty.last_close_waits, pty.slaveHandle() != null);
+        // The child is exiting, its last close waiting for a reader, which
+        // the system grants it a second for (FreeBSD; Darwin 0.6 s).
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+        pty.closeSlave(io);
+
+        var sink: Sink = .{};
+        defer sink.deinit();
+        try sink.start(pty.readFile());
+        try sink.expect("the last words");
+        try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(&child));
+    }
+}
+
 test "a terminal whose output nobody read closes whole, and waits for no reader" {
     if (is_windows) return error.SkipZigTest;
 

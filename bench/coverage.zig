@@ -346,10 +346,13 @@ fn ttySetup(x: *Context) !void {
     const io = x.io();
     x.pty = try conduit.Pty.open(x.gpa(), x.io(), .{ .rows = 24, .cols = 80 });
     errdefer x.pty.close(io);
+    // A copy: the child takes the pair's own where its exit revokes it.
+    x.slave = std.c.dup(x.pty.slaveHandle().?);
+    if (x.slave < 0) return error.NoTerminal;
+    errdefer _ = std.c.close(x.slave);
     try x.spawn(.{ .argv = &.{ x.sleep, "30" }, .stdio = .{ .pty = &x.pty }, .detach = true });
     errdefer x.release();
     x.master = x.pty.readHandle().?;
-    x.slave = x.pty.slaveHandle().?;
     x.pid = x.child.processId().?;
     for (0..1000) |_| {
         if ((conduit.foregroundGroup(x.io(), x.master) catch 0) == x.pid) break;
@@ -358,6 +361,7 @@ fn ttySetup(x: *Context) !void {
 }
 
 fn ttyTeardown(x: *Context) !void {
+    _ = std.c.close(x.slave);
     x.release();
     x.pty.close(x.io());
 }

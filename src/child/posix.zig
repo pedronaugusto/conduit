@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 
 const Child = @import("contract.zig");
 const State = @import("State.zig");
+const Pty = @import("../pty.zig").Pty;
 const posix_spawn = @import("posix/spawn.zig");
 const stdio_plan = @import("stdio_plan.zig");
 const tty = @import("conduit.tty");
@@ -69,7 +70,8 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     // The descriptors the child will have as 0, 1 and 2, and the ones the
     // parent keeps. `plan` opens nothing the caller owns.
     var plan: Plan = try .init(io, sys, options, switch (options.stdio) {
-        .pty => |pty| pty.slaveHandle().?,
+        // Closed, or an earlier child's since its spawn (`detach`).
+        .pty => |pty| pty.slaveHandle() orelse return error.ControllingTerminalFailed,
         else => null,
     });
     errdefer plan.closeAll(io);
@@ -176,9 +178,20 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
 /// registered it, so the program the child becomes cannot fork before the
 /// watch is in. Without a pipe there is no watch, and `kill` walks as it
 /// always did; a contained child is not started without one.
+///
+/// A child that is given its terminal waits there too, until this process's
+/// end of it is closed, and is not started without a pipe either.
 fn goPipe(sys: door.System, options: SpawnOptions, supervised: bool) SpawnError!?[2]posix.fd_t {
-    if (!tree.Forks.supported and !supervised) return null;
-    return controlPipe(sys) catch |err| if (options.descendants == .contain) err else null;
+    const given = takesTerminal(options);
+    if (!tree.Forks.supported and !supervised and !given) return null;
+    return controlPipe(sys) catch |err| if (options.descendants == .contain or given) err else null;
+}
+
+/// Whether the child has the pair's terminal end to itself from its spawn: a
+/// session leader where its exit takes the terminal from everyone who has it
+/// (`Child.SpawnOptions.detach`).
+fn takesTerminal(options: SpawnOptions) bool {
+    return Pty.last_close_waits and options.detach and options.stdio == .pty;
 }
 
 /// The descriptors the fork child is handed besides its plan.
@@ -224,7 +237,7 @@ fn forkRunning(sys: door.System, options: SpawnOptions, plan: Plan, exec: Exec, 
     const pid = sys.call(c.fork, .{});
     if (pid == 0) {
         const root_parent = if (comptime supervisor.supported) if (ends.channel) |channel|
-            superviseFromForkChild(sys, channel, ends.report, options.detach, ends.scope_kill)
+            superviseFromForkChild(sys, channel, ends.report, options.detach, ends.scope_kill, if (takesTerminal(options)) options.stdio.pty.slaveHandle() else null)
         else
             parent else parent;
         // The child inherits the lock as held, and the only thing it does with
@@ -267,6 +280,8 @@ fn watchStarted(
     var forks: tree.Forks = .none;
     if (go) |ends| {
         forks = .watch(sys, pid);
+        // The child has it, and waits for the byte below.
+        if (takesTerminal(options)) options.stdio.pty.handOver(io);
         while (sys.call(c.write, .{ ends[1], "g", 1 }) < 0 and door.cErrno(@as(c_int, -1)) == .INTR) {}
         held.close(io, ends[1]);
         held.close(io, ends[0]);
@@ -368,6 +383,7 @@ fn superviseFromForkChild(
     report: posix.fd_t,
     detach: bool,
     scope_kill: ?posix.fd_t,
+    terminal: ?posix.fd_t,
 ) posix.pid_t {
     _ = sys.call(c.close, .{ends[0]});
     clearSignals(sys);
@@ -380,13 +396,26 @@ fn superviseFromForkChild(
         },
     };
     const root_parent = sys.call(c.getpid, .{});
+    // The root runs once this process's copy of its terminal is closed: the
+    // end of this pipe, which only the supervisor writes to, and it never does.
+    var given: [2]posix.fd_t = undefined;
+    if (terminal != null and sys.call(c.pipe, .{&given}) != 0) bail(sys, report, .supervisor);
     const root = sys.call(c.fork, .{});
     if (root < 0) bail(sys, report, .supervisor);
     if (root != 0) {
+        if (terminal) |fd| for ([_]posix.fd_t{ fd, given[0], given[1] }) |end| {
+            _ = sys.call(c.close, .{end});
+        };
         const root_record: Failure = .{ .stage = .supervisor_root, .errno = @intCast(root) };
         _ = sys.call(c.write, .{ report, std.mem.asBytes(&root_record), @sizeOf(Failure) });
         if (comptime builtin.target.os.tag == .linux) supervisor.run(sys, root, ends[1], detach, prepared, scope_kill);
         supervisor.runFreeBsd(sys, root, ends[1], detach, prepared);
+    }
+    if (terminal != null) {
+        _ = sys.call(c.close, .{given[1]});
+        var none: [1]u8 = undefined;
+        while (sys.call(c.read, .{ given[0], &none, 1 }) < 0 and door.cErrno(@as(c_int, -1)) == .INTR) {}
+        _ = sys.call(c.close, .{given[0]});
     }
     _ = sys.call(c.close, .{ends[1]});
     _ = sys.call(c.close, .{prepared.signals});
