@@ -41,6 +41,11 @@ const handles = @import("handles.zig");
 const tty = @import("conduit.tty");
 
 const is_windows = builtin.target.os.tag == .windows;
+/// Whether the terminal end's last close waits for what was written to it to
+/// be read, and throws away what was not once that wait is over: the BSDs and
+/// Darwin (FreeBSD after 1 s in which nothing is read, Darwin after 0.6 s).
+/// Linux keeps it for the master to read, and its close never waits.
+const last_close_waits = !is_windows and builtin.target.os.tag != .linux;
 const win32 = @import("win32");
 const seam = @import("seam");
 
@@ -63,6 +68,9 @@ pub const Pty = struct {
     simulated_slave: ?Handle = null,
     /// Private: whether the pair is a simulation's.
     simulated: bool = false,
+    /// Private: the task closing the terminal end (`closeSlave`), joined by
+    /// `closeMaster`; null where none was started.
+    closing: if (last_close_waits) ?std.Io.Future(void) else void = if (last_close_waits) null else {},
     /// Private: the leave a pair of the system's was opened under, for the
     /// calls made on it; null for a simulation's.
     sys: ?door.System = null,
@@ -422,6 +430,18 @@ pub const Pty = struct {
     /// in the parent, a read of the master blocks instead of reporting end of file
     /// when the child exits, because the terminal still has a reader.
     ///
+    /// What the child wrote stays there to be read, though it wrote, closed and
+    /// exited before this call. On the BSDs and Darwin the last close of a
+    /// terminal waits for its output to be read and then throws away what was
+    /// not: closed on the caller's own task, which is the one that reads next,
+    /// it waited for itself and the output was gone. So there the close runs on
+    /// a task of its own, which `closeMaster` joins, and this returns at once. On
+    /// a pair no child claimed as its controlling terminal, it keeps the
+    /// terminal open until the output has been read, however late. A `std.Io`
+    /// with no task to give closes it here. **Where the child is the last to
+    /// close, the wait is the system's own**: a program that then reads nothing
+    /// for that long (1 s on FreeBSD, 0.6 s on Darwin) loses what is left.
+    ///
     /// On Windows the pseudoconsole is not a descriptor the child inherited a copy
     /// of — it is the console, and `ClosePseudoConsole` ends the client attached
     /// to it. So this is called when the program is finished with the child, not
@@ -447,7 +467,38 @@ pub const Pty = struct {
             if (pty.sys) |sys| sys.call(win32.ClosePseudoConsole, .{slave});
             return;
         }
+        // A pair whose master is gone has nothing left to read: its close waits for nobody.
+        if (last_close_waits) if (pty.sys) |sys| if (pty.read) |master_fd| {
+            pty.closing = io.concurrent(closeRead, .{ io, sys, slave, holdOf(sys, master_fd) }) catch null;
+            if (pty.closing != null) return;
+        };
         held.close(io, slave);
+    }
+
+    /// How long the terminal end stays open once it is to be closed.
+    ///
+    /// `until_read` is for a terminal no session holds. One a session holds is
+    /// closed at once: on FreeBSD the leader's exit revokes it, and throws away
+    /// its output where another descriptor is still open, and on Darwin the
+    /// leader does not finish exiting while one is.
+    const Hold = enum { until_read, as_the_system };
+
+    fn holdOf(sys: door.System, master_fd: posix.fd_t) Hold {
+        if (sys.call(libc.tcgetsid, .{master_fd}) >= 0) return .as_the_system;
+        return if (door.cErrno(@as(c_int, -1)) == .NOTTY) .until_read else .as_the_system;
+    }
+
+    /// Closes the terminal end, once what was written to it has been read
+    /// where `hold` says so. The master's close ends either wait.
+    fn closeRead(io: std.Io, sys: door.System, slave: posix.fd_t, hold: Hold) void {
+        defer held.close(io, slave);
+        if (hold == .as_the_system) return;
+        while (sys.call(libc.tcdrain, .{slave}) != 0) switch (door.cErrno(@as(c_int, -1))) {
+            // FreeBSD's drain gives up after `kern.tty_drainwait`, five minutes.
+            .INTR, .AGAIN => continue,
+            // The master has gone, and what it had not read with it.
+            else => return,
+        };
     }
 
     /// Closes both master ends.
@@ -486,6 +537,11 @@ pub const Pty = struct {
             if (!same) held.close(io, handle);
             pty.write = null;
         }
+        // Closing the master ended whatever this still waited for.
+        if (last_close_waits) if (pty.closing) |*closing| {
+            closing.await(io);
+            pty.closing = null;
+        };
     }
 
     /// One owner for the Windows resize operation and the size it accepted: a

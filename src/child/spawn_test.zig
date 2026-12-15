@@ -3044,6 +3044,54 @@ test "the terminal end of a pair can be one stream and a pipe another" {
     try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(&child));
 }
 
+test "what a child wrote to a terminal is read whole though it exited before the terminal end closed, and the reader came late" {
+    // POSIX only: `slaveFile`, as above.
+    if (is_windows) return error.SkipZigTest;
+
+    var pty = try Pty.open(std.testing.allocator, std.testing.io, .{ .rows = 24, .cols = 80 });
+    defer pty.close(io);
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf 'the last words'" },
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .{ .file = .of(pty.slaveFile()) }, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    errdefer reap(&child, io);
+    // It has written, closed and exited, and this process holds the last
+    // descriptor of the terminal end.
+    try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(&child));
+    pty.closeSlave(io);
+    // Longer than any system's last close waits for a reader (FreeBSD's 1 s).
+    try std.Io.sleep(io, .fromMilliseconds(1500), .awake);
+
+    var sink: Sink = .{};
+    defer sink.deinit();
+    try sink.start(pty.readFile());
+    try sink.expect("the last words");
+    // And the stream still ends.
+    const deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(budget_ms));
+    while (!sink.ended()) {
+        if (std.Io.Timestamp.now(io, .awake).nanoseconds > deadline.nanoseconds) return error.TestTerminalNeverEnded;
+        try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+    }
+}
+
+test "a terminal whose output nobody read closes whole, and waits for no reader" {
+    if (is_windows) return error.SkipZigTest;
+
+    var pty = try Pty.open(std.testing.allocator, std.testing.io, .{ .rows = 24, .cols = 80 });
+    defer pty.close(io);
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf 'unread'" },
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .{ .file = .of(pty.slaveFile()) }, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    errdefer reap(&child, io);
+    try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(&child));
+    pty.closeSlave(io);
+    // The close of the master is what ends the wait for a reader.
+    pty.closeMaster(io);
+}
+
 test "a stream can be closed rather than connected to anything" {
     // POSIX only: the claim is what a child finds at a descriptor that is not
     // there, and `cmd.exe` has no way to report it.
