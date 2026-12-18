@@ -48,7 +48,10 @@ pub fn create(options: Options) Error![2]windows.HANDLE {
     switch (windows.ntdll.NtCreateNamedPipeFile(
         &server,
         .{
-            .SPECIFIC = .{ .FILE_PIPE = .{ .READ_DATA = options.inbound, .WRITE_DATA = options.outbound, .WRITE_ATTRIBUTES = true } },
+            // A reading end can be asked what it holds (`FilePipeLocalInformation`
+            // takes `FILE_READ_ATTRIBUTES`), as `CreatePipe`'s, opened for
+            // `GENERIC_READ`, can: `conduit.readAvailable` asks.
+            .SPECIFIC = .{ .FILE_PIPE = .{ .READ_DATA = options.inbound, .WRITE_DATA = options.outbound, .READ_ATTRIBUTES = options.inbound, .WRITE_ATTRIBUTES = true } },
             .STANDARD = .{ .SYNCHRONIZE = true },
         },
         &.{ .RootDirectory = device, .Attributes = .{ .INHERIT = options.server.inherit } },
@@ -74,7 +77,7 @@ pub fn create(options: Options) Error![2]windows.HANDLE {
     switch (windows.ntdll.NtOpenFile(
         &client,
         .{
-            .SPECIFIC = .{ .FILE_PIPE = .{ .READ_DATA = options.outbound, .WRITE_DATA = options.inbound, .WRITE_ATTRIBUTES = true } },
+            .SPECIFIC = .{ .FILE_PIPE = .{ .READ_DATA = options.outbound, .WRITE_DATA = options.inbound, .READ_ATTRIBUTES = options.outbound, .WRITE_ATTRIBUTES = true } },
             .STANDARD = .{ .SYNCHRONIZE = true },
         },
         &.{ .RootDirectory = server, .Attributes = .{ .INHERIT = options.client.inherit } },

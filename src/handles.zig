@@ -103,7 +103,7 @@ pub fn readAvailable(io: std.Io, f: std.Io.File, buffer: []u8) handles.ReadAvail
     // here, and an answer of nothing would lose it.
     if (is_windows and f.flags.nonblocking) return error.Unsupported;
     while (true) {
-        const ready = if (is_windows) windowsPipeAvailable(sys, f) else posixReadable(sys, f.handle);
+        const ready = if (is_windows) try windowsPipeAvailable(sys, f) else posixReadable(sys, f.handle);
         if (ready == 0) return 0;
         const n = f.readStreaming(io, &.{buffer[0..@min(buffer.len, ready)]}) catch |err| switch (err) {
             error.EndOfStream => return 0,
@@ -127,8 +127,11 @@ fn posixReadable(sys: door.System, fd: posix.fd_t) usize {
 }
 
 /// How many bytes the Windows pipe `f` holds, or `maxInt` when its writers
-/// are gone, which a read then reports as the end.
-fn windowsPipeAvailable(sys: door.System, f: std.Io.File) usize {
+/// are gone, which a read then reports as the end. A query the pipe refuses
+/// otherwise is `error.Unexpected`, never an answer of nothing: that would
+/// read as an empty pipe and lose what it holds (a reading end made without
+/// `FILE_READ_ATTRIBUTES` is refused, `ACCESS_DENIED`).
+fn windowsPipeAvailable(sys: door.System, f: std.Io.File) std.Io.UnexpectedError!usize {
     if (!is_windows) unreachable;
     // `readAvailable` refused an asynchronous handle.
     aegis.assert.invariant(!f.flags.nonblocking, "only a synchronous end is asked what it holds");
@@ -151,7 +154,7 @@ fn windowsPipeAvailable(sys: door.System, f: std.Io.File) usize {
         else
             0,
         .PIPE_CLOSING, .PIPE_BROKEN, .PIPE_DISCONNECTED => std.math.maxInt(usize),
-        else => 0,
+        else => |refused| door.unexpectedStatus(refused),
     };
 }
 

@@ -53,6 +53,36 @@ test "readAvailable reads on past an interrupted read of nothing, which is not t
     try testing.expectEqualStrings("said", buffer[0..n]);
 }
 
+test "readAvailable reads what a Windows pipe made here for synchronous reads holds: the end a child's stream gets with synchronous_reads" {
+    if (!is_windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const readAvailable = @import("handles.zig").readAvailable;
+    const win32 = @import("win32");
+    // The ends `Child` makes for a stream the child writes, with the end
+    // read here for synchronous calls.
+    const ends = try win32.pipe.create(.{ .server = .{ .overlapped = false }, .client = .{ .overlapped = false }, .inbound = true });
+    var reading = held.own(ends[0]);
+    defer reading.deinit(io);
+    var writing = held.own(ends[1]);
+    var writer_open = true;
+    defer if (writer_open) writing.deinit(io);
+
+    var buffer: [64]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), try readAvailable(io, reading.borrow().*, &buffer));
+    try writeStreamingAll(io, writing.borrow().*, "said before ending\n");
+    // The writer gone, as a child that has ended: what it wrote, then the end.
+    writing.deinit(io);
+    writer_open = false;
+    var got: usize = 0;
+    while (true) {
+        const n = try readAvailable(io, reading.borrow().*, buffer[got..]);
+        if (n == 0) break;
+        got += n;
+    }
+    try testing.expectEqualStrings("said before ending\n", buffer[0..got]);
+}
+
 test "readAvailable reads what a pipe holds and returns rather than wait for the rest" {
     const testing = std.testing;
     const io = testing.io;
