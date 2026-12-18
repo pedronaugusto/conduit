@@ -482,9 +482,10 @@ pub const Pty = struct {
 
     /// Private: the terminal end closed here, at once, for a child that has it
     /// and waits for this process before it runs (`Child.spawn` with `detach`):
-    /// never the last close, so it waits for nobody.
-    pub fn handOver(pty: *Pty, io: std.Io) void {
-        if (is_windows) @compileError("Pty.handOver is POSIX-only: a pseudoconsole is not handed to a child");
+    /// never the last close, so it waits for nobody. POSIX only.
+    pub const handOver = if (!is_windows) handOverImpl else @compileError("Pty.handOver is POSIX-only: a pseudoconsole is not handed to a child");
+
+    fn handOverImpl(pty: *Pty, io: std.Io) void {
         const slave = pty.slave orelse return;
         pty.slave = null;
         held.close(io, slave);

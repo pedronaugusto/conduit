@@ -82,11 +82,13 @@ pub const PipeError = error{
 pub const pipe = if (!is_windows) pipeImpl else @compileError("pipe is POSIX-only");
 
 fn pipeImpl(io: std.Io, options: PipeOptions) PipeError![2]posix.fd_t {
-    return pipeWith(door.of(io) orelse return error.Unsupported, options);
+    return pipeWithImpl(door.of(io) orelse return error.Unsupported, options);
 }
 
-/// `pipe` on the leave of what conduit already made on the system.
-pub fn pipeWith(sys: door.System, options: PipeOptions) PipeError![2]posix.fd_t {
+/// `pipe` on the leave of what conduit already made on the system. POSIX only.
+pub const pipeWith = if (!is_windows) pipeWithImpl else @compileError("pipeWith is POSIX-only");
+
+fn pipeWithImpl(sys: door.System, options: PipeOptions) PipeError![2]posix.fd_t {
     var ends: [2]posix.fd_t = undefined;
     if (opening_is_two_calls) {
         // No `pipe2` here, so the flag is a second call and there is a gap

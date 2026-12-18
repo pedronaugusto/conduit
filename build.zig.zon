@@ -1,6 +1,6 @@
 .{
     .name = .conduit,
-    .version = "0.10.6",
+    .version = "0.11.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0xfdbb5281ef00b2e2,
     .paths = .{
@@ -18,19 +18,19 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor#76efb4d2173ddc0ec4581ec93f2a7f1ee6fe6aae",
-            .hash = "reactor-0.10.0-MjQ-WNjdGAD0y_c9l7H0a9K-VfNB7-8x9N4CgVe6prOt",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.0#79e93d035a9936b6f571050277e3c2fb5b5f1d28",
+            .hash = "reactor-0.10.0-MjQ-WCkNGQANuT-TuwA7vk-hwwWI-deuFYTxVVUkYbX9",
         },
     },
     .dev_dependencies = .{
         .shakedown = .{
-            .url = "git+https://github.com/pedronaugusto/shakedown#5d278e3ebc36e63bce8042f5a5ae251bdd2fec11",
-            .hash = "shakedown-0.8.0-BR8U40gSHQDdBB4ICK-qnoQ_icweKfeUSnOi8NnzRueh",
+            .url = "git+https://github.com/pedronaugusto/shakedown?ref=v0.8.0#b92eb37a348af71e193068369c13ad9ff45f7d5f",
+            .hash = "shakedown-0.8.0-BR8U402uHQCxCM_tR_VVDF3Ub8vARHbSZtM_MGNyRZG4",
         },
 
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight#0a1f5b9415775a59bea7b08e4f5f7f90872a36cc",
-            .hash = "preflight-0.20.0-LX1ZwgkENABU7cp3k_KMg8IWx3xFKEZL2oiNzxVqPASX",
+            .url = "git+https://github.com/pedronaugusto/preflight#26bfa6239032fe0b7c44d8a772513d3bf41f0380",
+            .hash = "preflight-0.20.0-LX1ZwlW-NABJ78mIgRFGA04cZ21p2DiC5jBBQLR9-hWW",
         },
     },
 }

@@ -78,7 +78,7 @@ pub const OwnedFile = held.OwnedFile;
 /// A pipe, both ends close-on-exec, for a wake a program writes itself.
 /// POSIX only.
 pub const pipe = close_on_exec.pipe;
-/// `pipe` on the leave of a spawn already under way: conduit's own.
+/// `pipe` on the leave of a spawn already under way: conduit's own. POSIX only.
 pub const pipeWith = close_on_exec.pipeWith;
 /// The options `pipe` takes.
 pub const PipeOptions = close_on_exec.PipeOptions;
