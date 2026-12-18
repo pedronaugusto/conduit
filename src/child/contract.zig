@@ -670,10 +670,7 @@ pub const Signal = union(enum) {
 
     /// The POSIX signal number this stands for. POSIX only: Windows has no
     /// `SIGKILL` to name.
-    pub fn toPosix(signal: Signal) posix.SIG {
-        if (is_windows) @compileError("Signal.toPosix is POSIX-only");
-        return toPosixImpl(signal);
-    }
+    pub const toPosix = if (!is_windows) toPosixImpl else @compileError("Signal.toPosix is POSIX-only");
 
     fn toPosixImpl(signal: Signal) posix.SIG {
         return switch (signal) {

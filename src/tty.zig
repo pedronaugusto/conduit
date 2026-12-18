@@ -380,8 +380,9 @@ pub const SetWinSizeError = WinSizeError;
 /// pseudoconsole is resized with `Pty.resize`, which is the portable call; a
 /// real console's window belongs to the terminal hosting it, not to the
 /// program running inside.
-pub fn setWinSize(io: std.Io, handle: Handle, size: Size) SetWinSizeError!void {
-    if (is_windows) @compileError("setWinSize is POSIX-only: resize a pseudoconsole with Pty.resize");
+pub const setWinSize = if (!is_windows) setWinSizeImpl else @compileError("setWinSize is POSIX-only: resize a pseudoconsole with Pty.resize");
+
+fn setWinSizeImpl(io: std.Io, handle: Handle, size: Size) SetWinSizeError!void {
     const sys = door.of(io) orelse return routedSetWindow(io, handle, size);
     return setWinSizePosix(sys, handle, size);
 }
@@ -568,8 +569,9 @@ pub const TtyNameError = error{
 ///
 /// Calling this on Windows is a compile error: a console is
 /// an object, not an entry in a namespace, and has no pathname to report.
-pub fn ttyName(io: std.Io, handle: Handle, buffer: []u8) TtyNameError![]const u8 {
-    if (is_windows) @compileError("ttyName is POSIX-only: a Windows console has no pathname");
+pub const ttyName = if (!is_windows) ttyNameImpl else @compileError("ttyName is POSIX-only: a Windows console has no pathname");
+
+fn ttyNameImpl(io: std.Io, handle: Handle, buffer: []u8) TtyNameError![]const u8 {
     return ttyNamePosix(door.of(io) orelse return error.Unsupported, handle, buffer);
 }
 
@@ -648,8 +650,9 @@ pub const ForegroundGroupError = error{
 /// no foreground process group, and the nearest thing -- which process gets a
 /// Ctrl-C -- is decided per process group by `CREATE_NEW_PROCESS_GROUP` rather
 /// than held by the console.
-pub fn foregroundGroup(io: std.Io, handle: Handle) ForegroundGroupError!posix.pid_t {
-    if (is_windows) @compileError("foregroundGroup is POSIX-only: a console has no foreground process group");
+pub const foregroundGroup = if (!is_windows) foregroundGroupImpl else @compileError("foregroundGroup is POSIX-only: a console has no foreground process group");
+
+fn foregroundGroupImpl(io: std.Io, handle: Handle) ForegroundGroupError!posix.pid_t {
     return foregroundGroupPosix(door.of(io) orelse return error.Unsupported, handle);
 }
 

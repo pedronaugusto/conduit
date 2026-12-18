@@ -342,8 +342,9 @@ pub const Pty = struct {
     /// Calling this on Windows is a compile error: a
     /// pseudoconsole is an object a process is attached to, not a stream anything
     /// reads or writes.
-    pub fn slaveFile(pty: Pty) std.Io.File {
-        if (is_windows) @compileError("Pty.slaveFile is POSIX-only: a pseudoconsole is not a stream");
+    pub const slaveFile = if (!is_windows) slaveFileImpl else @compileError("Pty.slaveFile is POSIX-only: a pseudoconsole is not a stream");
+
+    fn slaveFileImpl(pty: Pty) std.Io.File {
         return held.lend(if (pty.simulated) pty.simulated_slave.? else pty.slave.?);
     }
 

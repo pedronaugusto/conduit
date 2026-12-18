@@ -79,8 +79,9 @@ pub const PipeError = error{
 /// A pipe, both ends close-on-exec: `pipe2` where the system has it, and
 /// `pipe` with the flag set inside `ForkGap.hold` where it has not, made on the
 /// system `io` reaches. POSIX only.
-pub fn pipe(io: std.Io, options: PipeOptions) PipeError![2]posix.fd_t {
-    if (is_windows) @compileError("pipe is POSIX-only");
+pub const pipe = if (!is_windows) pipeImpl else @compileError("pipe is POSIX-only");
+
+fn pipeImpl(io: std.Io, options: PipeOptions) PipeError![2]posix.fd_t {
     return pipeWith(door.of(io) orelse return error.Unsupported, options);
 }
 

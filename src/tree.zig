@@ -585,8 +585,9 @@ pub const StartTimeError = error{
     Unsupported,
 };
 
-pub fn startTime(io: std.Io, pid: posix.pid_t) StartTimeError!?u64 {
-    if (builtin.target.os.tag == .windows) @compileError("startTime is POSIX-only");
+pub const startTime = if (builtin.target.os.tag != .windows) startTimeImpl else @compileError("startTime is POSIX-only");
+
+fn startTimeImpl(io: std.Io, pid: posix.pid_t) StartTimeError!?u64 {
     return startTimeOf(door.of(io) orelse return error.Unsupported, pid);
 }
 
@@ -697,8 +698,9 @@ pub const CaptureError = error{
     Unsupported,
 };
 
-pub fn captureStarted(io: std.Io, pid: posix.pid_t, since: u64) CaptureError!?CapturedPid {
-    if (builtin.target.os.tag == .windows) @compileError("captureStarted is POSIX-only");
+pub const captureStarted = if (builtin.target.os.tag != .windows) captureStartedImpl else @compileError("captureStarted is POSIX-only");
+
+fn captureStartedImpl(io: std.Io, pid: posix.pid_t, since: u64) CaptureError!?CapturedPid {
     const sys = door.of(io) orelse return error.Unsupported;
     return CapturedPid.init((try captureStartedProcess(sys, pid, since)) orelse return null);
 }
@@ -771,8 +773,9 @@ pub const KillRecordedError = error{
 /// proved and held have ended or have been sent SIGKILL; `true` means there
 /// was something to end. A held identity cannot survive a delivered SIGKILL,
 /// even when the kernel has not yet made its exit observable to a waiter.
-pub fn killRecorded(io: std.Io, options: RecordedOptions) KillRecordedError!bool {
-    if (builtin.target.os.tag == .windows) @compileError("killRecorded is POSIX-only");
+pub const killRecorded = if (builtin.target.os.tag != .windows) killRecordedImpl else @compileError("killRecorded is POSIX-only");
+
+fn killRecordedImpl(io: std.Io, options: RecordedOptions) KillRecordedError!bool {
     const sys = door.of(io) orelse return error.Unsupported;
     if (options.supervisor) |record| {
         if (comptime !@import("supervisor.zig").supported) return error.Unsupported;

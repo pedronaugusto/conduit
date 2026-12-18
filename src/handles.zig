@@ -24,8 +24,9 @@ const is_windows = builtin.target.os.tag == .windows;
 /// should — `pipe2`, `O_CLOEXEC`, `F_DUPFD_CLOEXEC` — because the gap between
 /// an open and a second call is a gap another thread can `fork` through. This
 /// is for the descriptors whose opening call takes no such flag.
-pub fn setCloseOnExec(sys: door.System, fd: posix.fd_t) void {
-    if (is_windows) @compileError("handles.setCloseOnExec is POSIX-only");
+pub const setCloseOnExec = if (!is_windows) setCloseOnExecImpl else @compileError("handles.setCloseOnExec is POSIX-only");
+
+fn setCloseOnExecImpl(sys: door.System, fd: posix.fd_t) void {
     _ = sys.callVariadic(c.fcntl, .{ fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC) });
 }
 

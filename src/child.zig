@@ -1252,13 +1252,14 @@ pub const Child = struct {
     /// children only through the whole process table, it would mean neither. So
     /// this is a compile error there rather than an answer that is right on one
     /// system and wrong on three.
-    pub fn waitTree(child: *Child, io: std.Io, timeout: std.Io.Timeout) WaitTreeError!bool {
+    pub const waitTree = if (is_windows or builtin.target.os.tag == .linux) waitTreeImpl else @compileError(
+        "Child.waitTree is Windows and Linux only: a job object and a cgroup " ++
+            "are containers the system accounts for, and this system has no " ++
+            "such thing to ask. See Child.kill for what a signal reaches there.",
+    );
+
+    fn waitTreeImpl(child: *Child, io: std.Io, timeout: std.Io.Timeout) WaitTreeError!bool {
         if (is_windows) return child.waitTreeWindows(io, timeout);
-        if (builtin.target.os.tag != .linux) @compileError(
-            "Child.waitTree is Windows and Linux only: a job object and a cgroup " ++
-                "are containers the system accounts for, and this system has no " ++
-                "such thing to ask. See Child.kill for what a signal reaches there.",
-        );
         return child.waitTreeLinux(io, timeout);
     }
 
