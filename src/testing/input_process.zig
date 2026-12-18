@@ -1,7 +1,8 @@
 //! A native input reader, a child that stays alive without reading, one
 //! that says its number into each descriptor it was given above the
-//! standard three, one that answers over the channel its parent named, or
-//! one that held some memory and stays until its input ends.
+//! standard three, one that answers over the channel its parent named, one
+//! that held some memory and stays until its input ends, or one that says
+//! its input on its standard error once the input has ended.
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = std.os.windows;
@@ -17,6 +18,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "channel")) return channel(init, args[2]);
     if (std.mem.eql(u8, args[1], "inherited")) return inherited(try std.fmt.parseInt(usize, args[2], 10));
     if (std.mem.eql(u8, args[1], "hold")) return hold(init.io, try std.fmt.parseInt(usize, args[2], 10));
+    if (std.mem.eql(u8, args[1], "said")) return said(init.io);
     const input = std.Io.File.stdin();
     const output = std.Io.File.stdout();
     var buffer: [4096]u8 = undefined;
@@ -44,6 +46,20 @@ fn channel(init: std.process.Init, variable: []const u8) !void {
     }
     var answer: [512]u8 = undefined;
     try end.borrow().writeStreamingAll(init.io, try std.mem.print(&answer, "{s} {s}", .{ value, line[0..got] }));
+}
+
+/// Says nothing until its input ends, then says the whole of it on its
+/// standard error: until then a reader of that stream has nothing to take.
+fn said(io: std.Io) !void {
+    var buffer: [4096]u8 = undefined;
+    var got: usize = 0;
+    while (got < buffer.len) {
+        got += std.Io.File.stdin().readStreaming(io, &.{buffer[got..]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+    }
+    try std.Io.File.stderr().writeStreamingAll(io, buffer[0..got]);
 }
 
 /// Touches every page of `mib` MiB, gives them back, says `held`, and stays

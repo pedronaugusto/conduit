@@ -166,6 +166,8 @@ pub const Child = struct {
     /// The child's three standard streams, each named on its own.
     pub const Streams = contract.Streams;
 
+    pub const SynchronousReads = contract.SynchronousReads;
+
     /// What the child's standard input, output and error are connected to.
     pub const Stdio = contract.Stdio;
 
@@ -299,12 +301,15 @@ pub const Child = struct {
         const state = try gpa.create(State);
         errdefer gpa.destroy(state);
         state.gpa = gpa;
-        const sys = door.of(io) orelse return .{ .state = try child_simulated.spawn(io, configured, state) };
-        if (is_windows) return .{ .state = try child_windows.spawn(sys, gpa, io, configured, state) };
-        // A job object is what these bound, and POSIX has no such container.
-        // `resource_limits` is the option that exists here.
-        if (options.job_limits.any()) return error.Unsupported;
-        return .{ .state = try child_posix.spawn(sys, gpa, io, configured, state) };
+        const spawned: *State = if (door.of(io)) |sys| spawned: {
+            if (is_windows) break :spawned try child_windows.spawn(sys, gpa, io, configured, state);
+            // A job object is what these bound, and POSIX has no such container.
+            // `resource_limits` is the option that exists here.
+            if (options.job_limits.any()) return error.Unsupported;
+            break :spawned try child_posix.spawn(sys, gpa, io, configured, state);
+        } else try child_simulated.spawn(io, configured, state);
+        spawned.synchronous_reads = options.synchronous_reads;
+        return .{ .state = spawned };
     }
 
     pub const FinishError = contract.FinishError;
@@ -1551,6 +1556,8 @@ pub const Child = struct {
         options: OutputOptions,
         until: ?Deadline,
     ) CollectError!Ended {
+        // A call refused for how the child was made leaves it as it was.
+        if (child.readsAlone()) return error.Unsupported;
         errdefer child.abandon(io);
         // The two streams and the child's end are waited on together from this
         // task, so no task is started and no thread is woken to read a stream:
@@ -1644,6 +1651,7 @@ pub const Child = struct {
         // A call refused for how it was made leaves the child as it was.
         const state = child.state;
         if (input.len != 0 and state.stdin == null) return error.NoStdinPipe;
+        if (child.readsAlone()) return error.Unsupported;
         errdefer child.abandon(io);
         const until = Deadline.fromTimeout(io, options.timeout);
         var feed: Feed = .{};
@@ -1669,6 +1677,15 @@ pub const Child = struct {
         group.cancel(io);
         if (feed.failure) |err| return err;
         return ended;
+    }
+
+    /// Whether the child holds a stream whose end takes synchronous reads
+    /// (`SpawnOptions.synchronous_reads`), which `output` and `exchange`
+    /// cannot wait on beside the other and the exit.
+    fn readsAlone(child: *const Child) bool {
+        const state = child.state;
+        return (state.synchronous_reads.stdout and state.stdout != null) or
+            (state.synchronous_reads.stderr and state.stderr != null);
     }
 
     /// The input of an `exchange`, written on a task of its own.

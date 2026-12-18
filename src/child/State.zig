@@ -24,6 +24,8 @@ const Term = Child.Term;
 stdin: ?OwnedFile = null,
 stdout: ?OwnedFile = null,
 stderr: ?OwnedFile = null,
+/// The streams whose end here takes synchronous reads, as spawned.
+synchronous_reads: Child.SynchronousReads = .{},
 pty: ?Pty.Master = null,
 gpa: std.mem.Allocator,
 /// The leave the child was spawned under, for every call made on it; null

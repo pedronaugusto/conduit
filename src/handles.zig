@@ -7,6 +7,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const door = @import("door");
+const aegis = @import("aegis");
 /// This file, so a signature can name its error sets as callers do.
 const handles = @This();
 const posix = std.posix;
@@ -74,7 +75,8 @@ pub const ReadAvailableError = std.Io.File.ReadStreamingError || error{
     /// No read can make progress because the destination is empty.
     EmptyBuffer,
     /// The `Io` is `conduit.testing`'s, whose pipes the system cannot be
-    /// asked about.
+    /// asked about; or, on Windows, the end is opened for overlapped calls,
+    /// which are not asked what they hold.
     Unsupported,
 };
 
@@ -88,10 +90,18 @@ pub const ReadAvailableError = std.Io.File.ReadStreamingError || error{
 /// for the end of the stream would wait for whatever the child started that
 /// inherited the other end, an ssh ControlMaster or a credential daemon,
 /// for as long as that runs. `f` is a pipe this process reads, as `Child`
-/// hands out; on Windows one opened for synchronous reads, as `Child`'s are.
+/// hands out. On Windows it is one opened for synchronous reads: a child's
+/// stream spawned with `SpawnOptions.synchronous_reads`, whose reads on a
+/// task of the caller's own may be cancelled before this reads the rest
+/// without losing a byte. An end opened for overlapped calls, as `Child`'s
+/// are otherwise, is `error.Unsupported`.
 pub fn readAvailable(io: std.Io, f: std.Io.File, buffer: []u8) handles.ReadAvailableError!usize {
     const sys = door.of(io) orelse return error.Unsupported;
     if (buffer.len == 0) return error.EmptyBuffer;
+    // A query on an asynchronous handle can pend and retain the stack's
+    // status block, so it is never made: what such an end holds is unknown
+    // here, and an answer of nothing would lose it.
+    if (is_windows and f.flags.nonblocking) return error.Unsupported;
     while (true) {
         const ready = if (is_windows) windowsPipeAvailable(sys, f) else posixReadable(sys, f.handle);
         if (ready == 0) return 0;
@@ -120,9 +130,8 @@ fn posixReadable(sys: door.System, fd: posix.fd_t) usize {
 /// are gone, which a read then reports as the end.
 fn windowsPipeAvailable(sys: door.System, f: std.Io.File) usize {
     if (!is_windows) unreachable;
-    // A query on an asynchronous handle can pend and retain the stack's
-    // status block. Only the synchronous handles conduit creates are asked.
-    if (f.flags.nonblocking) return 0;
+    // `readAvailable` refused an asynchronous handle.
+    aegis.assert.invariant(!f.flags.nonblocking, "only a synchronous end is asked what it holds");
     const windows = std.os.windows;
     var status: windows.IO_STATUS_BLOCK = undefined;
     var info: windows.FILE.PIPE.LOCAL_INFORMATION = undefined;

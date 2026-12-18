@@ -26,6 +26,7 @@ test {
     _ = @import("testing/support.zig");
     _ = @import("input_writer_test.zig");
     _ = @import("child/exchange_test.zig");
+    _ = @import("child/synchronous_reads_test.zig");
     _ = @import("child/memory_test.zig");
     _ = @import("freebsd.zig");
     _ = @import("memory.zig");

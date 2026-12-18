@@ -91,6 +91,13 @@ pub const Streams = struct {
     stderr: Stream = .inherit,
 };
 
+/// The pipes the child writes whose end here takes synchronous reads, by
+/// stream: `SpawnOptions.synchronous_reads`.
+pub const SynchronousReads = struct {
+    stdout: bool = false,
+    stderr: bool = false,
+};
+
 /// What the child's standard input, output and error are connected to.
 pub const Stdio = union(enum) {
     /// The child runs on this pseudo-terminal pair, so it sees a terminal:
@@ -214,6 +221,28 @@ pub const SpawnOptions = struct {
     /// child's standard handles. On POSIX the two compose, because there the
     /// terminal is a descriptor like any other.
     stderr_to: ?aegis.own.Unowned(std.Io.File) = null,
+    /// The pipes the child writes, by stream, whose end here is read with
+    /// synchronous calls: for a stream this process reads on a task of its
+    /// own, which it may cancel, and whose rest it then reads with
+    /// `readAvailable`, as a caller does when the child may have started
+    /// something that holds the pipe open (an ssh ControlMaster).
+    ///
+    /// On Windows a pipe's end is opened for overlapped calls or for
+    /// synchronous ones, once. `Child.output` waits on both streams and the
+    /// exit from one task, so the ends it reads are overlapped by default. A
+    /// cancelled overlapped read, though, can lose bytes it had already read
+    /// (Zig 0.17.1's `std.Io.Threaded` returns `error.Canceled` for a read
+    /// that completed), and `readAvailable` reads nothing from such an end. A
+    /// cancelled synchronous read takes nothing, and one that completed
+    /// returns its bytes, so no order of the two loses a byte. POSIX pipes
+    /// are read the same either way, and there this changes nothing.
+    ///
+    /// `Child.output`, `Child.exchange` and `Child.exchangeInto` cannot wait
+    /// on such an end beside the other stream and the exit: while the child
+    /// holds one (not yet taken with `takeStdout` or `takeStderr`) they
+    /// refuse it with `error.Unsupported` on every system, and leave it
+    /// running. A stream that is not a pipe is not affected.
+    synchronous_reads: SynchronousReads = .{},
     /// The user, group and file-creation mask the child runs with. POSIX
     /// only: anything set here is `error.Unsupported` on Windows.
     credentials: Credentials = .{},

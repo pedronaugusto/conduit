@@ -45,7 +45,10 @@ const Plan = stdio_plan.Plan(struct {
     pub const Error = SpawnError;
     pub const openNull = openNullDevice;
 
-    pub fn openPipe(sys: door.System, child_reads: bool) SpawnError!stdio_plan.Pipe {
+    /// A POSIX pipe is read the same by every caller: `synchronous` asks
+    /// nothing of it.
+    pub fn openPipe(sys: door.System, child_reads: bool, synchronous: bool) SpawnError!stdio_plan.Pipe {
+        _ = synchronous;
         const ends = try makePipe(sys);
         return if (child_reads)
             .{ .child = ends[0], .parent = ends[1] }

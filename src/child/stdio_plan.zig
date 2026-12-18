@@ -30,7 +30,8 @@ pub const Pipe = struct {
     /// The end this process keeps.
     parent: Handle,
     /// The kept end is for overlapped calls (Windows: a stream the child
-    /// writes, which `Child.output` reads beside the other and the exit).
+    /// writes, which `Child.output` reads beside the other and the exit,
+    /// unless it was asked for synchronous reads).
     parent_overlapped: bool = false,
 };
 
@@ -58,7 +59,9 @@ pub const Target = union(enum) {
 /// * `Error`, the error set its two calls may fail with;
 /// * `openNull(sys) Error!Handle`, the null device, opened for both directions so
 ///   that one handle can serve any of the three streams;
-/// * `openPipe(sys, child_reads: bool) Error!Pipe`.
+/// * `openPipe(sys, child_reads: bool, synchronous: bool) Error!Pipe`, the
+///   end kept here for synchronous reads where `synchronous`
+///   (`SpawnOptions.synchronous_reads`).
 pub fn Plan(comptime platform: type) type {
     return struct {
         /// What the child gets, by stream: standard input, output, error.
@@ -105,7 +108,12 @@ pub fn Plan(comptime platform: type) type {
                         },
                         .pipe => {
                             // Standard input is the one the child reads.
-                            const ends = try platform.openPipe(sys, slot == 0);
+                            const synchronous = switch (slot) {
+                                1 => options.synchronous_reads.stdout,
+                                2 => options.synchronous_reads.stderr,
+                                else => false,
+                            };
+                            const ends = try platform.openPipe(sys, slot == 0, synchronous);
                             plan.child[slot] = .{ .place = ends.child };
                             plan.owned[slot] = ends.child;
                             plan.parent[slot] = .init(.{ .handle = ends.parent, .flags = .{ .nonblocking = ends.parent_overlapped } });

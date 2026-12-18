@@ -537,8 +537,8 @@ const Plan = stdio_plan.Plan(struct {
     pub const Error = SpawnError;
     pub const openNull = openNul;
 
-    pub fn openPipe(sys: door.System, child_reads: bool) SpawnError!stdio_plan.Pipe {
-        return makePipe(sys, if (child_reads) .to_child else .from_child);
+    pub fn openPipe(sys: door.System, child_reads: bool, synchronous: bool) SpawnError!stdio_plan.Pipe {
+        return makePipe(sys, if (child_reads) .to_child else if (synchronous) .from_child_synchronous else .from_child);
     }
 });
 
@@ -709,15 +709,22 @@ fn inheritedHandles() [3]?windows.HANDLE {
     };
 }
 
-const PipeDirection = enum { to_child, from_child };
+const PipeDirection = enum {
+    to_child,
+    /// Read here with overlapped calls: `Child.output`'s.
+    from_child,
+    /// Read here with synchronous calls (`SpawnOptions.synchronous_reads`).
+    from_child_synchronous,
+};
 
 /// A pipe whose child end is inheritable and whose parent end is not.
 ///
 /// A stream the child writes is a pipe on the named-pipe device whose end
 /// here is for overlapped reads, so `Child.output` waits on both streams and
-/// the exit from one task, and the child's end for synchronous calls, as a
-/// program expects of its standard streams (`win32.pipe`). Each end's
-/// inheritance is set as it is made.
+/// the exit from one task, or for synchronous ones where the caller reads it
+/// on a task of its own (`SpawnOptions.synchronous_reads`), and the child's
+/// end for synchronous calls, as a program expects of its standard streams
+/// (`win32.pipe`). Each end's inheritance is set as it is made.
 ///
 /// Standard input is `CreatePipe`'s, written synchronously. Windows has no
 /// per-handle `O_CLOEXEC`: inheritance is a flag on the handle and
@@ -726,16 +733,17 @@ const PipeDirection = enum { to_child, from_child };
 /// process keeps has the flag cleared again immediately, which is what stops a
 /// later, unrelated spawn from handing it to someone else.
 fn makePipe(sys: door.System, direction: PipeDirection) SpawnError!stdio_plan.Pipe {
-    if (direction == .from_child) {
+    if (direction != .to_child) {
+        const overlapped = direction == .from_child;
         const ends = sys.call(win32.pipe.create, .{.{
-            .server = .{ .overlapped = true },
+            .server = .{ .overlapped = overlapped },
             .client = .{ .inherit = true, .overlapped = false },
             .inbound = true,
         }}) catch |err| switch (err) {
             error.SystemResources => return error.SystemResources,
             error.Unexpected => return error.Unexpected,
         };
-        return .{ .child = ends[1], .parent = ends[0], .parent_overlapped = true };
+        return .{ .child = ends[1], .parent = ends[0], .parent_overlapped = overlapped };
     }
     var security: windows.SECURITY_ATTRIBUTES = .{
         .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
@@ -746,10 +754,8 @@ fn makePipe(sys: door.System, direction: PipeDirection) SpawnError!stdio_plan.Pi
     var write_end: windows.HANDLE = undefined;
     if (sys.call(win32.CreatePipe, .{ &read_end, &write_end, &security, 0 }) == .FALSE) return createError(sys);
 
-    const ends: stdio_plan.Pipe = switch (direction) {
-        .to_child => .{ .child = read_end, .parent = write_end },
-        .from_child => .{ .child = write_end, .parent = read_end },
-    };
+    // Standard input, the one stream the child reads: it reads this end.
+    const ends: stdio_plan.Pipe = .{ .child = read_end, .parent = write_end };
     _ = sys.call(win32.SetHandleInformation, .{ ends.parent, win32.handle_flag_inherit, 0 });
     return ends;
 }
