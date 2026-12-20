@@ -1,4 +1,5 @@
 {
+  "site": {"description": "Child processes and pseudo-terminals for Zig, on POSIX and ConPTY", "category": "system", "license": "MIT"},
   "policy": "family",
   "sources": [
     "src"
