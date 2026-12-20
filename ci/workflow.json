@@ -1,5 +1,10 @@
 {
-  "release_legs": "one",
+  "legs_seconds": {
+    "ReleaseSafe": 73,
+    "ReleaseFast": 126,
+    "hardened": 20,
+    "coverage": 6
+  },
   "compile_step": "check",
   "targets": [
     "x86_64-linux-gnu",
@@ -13,5 +18,15 @@
     "x86_64-freebsd",
     "x86_64-netbsd"
   ],
-  "hardened": true
+  "hardened": true,
+  "toolchain": {
+    "tag": "v0.21.1",
+    "hashes": {
+      "linux-zig-0.17.1": "N-V-__8AAIBmGwXcoE8MAvDrB3pR-LwZ6BXBxYngSM5zSs1J",
+      "linux-arm-zig-0.17.1": "N-V-__8AACjv-ARTFvEIgXrw_XHNNrh90rqXVkCSeaT3CGGC",
+      "macos-zig-0.17.1": "N-V-__8AAJgcxQAiJ2MypT8ixNMw52un-PolXk9eJ07vramv",
+      "windows-zig-0.17.1": "N-V-__8AAADq0gB-WD_GAyR_Gj7IcpdfEQnfVddu6IznzLN7",
+      "windows-arm-zig-0.17.1": "N-V-__8AAAA4tgCTV5oKXvxK2rbWVkE3jajLhQ6FUbp-zDDu"
+    }
+  }
 }

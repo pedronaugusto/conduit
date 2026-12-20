@@ -29,8 +29,8 @@
         },
 
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight#26bfa6239032fe0b7c44d8a772513d3bf41f0380",
-            .hash = "preflight-0.20.0-LX1ZwlW-NABJ78mIgRFGA04cZ21p2DiC5jBBQLR9-hWW",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.21.1#9fa85f2103e2c0b1c93c55dd5b777087f81f586a",
+            .hash = "preflight-0.21.1-LX1ZwiKnNgC1MKg8ZPLQHXlIT85HX-Z9S0Z4Qg67sQtt",
         },
     },
 }
