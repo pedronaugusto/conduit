@@ -6,8 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-20
+
 ### Changed
 
+- Pins reactor 0.10.1 (FreeBSD's `localhost.`): on a libc target an absolute host name the hosts file has is found there by its relative name, where FreeBSD's C library asked a name server for it. A package that pins reactor 0.10.1 and conduit builds one reactor.
 - Development on preflight 0.21.1, the workflow generated for it. ci/workflow.json gives the Linux release legs' measured seconds (`legs_seconds`, from the latest nightly) in place of `release_legs`, which preflight 0.21 refuses; each tier folds the legs into the fewest jobs they fit.
 
 ## [0.11.0] - 2026-12-18
@@ -1217,7 +1220,9 @@ First release. Requires Zig 0.16.0. POSIX only: Linux, macOS, the BSDs.
   terminal ioctls on a descriptor, for either end of a pair or for the
   program's own standard input.
 
-[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.10.6...HEAD
+[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/pedronaugusto/conduit/compare/v0.11.0...v0.11.1
+[0.11.0]: https://github.com/pedronaugusto/conduit/compare/v0.10.6...v0.11.0
 [0.10.6]: https://github.com/pedronaugusto/conduit/compare/v0.10.5...v0.10.6
 [0.10.5]: https://github.com/pedronaugusto/conduit/compare/v0.10.4...v0.10.5
 [0.10.4]: https://github.com/pedronaugusto/conduit/compare/v0.10.3...v0.10.4
