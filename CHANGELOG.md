@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-20
+
+### Changed
+
+- Pins reactor 0.10.2: under a runtime, a cancel that reaches a task as it starts a futex wait (a mutex, condition or event wait on the runtime's `Io`), or as it hands a call to a lane, ends the wait canceled, where it was lost and the wait went on: for good, until its timeout, or for the call's whole run.
+- A package that pins reactor 0.10.2 and conduit builds one reactor.
+
 ## [0.11.1] - 2026-12-20
 
 ### Changed
@@ -1220,7 +1227,8 @@ First release. Requires Zig 0.16.0. POSIX only: Linux, macOS, the BSDs.
   terminal ioctls on a descriptor, for either end of a pair or for the
   program's own standard input.
 
-[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.11.2...HEAD
+[0.11.2]: https://github.com/pedronaugusto/conduit/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/pedronaugusto/conduit/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/pedronaugusto/conduit/compare/v0.10.6...v0.11.0
 [0.10.6]: https://github.com/pedronaugusto/conduit/compare/v0.10.5...v0.10.6
