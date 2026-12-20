@@ -6,16 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Development on preflight 0.23.1, the workflow generated for it; `site` in ci/preflight.json says what the package
+  is in a release's `site.json`.
+
 ## [0.11.2] - 2026-12-20
 
 ### Changed
 
 - Pins reactor 0.10.2: under a runtime, a cancel that reaches a task as it starts a futex wait (a mutex, condition or event wait on the runtime's `Io`), or as it hands a call to a lane, ends the wait canceled, where it was lost and the wait went on: for good, until its timeout, or for the call's whole run.
 - A package that pins reactor 0.10.2 and conduit builds one reactor.
-### Changed
-
-- Development on preflight 0.23.1, the workflow generated for it; `site` in ci/preflight.json says what the package
-  is in a release's `site.json`.
 
 ## [0.11.1] - 2026-12-20
 
