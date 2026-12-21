@@ -1162,10 +1162,11 @@ pub const Child = struct {
     /// the grace has passed, which nothing survives; then a wait, which therefore
     /// terminates. A zero grace goes straight to `.kill`.
     ///
-    /// A `.terminate` that the operating system refuses is not an error here: on
-    /// Windows a console control event fails for a child that shares no console
-    /// with this process, and the answer in that case is the `.kill`, which
-    /// then follows at once: a request nobody received has no grace to use.
+    /// A `.terminate` that `kill` reports as refused is not an error here: the
+    /// `.kill` follows at once, a request nobody was sent having no grace to use.
+    /// On Windows a detached child that shares no console with this process may
+    /// receive no Ctrl-Break from a `.terminate` that reports success
+    /// (`Signal.terminate`); the `.kill` then follows once the grace has passed.
     ///
     /// **What the returned `Term` says differs by system, and by which of the two
     /// requests did it.** On POSIX a child that does not catch `SIGTERM` reports

@@ -415,9 +415,9 @@ pub extern "kernel32" fn WaitForSingleObject(
     dwMilliseconds: windows.DWORD,
 ) callconv(.winapi) windows.DWORD;
 
-/// The one control event a process group can be sent: Windows limits
-/// `CTRL_C_EVENT` to no group, and a call that names one succeeds and reaches
-/// nobody.
+/// The one control event a process group can be sent. `CTRL_C_EVENT` cannot be
+/// limited to a group: a call that names one is documented to succeed and reach
+/// nobody in it.
 pub const ctrl_break_event: windows.DWORD = 1;
 
 /// An event, for the tests: two handles to one event can be shown to be

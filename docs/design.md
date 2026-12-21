@@ -85,18 +85,21 @@ resumed, so nothing is ever outside it — and `.kill` ends the job. A child
 that cannot be put in its job is `error.JobAssignmentFailed`, not a child
 whose tree `kill` would miss.
 
-**A signal Windows cannot deliver is refused, never sent and called done.**
+**On Windows an interrupt is refused, never sent and called done.**
 `.terminate` is `CTRL_BREAK_EVENT` to a detached child's process group, the one
 console control event a group can be sent, and the end of the job for a child
 without a group. `.interrupt` is `error.Unsupported` for every child:
-`GenerateConsoleCtrlEvent` with `CTRL_C_EVENT` and a group succeeds and nobody
-in the group receives it, and with no group it interrupts everything on this
-process's console, this process included. A caller that waited for a child to
-act on a Ctrl-C it never got would wait for good; one that is refused goes on
-to `.terminate` or `.kill`. `killWait`, `Reaper.kill` and a run past its
-timeout start at `.terminate`. `Child.Signal.valid` gives the answer without a
-child, at compile time for a signal known there, and a simulated child refuses
-what the system's would.
+`GenerateConsoleCtrlEvent` with `CTRL_C_EVENT` and a group is documented to
+succeed with nobody in the group receiving it, and with no group it interrupts
+everything on this process's console, this process included. A caller that
+waited for a child to act on a Ctrl-C it never got would wait for good; one
+that is refused goes on to `.terminate` or `.kill`. `killWait`, `Reaper.kill`
+and a run past its timeout start at `.terminate`, whose Ctrl-Break needs a
+console the child shares with this process: without one the request can report
+success and reach nobody, and the grace bounds the wait for it.
+`Child.Signal.valid` says whether the system has a signal without a child, at
+compile time for a signal known there, and a simulated child refuses what the
+system's would.
 
 A container the system keeps can also be asked about, which is `waitTree`: the
 job's reports are attached before the child is assigned to it, and

@@ -657,20 +657,21 @@ pub const Signal = union(enum) {
     ///
     /// Windows has no call that sends a Ctrl-C to one child, detached or not,
     /// so this is `error.Unsupported` there. `CTRL_C_EVENT` cannot be limited
-    /// to a process group: sent to one, the call succeeds and no process in
-    /// the group receives it; sent to none, it goes to every process on this
-    /// console, this one included. `.terminate` is the request a detached
-    /// child there can catch.
+    /// to a process group: sent to one, Windows documents, the call succeeds
+    /// and no process in the group receives it; sent to none, it goes to every
+    /// process on this console, this one included. `.terminate` is the request
+    /// a detached child there can catch.
     interrupt,
     /// Ask the child to stop, in a way it can catch and clean up after.
     /// POSIX: `SIGTERM`. Windows: `CTRL_BREAK_EVENT` to the child's process
     /// group when it has one — and, when it does not, `TerminateProcess`,
     /// which it cannot catch. Windows offers nothing else: there is no
-    /// catchable request that reaches a process outside your console. A
-    /// process with no console — a service, or a program run by a build or
-    /// test harness — has none to send the event through, and this reports
-    /// success for a detached child while reaching nobody; `Child.killWait`
-    /// goes on to `.kill` when its grace has passed.
+    /// catchable request that reaches a process outside your console. For a
+    /// detached child that shares no console with this process this can report
+    /// success while reaching nobody: a child on a pseudoconsole, or any child
+    /// of a process that has no console itself, such as a service or a program
+    /// run by a build or test harness. `Child.killWait` goes on to `.kill`
+    /// when its grace has passed.
     ///
     /// A child that ends because of the console control event chooses its own
     /// exit code, and a child that does not handle the event gets the system's
