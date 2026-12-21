@@ -108,13 +108,14 @@ pub fn spawn(io: std.Io, options: contract.SpawnOptions, state: *State) contract
 
 /// The term a signal the program does not catch ends it with; null for one
 /// whose default is to be ignored, or to stop, which a simulated process
-/// does not do.
+/// does not do. A signal the system does not have (`Signal.valid`) is refused
+/// before this is asked, as it is for a child of the system's.
 pub fn termOf(signal: contract.Signal) ?seam.Term {
     if (is_windows) return switch (signal) {
         // `TerminateProcess(1)`, and the console control event's exit,
         // which is wider than `std.process`'s exit code.
         .kill => .{ .exited = 1 },
-        .interrupt, .terminate => .{ .unknown = 0xC000013A },
+        .terminate => .{ .unknown = 0xC000013A },
         else => null,
     };
     const sig = signal.toPosix();

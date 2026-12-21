@@ -196,7 +196,7 @@ pub const SpawnOptions = struct {
     /// **Windows.** This is `CREATE_NEW_PROCESS_GROUP`, and it means only half
     /// as much. A pseudoconsole is the child's console whether or not this is
     /// set, so there is no controlling-terminal half to ask for. What it buys
-    /// is a group `kill` can address with `GenerateConsoleCtrlEvent`; what it
+    /// is a group `kill` can address the Ctrl-Break of `.terminate` to; what it
     /// costs is that Windows starts such a group with Ctrl-C *disabled*, so a
     /// `Ctrl-C` typed at a pseudoconsole will not interrupt it. For a child on
     /// a pty on Windows the useful setting is therefore `false`, which is what
@@ -633,9 +633,9 @@ pub const TryWaitError = error{
     Unexpected,
 };
 
-/// A signal for `Child.kill`: the three requests to end that mean the same
-/// thing on both systems, the POSIX signals programs are commonly sent for
-/// other reasons, by name, and any other POSIX signal by its number.
+/// A signal for `Child.kill`: the three requests to end, the POSIX signals
+/// programs are commonly sent for other reasons, by name, and any other POSIX
+/// signal by its number.
 ///
 /// Only `.interrupt`, `.terminate` and `.kill` ask the child to end, and only
 /// they make the descendants part of that ending: a child that catches one
@@ -644,26 +644,33 @@ pub const TryWaitError = error{
 /// the child's tree is treated afterwards, whatever its default action does
 /// to the processes it reaches.
 ///
-/// **Windows** has an equivalent for the first three only. Every other member
-/// is `error.Unsupported` there, by name: no call sends a hang-up, a quit, a
-/// user signal or a window change to a process, a pseudoconsole's window
-/// change is `Pty.resize`, and the only way to stop and continue a process is
-/// an undocumented call, or suspending its threads one at a time while it may
-/// be starting another.
+/// **Windows** has an equivalent for `.terminate` and `.kill` only. Every
+/// other member is `error.Unsupported` there, by name: a Ctrl-C cannot be
+/// addressed to one child (`interrupt` says why), no call sends a hang-up, a
+/// quit, a user signal or a window change to a process, a pseudoconsole's
+/// window change is `Pty.resize`, and the only way to stop and continue a
+/// process is an undocumented call, or suspending its threads one at a time
+/// while it may be starting another. `valid` says which this system has, at
+/// compile time for a signal known there.
 pub const Signal = union(enum) {
-    /// The interrupt a terminal generates. POSIX: `SIGINT`. Windows:
-    /// `CTRL_C_EVENT` to the child's process group, which exists only for a
-    /// child spawned with `detach`; without one this is `error.Unsupported`.
-    /// A console control event also needs a console: a Windows process that
-    /// has none — a service, or a program run by a build or test harness —
-    /// has nothing to address one to, and this reports success while reaching
-    /// nobody. `.terminate` and `.kill` do not depend on a console.
+    /// The interrupt a terminal generates: `SIGINT`. POSIX only.
+    ///
+    /// Windows has no call that sends a Ctrl-C to one child, detached or not,
+    /// so this is `error.Unsupported` there. `CTRL_C_EVENT` cannot be limited
+    /// to a process group: sent to one, the call succeeds and no process in
+    /// the group receives it; sent to none, it goes to every process on this
+    /// console, this one included. `.terminate` is the request a detached
+    /// child there can catch.
     interrupt,
     /// Ask the child to stop, in a way it can catch and clean up after.
     /// POSIX: `SIGTERM`. Windows: `CTRL_BREAK_EVENT` to the child's process
     /// group when it has one — and, when it does not, `TerminateProcess`,
     /// which it cannot catch. Windows offers nothing else: there is no
-    /// catchable request that reaches a process outside your console.
+    /// catchable request that reaches a process outside your console. A
+    /// process with no console — a service, or a program run by a build or
+    /// test harness — has none to send the event through, and this reports
+    /// success for a detached child while reaching nobody; `Child.killWait`
+    /// goes on to `.kill` when its grace has passed.
     ///
     /// A child that ends because of the console control event chooses its own
     /// exit code, and a child that does not handle the event gets the system's
@@ -732,11 +739,14 @@ pub const Signal = union(enum) {
         };
     }
 
-    /// Whether this system has the signal at all: a number between one and
-    /// the last signal it defines. Always true for the named members.
+    /// Whether this system has the signal at all; `Child.kill` refuses one it
+    /// does not with `error.Unsupported`. POSIX: every named member, and a
+    /// number between one and the last signal the system defines. Windows:
+    /// `.terminate` and `.kill`. For a signal known at compile time so is the
+    /// answer: `comptime Child.Signal.valid(.interrupt)`.
     pub fn valid(signal: Signal) bool {
         if (is_windows) return switch (signal) {
-            .interrupt, .terminate, .kill => true,
+            .terminate, .kill => true,
             else => false,
         };
         const number = @backingInt(signal.toPosix());
@@ -753,11 +763,9 @@ pub const KillError = error{
     OutOfMemory,
     /// This process may not signal the child.
     PermissionDenied,
-    /// The signal has no meaning here. Windows: `.interrupt` was asked for and
-    /// the child has no process group of its own, so there is nothing a
-    /// console control event can be addressed to (spawn with `detach` to get
-    /// one), or a signal other than the three it has an equivalent for. POSIX:
-    /// a `.posix` number this system does not define.
+    /// This system does not have the signal (`Signal.valid`), and nothing was
+    /// sent. Windows: any but `.terminate` and `.kill`. POSIX: a `.posix`
+    /// number this system does not define.
     Unsupported,
     /// The system answered in a way this package does not expect.
     Unexpected,

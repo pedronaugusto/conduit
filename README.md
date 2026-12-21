@@ -122,7 +122,7 @@ to read while a wait or Reaper runs.
 | `child.containment(buffer)` | Copies the detached group, private supervisor identity (Linux, 64-bit FreeBSD) and optional cgroup path, inode and boot id. The path borrows your buffer; the record owns no handles and survives retirement and deinit. |
 | `child.holdReap()` | The right to reap the child, taken and held — `null` if another task has it — for a caller that waits for the end its own way and reaps afterwards, as `Reaper` does. `HeldReap.wait(io)` reaps; `release()` gives it back. |
 | `child.waitTimeout(io, ms)` | Reaps it if it ends in time; `null` if it does not, and it is still running. Waits on a handle the system makes ready the moment the child ends — a `pidfd`, a kqueue registration — and asks again on a growing interval where there is neither. |
-| `child.kill(io, signal)` | `.interrupt`, `.terminate` or `.kill`, aimed at what the child started and not only at the child: on POSIX the process group of a detached child and a walk of its descendants; on Windows a console control event to a detached child's group, and for `.kill` — or `.terminate` with no group — the job object. On Windows, `.interrupt` without a group is `error.Unsupported`, there being nothing to fall back to that would mean the same thing. On POSIX any other signal goes the same way: `.hangup`, `.quit`, `.user1`, `.user2`, `.stop`, `.@"continue"`, `.window_change`, or `.{ .posix = .ALRM }` for one by number. Only the first three end the tree with the child; the rest leave it to `descendants`. Windows refuses each of the others with `error.Unsupported`, as POSIX does a number it does not define. |
+| `child.kill(io, signal)` | `.interrupt`, `.terminate` or `.kill`, aimed at what the child started and not only at the child: on POSIX the process group of a detached child and a walk of its descendants; on Windows a Ctrl-Break to a detached child's group for `.terminate`, and for `.kill` — or `.terminate` with no group — the job object. On Windows `.interrupt` is `error.Unsupported`, detached or not: a Ctrl-C sent to a process group is received by nobody in it, and one sent to no group goes to everything on this process's console. On POSIX any other signal goes the same way: `.hangup`, `.quit`, `.user1`, `.user2`, `.stop`, `.@"continue"`, `.window_change`, or `.{ .posix = .ALRM }` for one by number. Only the first three end the tree with the child; the rest leave it to `descendants`. Windows refuses each of the others with `error.Unsupported`, as POSIX does a number it does not define. `Child.Signal.valid` says whether this system has a signal, at compile time for one known there. |
 | `child.killWait(io, grace)` | `.terminate`, the grace, `.kill`, a reap. |
 | `child.waitTree(io, ms)` | Waits for the container the child was put in to hold no process at all, which is the question `wait` does not answer — a child that exits having started something is a tree that is still running. Windows: the job object. Linux: the child's own cgroup, woken by `cgroup.events` rather than asking again; a child given none is `error.Unsupported`. A compile error on the other POSIX systems, which have nothing to ask. |
 | `child.deinit(io)` | Closes owned resources and leaves the child undefined. A contained scope `finish` has not confirmed is killed and reaped first, with nothing reported. Supplied streams stay open. |
@@ -300,9 +300,10 @@ group. On POSIX with `.pty` it is a session of its own with the pair as its
 controlling terminal — `setsid` plus `TIOCSCTTY` in a fork child, or on Linux
 `POSIX_SPAWN_SETSID` plus the terminal opened by name — otherwise
 `setpgid(0, 0)`. On Windows
-it is `CREATE_NEW_PROCESS_GROUP`, which is what a console control event can be
-addressed to and nothing more — reaching the tree there is the job object's
-doing, not `detach`'s.
+it is `CREATE_NEW_PROCESS_GROUP`, which is what the Ctrl-Break of `.terminate`
+can be addressed to and nothing more — reaching the tree there is the job
+object's doing, not `detach`'s, and Windows starts such a group with Ctrl-C
+disabled.
 
 A child receives its three standard streams and `extra_fds`, and no other
 descriptor of this process, whatever its close-on-exec flag says. On Darwin a

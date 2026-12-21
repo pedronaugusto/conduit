@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- On Windows `Child.kill` with `.interrupt` is `error.Unsupported` for a detached child too, and sends nothing: the call returned success, and no process in the child's group received the Ctrl-C, which Windows cannot limit to a group. `Child.Signal.valid(.interrupt)` is false there, an answer a program can have at compile time, and a child under `conduit.testing` refuses it as well. `.terminate` and `.kill` are as they were. Migration: ask a detached child with `.terminate`, a Ctrl-Break it can catch, or end it with `killWait`.
+
 ### Fixed
 
 - `Child.output`, `Child.exchange` and `Child.exchangeInto` notice the child's end while a stream always has bytes to read, so `drain` starts at that end and bounds what follows: something the child left running that writes faster than the sink takes it held the call until its timeout, or for good without one. What the child itself had written by its end is read whatever `drain` is.

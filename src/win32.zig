@@ -415,12 +415,11 @@ pub extern "kernel32" fn WaitForSingleObject(
     dwMilliseconds: windows.DWORD,
 ) callconv(.winapi) windows.DWORD;
 
-pub const ctrl_c_event: windows.DWORD = 0;
+/// The one control event a process group can be sent: Windows limits
+/// `CTRL_C_EVENT` to no group, and a call that names one succeeds and reaches
+/// nobody.
 pub const ctrl_break_event: windows.DWORD = 1;
 
-/// Sends a console control event to a process group. The only way to ask a
-/// Windows process to stop that it can decline, and it works only for a group
-/// that shares this process's console.
 /// An event, for the tests: two handles to one event can be shown to be
 /// one object by signalling through one and waiting on the other.
 pub extern "kernel32" fn CreateEventW(
@@ -432,6 +431,9 @@ pub extern "kernel32" fn CreateEventW(
 pub extern "kernel32" fn SetEvent(hEvent: windows.HANDLE) callconv(.winapi) windows.BOOL;
 pub extern "kernel32" fn ResetEvent(hEvent: windows.HANDLE) callconv(.winapi) windows.BOOL;
 
+/// Sends a console control event to a process group. The only way to ask a
+/// Windows process to stop that it can decline, and it works only for a group
+/// that shares this process's console.
 pub extern "kernel32" fn GenerateConsoleCtrlEvent(
     dwCtrlEvent: windows.DWORD,
     dwProcessGroupId: windows.DWORD,

@@ -135,8 +135,13 @@ const Cases = struct {
         try testing.expectEqual(@as(?conduit.Term, null), try child.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } }));
         try testing.expect(Io.Timestamp.now(io, .awake).nanoseconds - before.nanoseconds >= std.time.ns_per_min);
         // A signal the program does not catch ends it; one ignored by
-        // default does nothing.
-        if (!is_windows) try child.kill(io, .window_change);
+        // default does nothing, and one the system does not have is refused
+        // as it is for a child of the system's.
+        if (is_windows) {
+            try testing.expectError(error.Unsupported, child.kill(io, .interrupt));
+        } else {
+            try child.kill(io, .window_change);
+        }
         try testing.expectEqual(@as(?conduit.Term, null), try child.tryWait(io));
         const term = try child.killWait(io, .literal("5s"));
         if (is_windows) {

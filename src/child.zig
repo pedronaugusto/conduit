@@ -878,9 +878,9 @@ pub const Child = struct {
         return term;
     }
 
-    /// What `kill` sends: the three requests to end that mean the same thing on
-    /// both systems, the common POSIX signals by name, and any POSIX signal by
-    /// number. `child/contract.zig` says what each is on each system.
+    /// What `kill` sends: the three requests to end, the common POSIX signals by
+    /// name, and any POSIX signal by number. Windows has `.terminate` and `.kill`
+    /// alone. `child/contract.zig` says what each is on each system.
     pub const Signal = contract.Signal;
 
     pub const KillError = contract.KillError;
@@ -894,7 +894,10 @@ pub const Child = struct {
     ///
     /// **What it reaches.** On Windows every child is in a job object of its own,
     /// and `.kill` ends the job, so it reaches the whole tree whether or not the
-    /// child was detached.
+    /// child was detached. `.terminate` is a Ctrl-Break to a detached child's
+    /// group, and ends the job for a child without one. Every other signal is
+    /// `error.Unsupported` there and sends nothing, `.interrupt` with them: a
+    /// Ctrl-C cannot be addressed to one child.
     ///
     /// On Linux, where this process may make a cgroup below its own, every child
     /// is put in one of its own before it runs (held in its lifecycle; `cgroup.zig`
@@ -2597,22 +2600,17 @@ pub const Child = struct {
 
     fn killWindows(child: *Child, signal: Signal) KillError!void {
         const sys = child.state.sys;
-        const event: windows.DWORD = switch (signal) {
-            .interrupt => win32.ctrl_c_event,
-            .terminate => win32.ctrl_break_event,
+        switch (signal) {
+            .terminate => {},
             .kill => return child.terminateWindows(),
             // `Signal` names each of these and why Windows has nothing for it.
             else => return error.Unsupported,
-        };
-        const group = child.state.pgid orelse switch (signal) {
-            // There is no console control event that reaches a process outside a
-            // group, and no catchable Windows equivalent of `SIGTERM`. `.terminate`
-            // falls back to the uncatchable one, which is what it documents;
-            // `.interrupt` has nothing honest to fall back to.
-            .interrupt => return error.Unsupported,
-            else => return child.terminateWindows(),
-        };
-        if (sys.?.call(win32.GenerateConsoleCtrlEvent, .{ event, group }) != .FALSE) return;
+        }
+        // A console control event is addressed to a group, and there is no other
+        // catchable Windows equivalent of `SIGTERM`: without a group `.terminate`
+        // falls back to the uncatchable one, which is what it documents.
+        const group = child.state.pgid orelse return child.terminateWindows();
+        if (sys.?.call(win32.GenerateConsoleCtrlEvent, .{ win32.ctrl_break_event, group }) != .FALSE) return;
         return switch (sys.?.call(windows.GetLastError, .{})) {
             .ACCESS_DENIED => error.PermissionDenied,
             // The group is gone, which is the Windows spelling of "the child ended

@@ -1473,24 +1473,38 @@ test "a signal that is not a request to end leaves what the child started to its
 }
 
 test "a signal with no meaning on this system is refused by name" {
-    var child = try Child.spawn(gpa, io, .{
-        .argv = &script.sleep_forever,
-        .stdio = .ignore,
-    });
-    defer child.deinit(io);
-    defer reap(&child, io);
+    // Detached too: a group of the child's own is an address on Windows for
+    // `.terminate` alone, and never makes a Ctrl-C one that is received.
+    for ([_]bool{ false, true }) |detach| {
+        var child = try Child.spawn(gpa, io, .{
+            .argv = &script.sleep_forever,
+            .stdio = .ignore,
+            .detach = detach,
+        });
+        defer child.deinit(io);
+        defer reap(&child, io);
 
-    if (is_windows) {
-        inline for (.{ .hangup, .quit, .user1, .user2, .stop, .@"continue", .window_change }) |signal| {
-            try testing.expectError(error.Unsupported, child.kill(io, signal));
+        if (is_windows) {
+            inline for (.{ .interrupt, .hangup, .quit, .user1, .user2, .stop, .@"continue", .window_change }) |signal| {
+                try testing.expectError(error.Unsupported, child.kill(io, signal));
+            }
+            try testing.expectError(error.Unsupported, child.kill(io, .{ .posix = .TERM }));
+        } else {
+            try testing.expectError(error.Unsupported, child.kill(io, .{ .posix = @fromBackingInt(@intCast(0)) }));
+            try testing.expectError(error.Unsupported, child.kill(io, .{ .posix = @fromBackingInt(@intCast(200)) }));
         }
-        try testing.expectError(error.Unsupported, child.kill(io, .{ .posix = .TERM }));
-    } else {
-        try testing.expectError(error.Unsupported, child.kill(io, .{ .posix = @fromBackingInt(@intCast(0)) }));
-        try testing.expectError(error.Unsupported, child.kill(io, .{ .posix = @fromBackingInt(@intCast(200)) }));
+        // Refused before anything was sent: the child is still running.
+        try testing.expectEqual(@as(?Child.Term, null), try child.tryWait(io));
     }
-    // Refused before anything was sent: the child is still running.
-    try testing.expectEqual(@as(?Child.Term, null), try child.tryWait(io));
+}
+
+test "whether this system has a named signal is known at compile time" {
+    inline for (.{ .terminate, .kill }) |signal| {
+        try testing.expect(comptime Child.Signal.valid(signal));
+    }
+    inline for (.{ .interrupt, .hangup, .quit, .user1, .user2, .stop, .@"continue", .window_change }) |signal| {
+        try testing.expectEqual(!is_windows, comptime Child.Signal.valid(signal));
+    }
 }
 
 /// Waits for `pid` to be stopped, or to be running again, by the state the
