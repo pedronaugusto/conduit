@@ -214,6 +214,21 @@ test "a writer that fails is not written again, and is reported once the child h
     try testing.expectEqualSlices(u8, input[0..100], out.buffered());
 }
 
+test "a writer with room for exactly what the child wrote has not failed" {
+    var held: ["the key: EOF".len]u8 = undefined;
+    var out = std.Io.Writer.fixed(&held);
+    var err = std.Io.Writer.Discarding.init(&.{});
+    var child = try spawn("end");
+    defer child.deinit(io);
+    // The writer is full when the stream's end is still to be read, and
+    // nothing says so but `max_bytes`, which is far larger.
+    const ended = try child.exchangeInto(io, "the key: ", .{ .stdout = &out, .stderr = &err.writer }, .{ .timeout = within_budget });
+    try testing.expect(Child.succeeded(ended.term));
+    try testing.expect(!ended.stdout_truncated);
+    try testing.expect(!ended.stdout_held);
+    try testing.expectEqualStrings("the key: EOF", out.buffered());
+}
+
 test "a taken stream is the taker's: deinit closes what was not taken, each once" {
     var child = try Child.spawn(gpa, io, .{
         .argv = &.{ test_options.input_fixture, "end" },

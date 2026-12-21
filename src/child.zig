@@ -1627,6 +1627,8 @@ pub const Child = struct {
     /// storage that is wiped when let go keeps a secret the child prints out
     /// of any other memory. Each writer takes at most `max_bytes`, and is
     /// flushed once the child has ended and its stream is drained. A writer
+    /// with room for exactly what the child wrote took all of it; one with
+    /// none left for a byte that came has failed. A writer
     /// that fails is not written again; its stream is read to the end
     /// regardless, so the child is never left blocked on a full pipe, and
     /// `error.WriteFailed` is returned once it has ended.
@@ -1846,14 +1848,16 @@ pub const Child = struct {
     const output_wait_slice_ms: u32 = 10;
 
     /// Where one read of a stream lands: in its writer's buffer, in a buffer
-    /// of the reader's copied to a writer that has none, or nowhere, past
-    /// `max_bytes` or once the writer has failed.
-    const Landing = enum { direct, copied, dropped };
+    /// of the reader's copied to a writer that has none, nowhere, past
+    /// `max_bytes` or once the writer has failed, or refused by a writer that
+    /// had no room for more, which is its failure only once there is more.
+    const Landing = enum { direct, copied, dropped, refused };
 
     /// Where the next read of a stream lands, and what it reads into: the
     /// writer's own buffer, so what the child writes is never copied on its
     /// way, or `spare`, copied to a writer with none and dropped past
-    /// `max_bytes`.
+    /// `max_bytes`. A writer that gives no room has not failed yet: the read
+    /// may find the stream's end, and then it took all there was.
     fn prepare(into: *Collector, max_bytes: aegis.units.Bytes(usize), spare: []u8) struct { Landing, []u8 } {
         // What the cap leaves once the kept bytes are taken from it: none past it.
         const none: aegis.units.Bytes(usize) = .fromRaw(0);
@@ -1868,8 +1872,7 @@ pub const Child = struct {
             if (into.sink.writableSliceGreedy(1)) |slice| {
                 buffer = slice;
             } else |_| {
-                into.failure = .write_failed;
-                landing = .dropped;
+                landing = .refused;
             }
         }
         if (landing != .dropped and room.compare(.fromRaw(buffer.len)) == .lt) buffer = buffer[0..room.raw()];
@@ -1891,6 +1894,11 @@ pub const Child = struct {
                 // Past the cap, or the writer failed; either way reading goes
                 // on until the child exits, or it can fill this pipe and make
                 // the wait deadlock.
+                into.truncated = true;
+                return;
+            },
+            .refused => {
+                into.failure = .write_failed;
                 into.truncated = true;
                 return;
             },

@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Child.exchangeInto` succeeds for a writer with room for exactly what the child wrote, such as a `std.Io.Writer.fixed` over a buffer of the output's length: `error.WriteFailed` is for a byte that came and had no room. It was returned as soon as the writer was full, before the stream's end had been read.
+
 ## [0.11.3] - 2026-12-20
 
 ### Changed
