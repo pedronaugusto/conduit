@@ -270,6 +270,73 @@ test "a child whose stream cannot be read is ended, and the other stream read to
     try testing.expect(prompt.remainingMs(io) > 0);
 }
 
+/// A writer slower than any child: each drain of its buffer takes a
+/// millisecond, in which a pipe is filled again.
+const Slow = struct {
+    writer: std.Io.Writer,
+
+    fn init(buffer: []u8) Slow {
+        return .{ .writer = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch return error.WriteFailed;
+        w.end = 0;
+        return std.Io.Writer.countSplat(data, splat);
+    }
+};
+
+test "the drain starts at the child's end, beside a stream that is never empty" {
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ test_options.input_fixture, "exit" },
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .ignore, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    defer @import("../testing/support.zig").reap(&child, io);
+    // Something the child started, which holds its output and writes on.
+    var writer = try Child.spawn(gpa, io, .{
+        .argv = &.{ test_options.input_fixture, "flood" },
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .ignore } },
+    });
+    defer writer.deinit(io);
+    defer @import("../testing/support.zig").reap(&writer, io);
+    child.state.stdout = writer.state.stdout;
+    writer.state.stdout = null;
+    var buffer: [4096]u8 = undefined;
+    var out: Slow = .init(&buffer);
+    var err = std.Io.Writer.Discarding.init(&.{});
+    const ended = try child.exchangeInto(io, "", .{ .stdout = &out.writer, .stderr = &err.writer }, .{
+        .timeout = within_budget,
+        .drain = .literal("50ms"),
+        .max_bytes = .fromRaw(std.math.maxInt(usize)),
+    });
+    try testing.expect(Child.succeeded(ended.term));
+    try testing.expect(!ended.timed_out);
+    try testing.expect(ended.stdout_held);
+}
+
+test "what a child wrote before it ended is read with no drain at all" {
+    const input = try bulk();
+    defer gpa.free(input);
+    // Less than any pipe holds, so the child can end while most of it is
+    // still to be read by the slow writer.
+    const said = input[0..12 * 1024];
+    var buffer: [1024]u8 = undefined;
+    var out: Slow = .init(&buffer);
+    var err = std.Io.Writer.Discarding.init(&.{});
+    var child = try spawn("end");
+    defer child.deinit(io);
+    const ended = try child.exchangeInto(io, said, .{ .stdout = &out.writer, .stderr = &err.writer }, .{
+        .timeout = within_budget,
+        .drain = .fromRaw(0),
+    });
+    try testing.expect(Child.succeeded(ended.term));
+    try testing.expect(!ended.timed_out);
+    // Read to the stream's end, so nothing of it was left.
+    try testing.expect(!ended.stdout_held);
+    try testing.expect(!ended.stdout_truncated);
+}
+
 test "a taken stream is the taker's: deinit closes what was not taken, each once" {
     var child = try Child.spawn(gpa, io, .{
         .argv = &.{ test_options.input_fixture, "end" },

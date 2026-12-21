@@ -34,6 +34,9 @@ pub const Options = struct {
     quota: u32 = 64 * 1024,
 };
 
+/// The quota of a pseudo console's output, the largest pipe conduit makes.
+pub const console_quota: u32 = 256 * 1024;
+
 pub const Error = error{SystemResources} || std.Io.UnexpectedError;
 
 /// The two ends, server first; both the caller's to close.

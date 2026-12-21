@@ -1740,6 +1740,11 @@ pub const Child = struct {
         sink: *std.Io.Writer,
         /// What the writer has been given, which `max_bytes` bounds.
         kept: usize,
+        /// What has been read of the stream, kept or not.
+        read: usize,
+        /// How much of the stream is read however short the drain is: what it
+        /// may have held as the child ended, and its end. No bound until then.
+        owed: usize,
         truncated: bool,
         failure: Failure,
         /// The stream has ended, failed, or was never this process's to read.
@@ -1751,6 +1756,8 @@ pub const Child = struct {
             return .{
                 .sink = sink,
                 .kept = 0,
+                .read = 0,
+                .owed = std.math.maxInt(usize),
                 .truncated = false,
                 .failure = .none,
                 .done = false,
@@ -1759,6 +1766,17 @@ pub const Child = struct {
 
         fn readFailed(collector: *const Collector) bool {
             return collector.failure == .read_failed;
+        }
+
+        /// The child has ended, and all it wrote is in the stream by now: at
+        /// most what the stream holds, whoever else writes to it.
+        fn childEnded(collector: *Collector) void {
+            collector.owed = collector.read +| streamHolds() +| 1;
+        }
+
+        /// Nothing the child wrote is still to be read, so the drain may end.
+        fn settled(collector: *const Collector) bool {
+            return collector.done or collector.read >= collector.owed;
         }
 
         /// How a run that ended with `term` ended, its writers flushed: or
@@ -1779,8 +1797,20 @@ pub const Child = struct {
         }
     };
 
-    /// What one round of `outputPolled` waits on: each stream still open, and
-    /// the child's exit while it is still to come. `which` says what each
+    /// The most a stream collected here holds unread: sixteen pages for a
+    /// Linux pipe, 64 KiB for one of Darwin's or the BSDs', and on Windows the
+    /// quota of a pseudo console's output, which is above a child's pipe's. A
+    /// terminal elsewhere holds less.
+    fn streamHolds() usize {
+        return switch (builtin.target.os.tag) {
+            .linux => 16 * std.heap.pageSize(),
+            .windows => win32.pipe.console_quota,
+            else => 64 * 1024,
+        };
+    }
+
+    /// What one round of `outputPolled` waits on: the child's exit while it
+    /// is still to come, and each stream still open. `which` says what each
     /// member is, 0 and 1 for the streams and `exit` for the exit.
     const PollSet = struct {
         members: [3]reactor.Waitable,
@@ -1793,9 +1823,11 @@ pub const Child = struct {
         /// descriptor, readable, and on Windows its read outstanding, started
         /// here when none is (`Reads`). A POSIX stream whose descriptor is not
         /// one is not something that is waited on: it is read here, directly,
-        /// so that the read says what is wrong. The stream `first` names leads
-        /// the set, which is how a wait that reports the lowest ready member
-        /// still serves both streams in turn.
+        /// so that the read says what is wrong. The wait reports the lowest
+        /// ready member, so the exit leads the set: it is reported once,
+        /// however fast something else fills a stream. The stream `first`
+        /// names comes before the other, which serves both in turn. `past`
+        /// the drain, only a stream the child may have left bytes in is read.
         fn init(
             io: std.Io,
             streams: [2]?std.Io.File,
@@ -1804,11 +1836,13 @@ pub const Child = struct {
             max_bytes: aegis.units.Bytes(usize),
             first: u1,
             ending: ?reactor.Waitable,
+            past: bool,
         ) std.Io.Cancelable!PollSet {
             var set: PollSet = .{ .members = undefined, .which = undefined, .count = 0 };
+            if (ending) |exit_member| set.add(exit_member, exit);
             for (0..2) |turn| {
                 const i = turn ^ first;
-                if (collectors[i].done) continue;
+                if (collectors[i].done or (past and collectors[i].settled())) continue;
                 if (is_windows) {
                     if (reads.start(i, streams[i].?, max_bytes, collectors[i])) |call| set.add(.{ .overlapped = call }, @intCast(i));
                     continue;
@@ -1819,7 +1853,6 @@ pub const Child = struct {
                 }
                 set.add(.{ .readable = streams[i].?.handle }, @intCast(i));
             }
-            if (ending) |exit_member| set.add(exit_member, exit);
             return set;
         }
 
@@ -1884,7 +1917,8 @@ pub const Child = struct {
 
         /// One look at the child between reads, `ended` once its end may be
         /// there to reap. True once the run is over: the child has been
-        /// reaped, and its streams are finished or the drain is.
+        /// reaped, and its streams are finished, or the drain is and what the
+        /// child left in them has been read, or `until` has come.
         fn over(run: *Run, io: std.Io, ended: bool) CollectError!bool {
             try std.Io.checkCancel(io);
             // Through the reap claim: a task holding it (a `Reaper`, or a
@@ -1892,8 +1926,18 @@ pub const Child = struct {
             if (run.term == null and ended) run.term = try run.child.tryWait(io);
             if (run.term == null) try run.endWhenDue(io);
             if (run.term == null) return false;
-            if (run.drain == null) run.drain = drainDeadline(io, run.options, run.until);
-            return (run.collectors[0].done and run.collectors[1].done) or run.drain.?.remainingMs(io) == 0;
+            if (run.drain == null) {
+                run.drain = drainDeadline(io, run.options, run.until);
+                for (run.collectors) |collector| collector.childEnded();
+            }
+            if (run.collectors[0].done and run.collectors[1].done) return true;
+            if (run.until) |at| if (at.remainingMs(io) == 0) return true;
+            return run.past(io) and run.collectors[0].settled() and run.collectors[1].settled();
+        }
+
+        /// Whether the child has ended and the drain after it is over.
+        fn past(run: *const Run, io: std.Io) bool {
+            return if (run.drain) |at| at.remainingMs(io) == 0 else false;
         }
 
         /// Asks a child whose time is up to end, and makes it once the grace
@@ -1982,6 +2026,7 @@ pub const Child = struct {
     /// `prepare` said they land.
     fn land(into: *Collector, landing: Landing, buffer: []u8, n: usize) void {
         if (n == 0) return;
+        into.read +|= n;
         switch (landing) {
             .direct => into.sink.advance(n),
             .copied => into.sink.writeAll(buffer[0..n]) catch {
@@ -2137,7 +2182,8 @@ pub const Child = struct {
     /// while the other is being read is never blocked; a timeout is a bound on
     /// the wait and not on a read that may never return; after the child ends
     /// the streams are drained for `drain` and no longer, because whatever
-    /// still holds them open is not the child.
+    /// still holds them open is not the child. What the child itself left in
+    /// them is read whatever `drain` is, and is no more than they hold.
     ///
     /// `exit` is the child's end as a wait member (the watch on it, or on
     /// Windows its process): null once its term is `published`, and, with no
@@ -2175,7 +2221,8 @@ pub const Child = struct {
         var first: u1 = 0;
         var lag_ms: u32 = 1;
         while (!try run.over(io, ended)) {
-            var set = try PollSet.init(io, streams, collectors, &reads, options.max_bytes, first, if (run.term == null and !ended) exit.? else null);
+            const past = run.past(io);
+            var set = try PollSet.init(io, streams, collectors, &reads, options.max_bytes, first, if (run.term == null and !ended) exit.? else null, past);
             const members = set.members[0..set.count];
             // A stream just found to be unreadable: the child is made to end
             // before its end is waited for.
@@ -2195,7 +2242,9 @@ pub const Child = struct {
                 lag_ms = @min(lag_ms * 2, output_wait_slice_ms);
             }
             const ready = reactor.waitAny(io, members, if (limit) |at| at.toTimeout() else .none) catch |failure| switch (failure) {
-                error.Timeout => continue,
+                // Past the drain the wait is a look, and a stream with
+                // nothing to read then has nothing of the child's.
+                error.Timeout => if (past) break else continue,
                 error.Canceled => return error.Canceled,
                 // A wait that cannot be made is a stream that cannot be read.
                 error.Unsupported, error.Unexpected => return error.ReadFailed,
@@ -2263,8 +2312,9 @@ pub const Child = struct {
                 try run.waitForEnd(io);
                 continue;
             }
+            const past = run.past(io);
             for (streams, collectors, 0..) |stream, collector, i| {
-                if (collector.done or armed[i]) continue;
+                if (collector.done or armed[i] or (past and collector.settled())) continue;
                 landings[i], buffers[i][0] = prepare(collector, options.max_bytes, &spares[i]);
                 batch.addAt(@intCast(i), .{ .file_read_streaming = .{ .file = stream.?, .data = &buffers[i] } });
                 armed[i] = true;
@@ -2275,7 +2325,7 @@ pub const Child = struct {
                 run.drain;
             lag_ms = @min(lag_ms * 2, output_wait_slice_ms);
             batch.awaitConcurrent(io, if (limit) |at| at.toTimeout() else .none) catch |failure| switch (failure) {
-                error.Timeout => continue,
+                error.Timeout => if (past) break else continue,
                 error.Canceled => return error.Canceled,
                 // A route whose `Io` cannot wait on two reads at once cannot
                 // read these streams.

@@ -790,7 +790,9 @@ pub const OutputOptions = struct {
     /// for end of file would wait for the grandchild, which is not what a call
     /// with a timeout on it means. So the drain is bounded too, and a stream
     /// that has not finished is reported as held (`Ended.stdout_held`), what
-    /// was read of it kept: nothing was dropped, and it is not truncated.
+    /// was read of it kept: nothing was dropped, and it is not truncated. It
+    /// starts at the child's end, however fast the grandchild writes; what the
+    /// child had written by then is read even when it is zero.
     drain: Duration = .literal("1s"),
 };
 

@@ -695,7 +695,7 @@ pub const Pty = struct {
     /// repaint of a large window — and a console host blocked on a full pipe
     /// blocks `ResizePseudoConsole` and `ClosePseudoConsole` with it. This is
     /// enough for a repaint of a window far larger than anyone runs.
-    const pipe_bytes: windows.DWORD = 256 * 1024;
+    const pipe_bytes: windows.DWORD = win32.pipe.console_quota;
 
     fn openWindows(gpa: std.mem.Allocator, sys: door.System, options: OpenOptions) OpenError!Pty {
         const remembered = try gpa.create(Geometry);

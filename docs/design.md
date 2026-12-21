@@ -277,7 +277,7 @@ walk and signal delivery, and the final reap and Windows handle closure. A
 wait observes the exit without holding that claim, so it can still be stopped;
 once reaped, its process or group id is never used for signalling again.
 Darwin waits retain exit notes on the fork watcher registered before the child runs, avoiding a sleeping retry when a later registration would be refused.
-Output collection borrows that watcher too, waited on beside the two streams from the calling task on every system: on Windows each stream's read is an overlapped call waited on beside the process, so `output` starts no task on any `std.Io`.
+Output collection borrows that watcher too, waited on beside the two streams, and reported ahead of them, from the calling task on every system. So a stream that something the child left running never lets go empty does not hide the child's end, which is when the drain starts; what the child itself left in a stream is at most what a pipe holds, and is read whatever the drain is. On Windows each stream's read is an overlapped call waited on beside the process, so `output` starts no task on any `std.Io`.
 
 ## Expect: literal patterns, or the caller's matcher
 

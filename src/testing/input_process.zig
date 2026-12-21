@@ -1,8 +1,9 @@
 //! A native input reader, a child that stays alive without reading, one
 //! that says its number into each descriptor it was given above the
 //! standard three, one that answers over the channel its parent named, one
-//! that held some memory and stays until its input ends, or one that says
-//! its input on its standard error once the input has ended.
+//! that held some memory and stays until its input ends, one that says its
+//! input on its standard error once the input has ended, or one that never
+//! stops writing.
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = std.os.windows;
@@ -19,6 +20,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "inherited")) return inherited(try std.fmt.parseInt(usize, args[2], 10));
     if (std.mem.eql(u8, args[1], "hold")) return hold(init.io, try std.fmt.parseInt(usize, args[2], 10));
     if (std.mem.eql(u8, args[1], "said")) return said(init.io);
+    if (std.mem.eql(u8, args[1], "flood")) return flood(init.io);
     const input = std.Io.File.stdin();
     const output = std.Io.File.stdout();
     var buffer: [4096]u8 = undefined;
@@ -60,6 +62,15 @@ fn said(io: std.Io) !void {
         };
     }
     try std.Io.File.stderr().writeStreamingAll(io, buffer[0..got]);
+}
+
+/// Writes for as long as anything reads, filling the pipe each time.
+fn flood(io: std.Io) !void {
+    const block: [64 * 1024]u8 = @splat('x');
+    while (true) std.Io.File.stdout().writeStreamingAll(io, &block) catch |err| switch (err) {
+        error.BrokenPipe => return,
+        else => return err,
+    };
 }
 
 /// Touches every page of `mib` MiB, gives them back, says `held`, and stays
