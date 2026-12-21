@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `Child.output` reads both streams through the grace of a child whose timeout has passed, and until it has ended: a child that writes more than a pipe holds as it cleans up finishes, and what it wrote is kept. It was read from again only once the child had ended, so such a child blocked, was killed at the grace's end and lost the rest.
+- `Output.timedOut` and `Child.Ended.timed_out` are true only for a child that was still running when its time ran out, never for one that had ended by then and was reaped with its own status.
+- `Child.output` and `Child.exchange` read the other stream to its end once one cannot be read, and return `error.ReadFailed` then: they looped without waiting, and without reading it, until `drain` had passed.
 - `Child.exchangeInto` succeeds for a writer with room for exactly what the child wrote, such as a `std.Io.Writer.fixed` over a buffer of the output's length: `error.WriteFailed` is for a byte that came and had no room. It was returned as soon as the writer was full, before the stream's end had been read.
 
 ## [0.11.3] - 2026-12-20

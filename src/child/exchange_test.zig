@@ -229,6 +229,47 @@ test "a writer with room for exactly what the child wrote has not failed" {
     try testing.expectEqualStrings("the key: EOF", out.buffered());
 }
 
+test "output reads a child through its grace, so one that writes as it cleans up finishes" {
+    // The request a program catches is a signal; on Windows it needs a console.
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    // Asked to stop, it writes more than a pipe holds and ends well: read, it
+    // is done in a moment; unread, it blocks until the grace is over.
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "trap 'dd if=/dev/zero bs=1000 count=300 2>/dev/null; exit 0' TERM; echo ready; while :; do sleep 0.05; done" },
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    defer @import("../testing/support.zig").reap(&child, io);
+    // The trap is set once it has said so.
+    var ready: ["ready\n".len]u8 = undefined;
+    var got: usize = 0;
+    while (got < ready.len) got += try child.stdoutFile().?.readStreaming(io, &.{ready[got..]});
+    try testing.expectEqualStrings("ready\n", &ready);
+
+    var result = try child.output(gpa, io, .{ .timeout = Deadline.within(.fromMilliseconds(1)), .grace = .fromRaw(budget_ms * std.time.ns_per_ms) });
+    defer result.deinit();
+    try testing.expect(result.timedOut());
+    try testing.expectEqual(Child.Term{ .exited = 0 }, result.term());
+    try testing.expectEqual(300_000, result.stdout().len);
+}
+
+test "a child whose stream cannot be read is ended, and the other stream read to its end, not to the drain's" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const support = @import("../testing/support.zig");
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ test_options.input_fixture, "stall" },
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .pipe } },
+    });
+    defer child.deinit(io);
+    defer support.reap(&child, io);
+    support.unreadableStdout(&child, io);
+    defer support.dropUnreadableStdout(&child);
+    // Standard error ends with the child, long before a drain of a minute.
+    const prompt: Deadline = .in(io, budget);
+    try testing.expectError(error.ReadFailed, child.output(gpa, io, .{ .drain = .literal("60s") }));
+    try testing.expect(prompt.remainingMs(io) > 0);
+}
+
 test "a taken stream is the taker's: deinit closes what was not taken, each once" {
     var child = try Child.spawn(gpa, io, .{
         .argv = &.{ test_options.input_fixture, "end" },

@@ -1186,14 +1186,8 @@ pub const Child = struct {
         // A child that has already ended is reaped rather than signalled.
         if (try child.tryWait(io)) |term| return term;
 
-        if (!grace.eql(.fromRaw(0))) {
-            const asked = if (child.kill(io, .terminate)) true else |err| switch (err) {
-                // The walk could not hold the tree; the child itself was asked.
-                error.OutOfMemory => true,
-                // Refused: the `.kill` below goes now, and reports its own.
-                error.PermissionDenied, error.Unsupported, error.Unexpected => false,
-            };
-            if (asked) if (try child.waitWithin(io, .after(io, grace))) |term| return term;
+        if (!grace.eql(.fromRaw(0)) and child.askToEnd(io)) {
+            if (try child.waitWithin(io, .after(io, grace))) |term| return term;
         }
 
         // A walk too large to hold still killed the child itself, so it is
@@ -1206,6 +1200,18 @@ pub const Child = struct {
             else => return err,
         };
         return child.wait(io);
+    }
+
+    /// Sends the `.terminate` a grace follows, and says whether the child was
+    /// asked. One the system refused has no grace to give: the `.kill` goes
+    /// at once, and reports its own refusal.
+    fn askToEnd(child: *Child, io: std.Io) bool {
+        child.kill(io, .terminate) catch |err| return switch (err) {
+            // The walk could not hold the tree; the child itself was asked.
+            error.OutOfMemory => true,
+            error.PermissionDenied, error.Unsupported, error.Unexpected => false,
+        };
+        return true;
     }
 
     pub const WaitTreeError = contract.WaitTreeError;
@@ -1842,6 +1848,99 @@ pub const Child = struct {
         return first.min(b orelse return first);
     }
 
+    /// How far a run whose streams are being collected has come: the child's
+    /// end, and the drain after it. A child out of time is ended as `killWait`
+    /// ends one, asked, given the grace and then made to, but the streams are
+    /// read throughout: one that writes as it cleans up, or as it dies, is
+    /// never blocked on a pipe nobody reads.
+    const Run = struct {
+        child: *Child,
+        options: OutputOptions,
+        until: ?Deadline,
+        collectors: [2]*Collector,
+        /// How the child ended, once it has been reaped.
+        term: ?Term,
+        /// When reading stops, once the child has ended.
+        drain: ?Deadline = null,
+        /// When the child is next asked or made to end; null once it has been
+        /// made to, or never.
+        due: ?Deadline,
+        stage: enum { running, asked, forced } = .running,
+        timed_out: bool = false,
+        /// The walk could not hold the tree of the child made to end, which
+        /// is told once the child itself has been reaped (`killWait`).
+        walk_failed: bool = false,
+
+        fn init(child: *Child, io: std.Io, options: OutputOptions, until: ?Deadline, collectors: [2]*Collector, published: ?Term) Run {
+            return .{
+                .child = child,
+                .options = options,
+                .until = until,
+                .collectors = collectors,
+                .term = published,
+                .due = runDeadline(io, options, until),
+            };
+        }
+
+        /// One look at the child between reads, `ended` once its end may be
+        /// there to reap. True once the run is over: the child has been
+        /// reaped, and its streams are finished or the drain is.
+        fn over(run: *Run, io: std.Io, ended: bool) CollectError!bool {
+            try std.Io.checkCancel(io);
+            // Through the reap claim: a task holding it (a `Reaper`, or a
+            // `HeldReap`) reaps, and this reads what it publishes.
+            if (run.term == null and ended) run.term = try run.child.tryWait(io);
+            if (run.term == null) try run.endWhenDue(io);
+            if (run.term == null) return false;
+            if (run.drain == null) run.drain = drainDeadline(io, run.options, run.until);
+            return (run.collectors[0].done and run.collectors[1].done) or run.drain.?.remainingMs(io) == 0;
+        }
+
+        /// Asks a child whose time is up to end, and makes it once the grace
+        /// is up too. One whose stream cannot be read may fill that pipe and
+        /// block on it, so it is made to at once.
+        fn endWhenDue(run: *Run, io: std.Io) CollectError!void {
+            if (run.stage == .forced) return;
+            const broken = run.unreadable();
+            if (!broken and (run.due orelse return).remainingMs(io) != 0) return;
+            // A child that has already ended is reaped rather than signalled,
+            // and its time did not run out.
+            if (try run.child.tryWait(io)) |term| {
+                run.term = term;
+                return;
+            }
+            if (!broken) run.timed_out = true;
+            const grace = run.options.grace;
+            if (!broken and run.stage == .running and !grace.eql(.fromRaw(0)) and run.child.askToEnd(io)) {
+                run.stage = .asked;
+                run.due = .after(io, grace);
+                return;
+            }
+            run.stage = .forced;
+            run.due = null;
+            run.child.kill(io, .kill) catch |err| switch (err) {
+                error.OutOfMemory => run.walk_failed = true,
+                error.PermissionDenied, error.Unsupported, error.Unexpected => |e| return e,
+            };
+        }
+
+        fn unreadable(run: *const Run) bool {
+            return run.collectors[0].readFailed() or run.collectors[1].readFailed();
+        }
+
+        /// The streams are finished, so it is only the child's end that is
+        /// waited for, until it is next due to be told.
+        fn waitForEnd(run: *Run, io: std.Io) CollectError!void {
+            if (try run.child.waitWithin(io, run.due orelse .never)) |term| run.term = term;
+        }
+
+        /// What the run comes to, once it is over.
+        fn result(run: *Run) CollectError!Ended {
+            if (run.walk_failed) return error.OutOfMemory;
+            return Collector.ended(run.collectors[0], run.collectors[1], run.term.?, run.timed_out);
+        }
+    };
+
     /// The longest a run reading its streams itself leaves a child that has ended and cannot yet be reaped
     /// before it asks again. The wait for the child is on its process handle,
     /// not on this interval.
@@ -2071,52 +2170,27 @@ pub const Child = struct {
         // Runs first: no call is outstanding into a buffer that goes.
         defer reads.stop();
 
-        var timed_out = false;
-        const deadline = runDeadline(io, options, until);
-        var term = published;
-        var drain: ?Deadline = if (published != null) drainDeadline(io, options, until) else null;
+        var run: Run = .init(child, io, options, until, collectors, published);
         var ended = exit == null and published == null;
         var first: u1 = 0;
         var lag_ms: u32 = 1;
-        while (true) {
-            try std.Io.checkCancel(io);
-            if (term == null) {
-                // A reader that cannot continue leaves a pipe the child may fill
-                // and block on: end the child now and report the failure once
-                // the other stream is drained.
-                if (out.readFailed() or err.readFailed()) {
-                    term = try child.killWait(io, .fromRaw(0));
-                } else if (deadline != null and deadline.?.remainingMs(io) == 0) {
-                    timed_out = true;
-                    term = try child.killWait(io, options.grace);
-                } else if (ended) {
-                    // Through the reap claim: a task holding it (a `Reaper`,
-                    // or a `HeldReap`) reaps, and this reads what it publishes.
-                    term = try child.tryWait(io);
-                }
-                if (term != null) drain = drainDeadline(io, options, until);
-            }
-            if (term != null and ((out.done and err.done) or drain.?.remainingMs(io) == 0)) break;
-
-            var set = try PollSet.init(io, streams, collectors, &reads, options.max_bytes, first, if (term == null and !ended) exit.? else null);
+        while (!try run.over(io, ended)) {
+            var set = try PollSet.init(io, streams, collectors, &reads, options.max_bytes, first, if (run.term == null and !ended) exit.? else null);
             const members = set.members[0..set.count];
-            // A stream read directly, above, may be the one that failed.
-            if (out.readFailed() or err.readFailed()) continue;
-            // The wait ends with the run, or with the drain once the child has.
-            var limit = if (term == null) deadline else drain;
+            // A stream just found to be unreadable: the child is made to end
+            // before its end is waited for.
+            if (run.term == null and run.stage != .forced and run.unreadable()) continue;
             if (members.len == 0) {
-                // The streams are finished and the child has been told to end;
-                // it is only its own exit that is waited for now.
-                if (try child.waitWithin(io, limit orelse .never)) |finished| {
-                    term = finished;
-                    drain = drainDeadline(io, options, until);
-                }
+                try run.waitForEnd(io);
                 continue;
             }
+            // The wait ends when the child is next to be told, or with the
+            // drain once it has ended.
+            var limit = if (run.term == null) run.due else run.drain;
             // The child has ended and is a moment from being waitable, or
             // another task holds its reap: the reap is asked for again soon,
             // while the streams go on being read.
-            if (ended and term == null) {
+            if (ended and run.term == null) {
                 limit = earlier(limit, Deadline.in(io, aegis.units.Duration(.millisecond, u32).fromRaw(lag_ms).toIoDuration()));
                 lag_ms = @min(lag_ms * 2, output_wait_slice_ms);
             }
@@ -2143,7 +2217,7 @@ pub const Child = struct {
         // The writers are flushed next, and on Windows a read may still be
         // outstanding into one of their buffers.
         reads.stop();
-        return Collector.ended(&out, &err, term.?, timed_out);
+        return run.result();
     }
 
     /// `output` for a child the simulated route started (`conduit.testing`):
@@ -2182,31 +2256,11 @@ pub const Child = struct {
         var buffers: [2][1][]u8 = undefined;
         var armed: [2]bool = @splat(false);
 
-        var timed_out = false;
-        const deadline = runDeadline(io, options, until);
-        var term = published;
-        var drain: ?Deadline = if (published != null) drainDeadline(io, options, until) else null;
+        var run: Run = .init(child, io, options, until, collectors, published);
         var lag_ms: u32 = 1;
-        while (true) {
-            try std.Io.checkCancel(io);
-            if (term == null) {
-                if (out.readFailed() or err.readFailed()) {
-                    term = try child.killWait(io, .fromRaw(0));
-                } else if (deadline != null and deadline.?.remainingMs(io) == 0) {
-                    timed_out = true;
-                    term = try child.killWait(io, options.grace);
-                } else {
-                    term = try child.tryWait(io);
-                }
-                if (term != null) drain = drainDeadline(io, options, until);
-            }
-            if (term != null and ((out.done and err.done) or drain.?.remainingMs(io) == 0)) break;
+        while (!try run.over(io, true)) {
             if (out.done and err.done) {
-                // The streams are finished: only the child's end is waited for.
-                if (try child.waitWithin(io, deadline orelse .never)) |finished| {
-                    term = finished;
-                    drain = drainDeadline(io, options, until);
-                }
+                try run.waitForEnd(io);
                 continue;
             }
             for (streams, collectors, 0..) |stream, collector, i| {
@@ -2215,10 +2269,10 @@ pub const Child = struct {
                 batch.addAt(@intCast(i), .{ .file_read_streaming = .{ .file = stream.?, .data = &buffers[i] } });
                 armed[i] = true;
             }
-            const limit = if (term == null)
-                earlier(deadline, Deadline.in(io, aegis.units.Duration(.millisecond, u32).fromRaw(lag_ms).toIoDuration()))
+            const limit = if (run.term == null)
+                earlier(run.due, Deadline.in(io, aegis.units.Duration(.millisecond, u32).fromRaw(lag_ms).toIoDuration()))
             else
-                drain;
+                run.drain;
             lag_ms = @min(lag_ms * 2, output_wait_slice_ms);
             batch.awaitConcurrent(io, if (limit) |at| at.toTimeout() else .none) catch |failure| switch (failure) {
                 error.Timeout => continue,
@@ -2239,7 +2293,7 @@ pub const Child = struct {
                 lag_ms = 1;
             }
         }
-        return Collector.ended(&out, &err, term.?, timed_out);
+        return run.result();
     }
 
     //======================================================================

@@ -42,8 +42,8 @@ nothing.
 nobody drains stops there, and on Darwin a process whose terminal still holds
 output blocks *inside exit* until the master is read — so a parent that waits
 first and reads afterwards waits forever. It is any unread byte that does it,
-not a full buffer. `child.output` reads and waits at once, `Proxy` keeps
-reading, and `Expect` reads on a task from `start`.
+not a full buffer. `child.output` reads and waits at once, through the grace
+of a child whose time is up as well, `Proxy` keeps reading, and `Expect` reads on a task from `start`.
 
 **`Pty.closeSlave` is wanted at different moments.** On POSIX, right after
 `Child.spawn`: until then the terminal still has a reader in this process, so a

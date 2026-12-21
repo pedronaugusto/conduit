@@ -775,11 +775,12 @@ pub const OutputOptions = struct {
     /// dropped — the child is never blocked by a full pipe — and the matching
     /// `_truncated` flag is set.
     max_bytes: aegis.units.Bytes(usize) = .literal("10MiB"),
-    /// How long the child gets before `killWait` ends it. `.none` waits as long
-    /// as it takes.
+    /// How long the child gets before it is ended as `killWait` ends one.
+    /// `.none` waits as long as it takes.
     timeout: std.Io.Timeout = .none,
-    /// The grace `killWait` gives on a timeout, in the same sense as its own
-    /// parameter.
+    /// The grace given on a timeout, in the same sense as `killWait`'s
+    /// parameter. The streams are read through it, so what the child writes
+    /// as it cleans up is kept, and does not block it.
     grace: Duration = .literal("200ms"),
     /// How long to keep reading after the child has ended.
     ///
