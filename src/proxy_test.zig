@@ -64,11 +64,12 @@ test "input the terminal no longer takes ends the input alone, and what the chil
     var terminal = try Pty.open(gpa, io, .{});
     defer terminal.close(io);
     var child = try Child.spawn(gpa, io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 0.3; echo last-words" },
+        .argv = &.{ "/bin/sh", "-c", "read x; echo last-words" },
         .stdio = .{ .pty = &terminal },
         .detach = true,
     });
     defer child.deinit(io);
+    defer reap(&child, io);
     terminal.closeSlave(io);
 
     var tmp = testing.tmpDir(.{});
@@ -79,12 +80,26 @@ test "input the terminal no longer takes ends the input alone, and what the chil
     const input = try tmp.dir.openFile(io, "input", .{});
     defer input.close(io);
 
-    // The first write is the input's, the child saying nothing until later,
-    // and is refused as a master with no terminal end left refuses one.
+    // The first write is the input's, the child saying nothing until it is
+    // told to, and is refused as a master with no terminal end left refuses one.
     const refused = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{
         .{ .at = .{ .nth = .{ .call = .file_write_streaming, .n = 1 } }, .fault = .{ .fail = error.InputOutput } },
     } });
     defer refused.deinit();
+    // The child is told once that write has been made, however slow the
+    // machine, and beside the plan.
+    const Teller = struct {
+        fn tell(plain: std.Io, faults: *const shakedown.FaultIo, master: std.Io.File) std.Io.Cancelable!void {
+            while (faults.count(.file_write_streaming) == 0) try std.Io.sleep(plain, .fromMilliseconds(1), .awake);
+            handles.writeStreamingAll(plain, master, "now\n") catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => std.log.err("the child could not be told to speak: {t}", .{err}),
+            };
+        }
+    };
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, Teller.tell, .{ io, refused, terminal.master().write.get() });
     var input_buffer: [64]u8 = undefined;
     var output_buffer: [64]u8 = undefined;
     try run(refused.io(), .{
