@@ -108,7 +108,7 @@ pub const RunError = error{
     /// The `std.Io` implementation cannot run the other directions alongside
     /// the first.
     ConcurrencyUnavailable,
-    /// `output` could not be written.
+    /// `output` could not be written, or nobody reads it any more.
     WriteFailed,
     /// The master could not be read, for a reason other than the child
     /// leaving.
@@ -126,7 +126,8 @@ pub const RunError = error{
 /// Returns when the output direction ends: when reading the master reports
 /// end of file — which on some systems is reported as an I/O error instead
 /// and is treated the same — or when either pump fails. `input` reaching its
-/// own end of file stops the input pump and nothing else; the child's output
+/// own end of file stops the input pump and nothing else, and so does a child
+/// that ends with input still to be written to it; the child's output
 /// is still carried until its terminal closes. Nothing is written to the
 /// master in its place: a child that should see the end of its input is sent
 /// the terminal's end-of-file character by the caller. The other tasks are
@@ -202,7 +203,7 @@ fn pumpTask(
     completion: *Completion,
 ) std.Io.Cancelable!void {
     const pump_error: ?RunError = result: {
-        pump(io, from, to, buffer) catch |err| switch (err) {
+        pump(io, from, to, buffer, direction) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => break :result err,
         };
@@ -210,8 +211,9 @@ fn pumpTask(
     };
     switch (direction) {
         .none => unreachable,
-        // Input that has simply run out ends this direction and nothing else:
-        // the child may still have everything it is going to write to say.
+        // Input that has simply run out, or that the terminal takes no more
+        // of, ends this direction and nothing else: the child may still have
+        // everything it is going to write to say, or have just said it.
         .input => if (pump_error == null) return else {
             completion.input_error = pump_error;
         },
@@ -222,16 +224,20 @@ fn pumpTask(
     }
 }
 
-/// One direction. Ends at the first sign that `from` has no more to give.
-fn pump(io: std.Io, from: std.Io.File, to: std.Io.File, buffer: []u8) RunError!void {
+/// One direction. Ends at the first sign that `from` has no more to give, or,
+/// for input, that the terminal has nobody left to take it. An output nobody
+/// reads any more is one that could not be written: the child is still there.
+fn pump(io: std.Io, from: std.Io.File, to: std.Io.File, buffer: []u8, direction: Direction) RunError!void {
     while (true) {
         const n = handles.readStreaming(io, from, &.{buffer}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => if (handles.finished(err)) return else return error.ReadFailed,
         };
         handles.writeStreamingAll(io, to, buffer[0..n]) catch |err| switch (err) {
-            error.BrokenPipe => return,
             error.Canceled => return error.Canceled,
+            // A master whose child has gone refuses a write as it ends a read
+            // (`handles.finished`), with an I/O error; a Windows one is a pipe.
+            error.BrokenPipe, error.InputOutput => if (direction == .input) return else return error.WriteFailed,
             else => return error.WriteFailed,
         };
     }

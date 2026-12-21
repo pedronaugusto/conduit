@@ -6,6 +6,7 @@ const reap = @import("testing/support.zig").reap;
 const conduit = @import("conduit.zig");
 const handles = @import("handles.zig");
 const tty = @import("conduit.tty");
+const shakedown = @import("shakedown");
 const Child = conduit.Child;
 const Pty = conduit.Pty;
 const Deadline = tty.Deadline;
@@ -52,6 +53,88 @@ test "input at end of file leaves the child's output flowing" {
     var seen: [128]u8 = undefined;
     const n = try output.readPositionalAll(io, &seen, 0);
     try testing.expect(std.mem.find(u8, seen[0..n], "hello-from-child") != null);
+}
+
+test "input the terminal no longer takes ends the input alone, and what the child said is carried" {
+    if (is_windows) return error.SkipZigTest;
+
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var terminal = try Pty.open(gpa, io, .{});
+    defer terminal.close(io);
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 0.3; echo last-words" },
+        .stdio = .{ .pty = &terminal },
+        .detach = true,
+    });
+    defer child.deinit(io);
+    terminal.closeSlave(io);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const output = try tmp.dir.createFile(io, "output", .{ .read = true });
+    defer output.close(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = "never taken" });
+    const input = try tmp.dir.openFile(io, "input", .{});
+    defer input.close(io);
+
+    // The first write is the input's, the child saying nothing until later,
+    // and is refused as a master with no terminal end left refuses one.
+    const refused = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{
+        .{ .at = .{ .nth = .{ .call = .file_write_streaming, .n = 1 } }, .fault = .{ .fail = error.InputOutput } },
+    } });
+    defer refused.deinit();
+    var input_buffer: [64]u8 = undefined;
+    var output_buffer: [64]u8 = undefined;
+    try run(refused.io(), .{
+        .master = terminal.master(),
+        .input = .of(input),
+        .output = .of(output),
+        .input_buffer = &input_buffer,
+        .output_buffer = &output_buffer,
+    });
+    try testing.expectEqual(@as(usize, 1), refused.fired().len);
+    _ = try child.wait(io);
+
+    var seen: [128]u8 = undefined;
+    const n = try output.readPositionalAll(io, &seen, 0);
+    try testing.expect(std.mem.find(u8, seen[0..n], "last-words") != null);
+}
+
+test "an output nobody reads any more is one that could not be written" {
+    if (is_windows) return error.SkipZigTest;
+
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var terminal = try Pty.open(gpa, io, .{});
+    defer terminal.close(io);
+    // It says something and stays: the terminal does not end.
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "echo said; sleep 30" },
+        .stdio = .{ .pty = &terminal },
+        .detach = true,
+    });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    terminal.closeSlave(io);
+
+    const nothing = try std.Io.Dir.cwd().openFile(io, "/dev/null", .{ .mode = .read_write });
+    defer nothing.close(io);
+    const gone = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{
+        .{ .at = .{ .nth = .{ .call = .file_write_streaming, .n = 1 } }, .fault = .{ .fail = error.BrokenPipe } },
+    } });
+    defer gone.deinit();
+    var input_buffer: [64]u8 = undefined;
+    var output_buffer: [64]u8 = undefined;
+    try testing.expectError(error.WriteFailed, run(gone.io(), .{
+        .master = terminal.master(),
+        .input = .of(nothing),
+        .output = .of(nothing),
+        .input_buffer = &input_buffer,
+        .output_buffer = &output_buffer,
+    }));
 }
 
 /// `run` under a `std.Io.Group`, which accepts only `error.Canceled`.
