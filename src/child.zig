@@ -1964,7 +1964,7 @@ pub const Child = struct {
             const grace = run.options.grace;
             if (!broken and run.stage == .running and !grace.eql(.fromRaw(0)) and run.child.askToEnd(io)) {
                 run.stage = .asked;
-                run.due = .after(io, grace);
+                run.due = Deadline.after(io, grace);
                 return;
             }
             run.stage = .forced;
