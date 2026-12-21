@@ -3582,10 +3582,13 @@ test "a program at a path that is not there is an error" {
 
 test "a batch file is refused rather than handed to cmd.exe" {
     if (!is_windows) return error.SkipZigTest;
-    try testing.expectError(error.UnsupportedBatchFile, Child.spawn(gpa, io, .{
-        .argv = &.{ "C:\\conduit-no-such-script.bat", "arg" },
-        .stdio = .ignore,
-    }));
+    // A name Windows drops the end of is the same script.
+    for ([_][]const u8{ "C:\\conduit-no-such-script.bat", "C:\\conduit-no-such-script.bat ", "conduit-no-such-script.cmd." }) |script_path| {
+        try testing.expectError(error.UnsupportedBatchFile, Child.spawn(gpa, io, .{
+            .argv = &.{ script_path, "arg" },
+            .stdio = .ignore,
+        }));
+    }
 }
 
 //======================================================================

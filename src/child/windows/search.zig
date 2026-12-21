@@ -26,8 +26,31 @@ pub fn isBareProgram(program: []const u8) bool {
 /// characters becomes a second command. Refusing is the only honest answer for
 /// an API whose argument list is data; a caller who wants a script can invoke
 /// `cmd.exe /c` themselves and take responsibility for what they pass it.
+///
+/// The name asked about is the file Windows opens, not the path as written.
 pub fn isBatchFile(program: []const u8) bool {
-    return endsWithIgnoringCase(program, ".bat") or endsWithIgnoringCase(program, ".cmd");
+    const name = openedName(program);
+    return endsWithIgnoringCase(name, ".bat") or endsWithIgnoringCase(name, ".cmd");
+}
+
+/// The name of the file Windows opens for the path `program`: it drops the
+/// spaces and dots a name ends in, and works out `.` and `..`, before it looks.
+/// Empty for a path that names no file, as a drive's root.
+fn openedName(program: []const u8) []const u8 {
+    var parts = std.mem.splitBackwardsAny(u8, std.mem.trimEnd(u8, program, " "), "\\/");
+    // How many of the names still to come a `..` after them takes away.
+    var dropped: usize = 0;
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) {
+            dropped += 1;
+            continue;
+        }
+        const name = std.mem.trimEnd(u8, part, " .");
+        if (name.len == 0) continue;
+        if (dropped == 0) return name;
+        dropped -= 1;
+    }
+    return "";
 }
 
 fn endsWithIgnoringCase(haystack: []const u8, suffix: []const u8) bool {
@@ -202,6 +225,31 @@ test "every PATH entry becomes one candidate, that entry and the program with on
         }
     };
     try shakedown.check(testing.allocator, {}, Property.pathEntriesKeepTheirShape, .{});
+}
+
+test "a batch file is recognised by the name Windows opens, however the path spells it" {
+    for ([_][]const u8{
+        "go.bat ",
+        "go.cmd.",
+        "go.BAT . .",
+        "C:\\x\\go.cmd. ",
+        "C:go.bat.",
+        "C:\\x\\go.bat\\.",
+        "C:/x/go.cmd/./",
+        "C:\\x\\go.bat\\y\\..",
+        "C:\\x\\go.bat\\y\\z\\..\\.. ",
+    }) |program| try testing.expect(isBatchFile(program));
+    for ([_][]const u8{
+        "go.bat.exe",
+        "go.exe ",
+        "C:\\go.bat\\go.exe",
+        "C:\\x\\go.bat\\..",
+        "C:\\x\\go.bat\\..\\go.exe.",
+        "",
+        " . ",
+        "..",
+        "C:\\",
+    }) |program| try testing.expect(!isBatchFile(program));
 }
 
 test "batch files are recognised whatever their case" {

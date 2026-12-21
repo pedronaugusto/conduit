@@ -16,6 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Child.SpawnOptions.parent_death_signal`, and the one a contained root is given for its supervisor, holds for a child whose `credentials` change its user or group.
 - `Proxy.run` returns without error, with everything the child said in `output`, when the child ends with input still to be written to it: its terminal refusing that input ends the input alone. It was `error.WriteFailed` on a system that reports the refusal as an I/O error, and the last output could be lost with it.
 - `Proxy.run` returns `error.WriteFailed` when nobody reads `output` any more, as for any `output` that cannot be written, where it returned as if the child had closed its terminal.
+- On Windows `Child.spawn` and `findProgram` refuse a `.bat` or `.cmd` script by the file name Windows opens, whatever spaces, dots, `.` or `..` the path ends in.
 - `Child.exchangeInto` succeeds for a writer with room for exactly what the child wrote, such as a `std.Io.Writer.fixed` over a buffer of the output's length: `error.WriteFailed` is for a byte that came and had no room. It was returned as soon as the writer was full, before the stream's end had been read.
 
 ## [0.11.3] - 2026-12-20
