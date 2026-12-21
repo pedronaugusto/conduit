@@ -287,8 +287,9 @@ const Slow = struct {
 };
 
 test "the drain starts at the child's end, beside a stream that is never empty" {
+    // It ends once its input does, which is as the exchange starts.
     var child = try Child.spawn(gpa, io, .{
-        .argv = &.{ test_options.input_fixture, "exit" },
+        .argv = &.{ test_options.input_fixture, "echo" },
         .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .ignore, .stderr = .ignore } },
     });
     defer child.deinit(io);
@@ -302,6 +303,10 @@ test "the drain starts at the child's end, beside a stream that is never empty" 
     defer @import("../testing/support.zig").reap(&writer, io);
     child.state.stdout = writer.state.stdout;
     writer.state.stdout = null;
+    // It is writing before the child's end can come, so the stream is ready at
+    // every look for it.
+    var begun: [1]u8 = undefined;
+    while (try child.stdoutFile().?.readStreaming(io, &.{&begun}) == 0) {}
     var buffer: [4096]u8 = undefined;
     var out: Slow = .init(&buffer);
     var err = std.Io.Writer.Discarding.init(&.{});
