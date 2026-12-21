@@ -315,6 +315,26 @@ test "the drain starts at the child's end, beside a stream that is never empty" 
     try testing.expect(ended.stdout_held);
 }
 
+test "the deadline holds for a child that never stops writing" {
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ test_options.input_fixture, "flood" },
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    var watchdog: @import("../testing/support.zig").Watchdog = .init(@src(), budget_ms);
+    try watchdog.start(io);
+    defer watchdog.deinit(io);
+    var buffer: [4096]u8 = undefined;
+    var out: Slow = .init(&buffer);
+    var err = std.Io.Writer.Discarding.init(&.{});
+    const ended = try child.exchangeInto(io, "", .{ .stdout = &out.writer, .stderr = &err.writer }, .{
+        .timeout = Deadline.within(.fromMilliseconds(200)),
+        .max_bytes = .fromRaw(std.math.maxInt(usize)),
+    });
+    try testing.expect(ended.timed_out);
+    try testing.expect(!Child.succeeded(ended.term));
+}
+
 test "what a child wrote before it ended is read with no drain at all" {
     const input = try bulk();
     defer gpa.free(input);

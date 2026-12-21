@@ -1816,6 +1816,9 @@ pub const Child = struct {
         members: [3]reactor.Waitable,
         which: [3]u8,
         count: usize,
+        /// Windows: a read ended as it was started, so there is progress to
+        /// look past before anything is waited for.
+        landed: bool,
 
         const exit = 2;
 
@@ -1838,13 +1841,17 @@ pub const Child = struct {
             ending: ?reactor.Waitable,
             past: bool,
         ) std.Io.Cancelable!PollSet {
-            var set: PollSet = .{ .members = undefined, .which = undefined, .count = 0 };
+            var set: PollSet = .{ .members = undefined, .which = undefined, .count = 0, .landed = false };
             if (ending) |exit_member| set.add(exit_member, exit);
             for (0..2) |turn| {
                 const i = turn ^ first;
                 if (collectors[i].done or (past and collectors[i].settled())) continue;
                 if (is_windows) {
-                    if (reads.start(i, streams[i].?, max_bytes, collectors[i])) |call| set.add(.{ .overlapped = call }, @intCast(i));
+                    switch (reads.start(i, streams[i].?, max_bytes, collectors[i])) {
+                        .outstanding => |call| set.add(.{ .overlapped = call }, @intCast(i)),
+                        .landed => set.landed = true,
+                        .finished => {},
+                    }
                     continue;
                 }
                 if (streams[i].?.handle < 0) {
@@ -2096,17 +2103,27 @@ pub const Child = struct {
             for (&reads.calls) |*call| call.deinit();
         }
 
-        /// The call outstanding for stream `i`, started here when none is: or
-        /// null once the stream is finished, by its end or a failure, which
-        /// reads that end at once (bytes already in the pipe) find first.
-        fn start(reads: *Reads, i: usize, f: std.Io.File, max_bytes: aegis.units.Bytes(usize), into: *Collector) ?*const reactor.kernel.Overlapped {
+        /// What starting a stream's read came to.
+        const Started = union(enum) {
+            /// The call is outstanding, to be waited on.
+            outstanding: *const reactor.kernel.Overlapped,
+            /// It ended at once with bytes that were in the pipe, given to
+            /// the writer; the next is started a round later, so a stream
+            /// that is never empty does not hold off the child's end, its
+            /// deadline, a cancel or the other stream.
+            landed,
+            /// The stream is finished, by its end or a failure.
+            finished,
+        };
+
+        /// The call for stream `i`, started here when none is outstanding.
+        fn start(reads: *Reads, i: usize, f: std.Io.File, max_bytes: aegis.units.Bytes(usize), into: *Collector) Started {
             const call = &reads.calls[i];
-            while (!call.outstanding) {
-                reads.landings[i], reads.buffers[i] = prepare(into, max_bytes, &reads.spares[i]);
-                const at_once = call.start(beginRead, f.handle, ReadCall{ .handle = f.handle, .buffer = reads.buffers[i], .sys = reads.sys }) orelse break;
-                if (reads.finish(i, at_once, into)) return null;
-            }
-            return call;
+            if (call.outstanding) return .{ .outstanding = call };
+            reads.landings[i], reads.buffers[i] = prepare(into, max_bytes, &reads.spares[i]);
+            const at_once = call.start(beginRead, f.handle, ReadCall{ .handle = f.handle, .buffer = reads.buffers[i], .sys = reads.sys }) orelse
+                return .{ .outstanding = call };
+            return if (reads.finish(i, at_once, into)) .finished else .landed;
         }
 
         /// What the call for stream `i` ended with, given to its writer. True
@@ -2228,7 +2245,7 @@ pub const Child = struct {
             // before its end is waited for.
             if (run.term == null and run.stage != .forced and run.unreadable()) continue;
             if (members.len == 0) {
-                try run.waitForEnd(io);
+                if (!set.landed) try run.waitForEnd(io);
                 continue;
             }
             // The wait ends when the child is next to be told, or with the
@@ -2241,10 +2258,13 @@ pub const Child = struct {
                 limit = earlier(limit, Deadline.in(io, aegis.units.Duration(.millisecond, u32).fromRaw(lag_ms).toIoDuration()));
                 lag_ms = @min(lag_ms * 2, output_wait_slice_ms);
             }
-            const ready = reactor.waitAny(io, members, if (limit) |at| at.toTimeout() else .none) catch |failure| switch (failure) {
+            // A stream that gave bytes at once may have more: the others are
+            // looked at, not waited for.
+            const timeout: std.Io.Timeout = if (set.landed) Deadline.within(.zero) else if (limit) |at| at.toTimeout() else .none;
+            const ready = reactor.waitAny(io, members, timeout) catch |failure| switch (failure) {
                 // Past the drain the wait is a look, and a stream with
                 // nothing to read then has nothing of the child's.
-                error.Timeout => if (past) break else continue,
+                error.Timeout => if (past and !set.landed) break else continue,
                 error.Canceled => return error.Canceled,
                 // A wait that cannot be made is a stream that cannot be read.
                 error.Unsupported, error.Unexpected => return error.ReadFailed,

@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - `Child.output`, `Child.exchange` and `Child.exchangeInto` notice the child's end while a stream always has bytes to read, so `drain` starts at that end and bounds what follows: something the child left running that writes faster than the sink takes it held the call until its timeout, or for good without one. What the child itself had written by its end is read whatever `drain` is.
+- On Windows `Child.output`, `Child.exchange` and `Child.exchangeInto` hold to their timeout, answer a cancel and read the other stream while one stream always has bytes to read: each such read was followed by the next with nothing else looked at.
 - `Child.output` reads both streams through the grace of a child whose timeout has passed, and until it has ended: a child that writes more than a pipe holds as it cleans up finishes, and what it wrote is kept. It was read from again only once the child had ended, so such a child blocked, was killed at the grace's end and lost the rest.
 - `Output.timedOut` and `Child.Ended.timed_out` are true only for a child that was still running when its time ran out, never for one that had ended by then and was reaped with its own status.
 - `Child.output` and `Child.exchange` read the other stream to its end once one cannot be read, and return `error.ReadFailed` then: they looped without waiting, and without reading it, until `drain` had passed.
