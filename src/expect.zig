@@ -490,8 +490,7 @@ pub const Expect = struct {
         expect.pin.check(expect);
         handles.writeStreamingAll(io, expect.master.write.get(), reply) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            error.BrokenPipe => return error.BrokenPipe,
-            else => return error.WriteFailed,
+            else => return if (handles.unread(err)) error.BrokenPipe else error.WriteFailed,
         };
     }
 

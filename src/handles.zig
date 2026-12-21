@@ -43,6 +43,13 @@ pub fn finished(err: anyerror) bool {
     return err == error.EndOfStream or err == error.InputOutput;
 }
 
+/// Whether an error writing to a child means nobody is there to read it, the
+/// other half of `finished`: a pipe with no reader left says it is broken, and
+/// a pseudo-terminal master whose child is gone may say an I/O error.
+pub fn unread(err: anyerror) bool {
+    return err == error.BrokenPipe or err == error.InputOutput;
+}
+
 pub const ReadStreamingError = std.Io.File.ReadStreamingError || error{
     /// No read can make progress because every destination slice is empty.
     EmptyBuffer,

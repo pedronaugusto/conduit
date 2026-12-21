@@ -44,6 +44,27 @@ test "a canceled reading task publishes that it finished" {
     try testing.expect(expect.finished.load(.acquire) == .finished);
 }
 
+test "send says the child has gone, whichever way its terminal refuses the reply" {
+    const io = testing.io;
+    var terminal = try Pty.open(testing.allocator, io, .{});
+    defer terminal.close(io);
+    var buffer: [32]u8 = undefined;
+    var expect: Expect = .init(terminal.master(), &buffer);
+
+    const Case = struct { refusal: std.Io.File.Writer.Error, told: Expect.SendError };
+    for ([_]Case{
+        .{ .refusal = error.BrokenPipe, .told = error.BrokenPipe },
+        .{ .refusal = error.InputOutput, .told = error.BrokenPipe },
+        .{ .refusal = error.NoSpaceLeft, .told = error.WriteFailed },
+    }) |case| {
+        const refused = try FaultIo.init(testing.allocator, io, .{ .plan = &.{
+            .{ .at = .{ .nth = .{ .call = .file_write_streaming, .n = 1 } }, .fault = .{ .fail = case.refusal } },
+        } });
+        defer refused.deinit();
+        try testing.expectError(case.told, expect.send(refused.io(), "yes\n"));
+    }
+}
+
 test "start refuses to put a second reader over the buffer" {
     const io = testing.io;
     const gpa = testing.allocator;

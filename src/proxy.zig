@@ -235,10 +235,7 @@ fn pump(io: std.Io, from: std.Io.File, to: std.Io.File, buffer: []u8, direction:
         };
         handles.writeStreamingAll(io, to, buffer[0..n]) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            // A master whose child has gone refuses a write as it ends a read
-            // (`handles.finished`), with an I/O error; a Windows one is a pipe.
-            error.BrokenPipe, error.InputOutput => if (direction == .input) return else return error.WriteFailed,
-            else => return error.WriteFailed,
+            else => if (direction == .input and handles.unread(err)) return else return error.WriteFailed,
         };
     }
 }
