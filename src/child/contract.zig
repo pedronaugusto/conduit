@@ -319,7 +319,8 @@ pub const SpawnOptions = struct {
     /// `spawn`: in a program whose threads live as long as it does, as
     /// `std.Io.Threaded`'s workers do, that is the program; a thread that
     /// ends earlier takes its children with it. The setting survives
-    /// `execve` except into a set-user-ID or set-group-ID program.
+    /// `execve` except into a set-user-ID or set-group-ID program, and holds
+    /// whatever `credentials` the child is given.
     /// A contained Linux root instead watches its private supervisor with
     /// SIGKILL. Loss of the caller's socket asks that supervisor to end and
     /// reap the whole scope, independently of this option.

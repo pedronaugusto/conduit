@@ -4677,17 +4677,34 @@ test "a parent death signal is refused where the system has none" {
 
 test "a child given a parent death signal ends with the thread that started it" {
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    try expectEndsWithItsSpawner(.{});
+}
+
+test "a child given a parent death signal and another user's credentials ends with the thread that started it" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    // Only root may start a child as somebody else; CI's cgroup leg is.
+    if (std.c.getuid() != 0) return error.SkipZigTest;
+    // The kernel clears the setting at either change, so each is one of its own.
+    const nobody = 65534;
+    for ([_]Child.Credentials{ .{ .uid = nobody }, .{ .gid = nobody }, .{ .uid = nobody, .gid = nobody } }) |credentials| {
+        try expectEndsWithItsSpawner(credentials);
+    }
+}
+
+fn expectEndsWithItsSpawner(credentials: Child.Credentials) !void {
     // The parent the kernel watches is the thread that forked: a thread of
     // this test's own that spawns and ends stands in for a program that
     // crashes, since the test runner itself has to live on.
     const Spawner = struct {
         const Self = @This();
+        credentials: Child.Credentials,
         child: ?Child = null,
         failed: ?anyerror = null,
         fn run(s: *Self) void {
             s.child = Child.spawn(gpa, io, .{
                 .argv = &.{ "/bin/sh", "-c", "sleep 30" },
                 .stdio = .ignore,
+                .credentials = s.credentials,
                 .parent_death_signal = .kill,
             }) catch |err| {
                 s.failed = err;
@@ -4695,7 +4712,7 @@ test "a child given a parent death signal ends with the thread that started it" 
             };
         }
     };
-    var spawner: Spawner = .{};
+    var spawner: Spawner = .{ .credentials = credentials };
     const thread = try std.Thread.spawn(.{}, Spawner.run, .{&spawner});
     thread.join();
     if (spawner.failed) |err| return err;

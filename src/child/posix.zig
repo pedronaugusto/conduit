@@ -637,7 +637,6 @@ fn childMain(
     if (join >= 0 and !cgroup.join(sys, join)) note(sys, report, .containment);
 
     clearSignals(sys);
-    armParentDeathSignal(sys, options, report, parent);
     if (options.detach) detachChild(sys, options, report);
 
     // Before the descriptors are placed, which may write over a low one, and
@@ -676,6 +675,7 @@ fn childMain(
     if (comptime !posix_spawn.Replacement.used) report = closeAbove(sys, first_free, report);
 
     limitAndLower(sys, options, report);
+    armParentDeathSignal(sys, options, report, parent);
 
     if (exec.cwd) |dir| if (sys.call(c.chdir, .{dir}) != 0) bail(sys, report, .chdir);
 
@@ -684,14 +684,16 @@ fn childMain(
 
 /// The signal a contained child or one given `parent_death_signal` gets when
 /// this process ends. Linux only; `spawn` refuses the option anywhere else.
+/// After the credentials: the kernel clears the setting whenever a process's
+/// user or group changes.
 fn armParentDeathSignal(sys: door.System, options: SpawnOptions, report: posix.fd_t, parent: posix.pid_t) void {
     if (builtin.target.os.tag != .linux) return;
     const signal = if (options.descendants == .contain) @as(?Child.Signal, .kill) else options.parent_death_signal;
     const sig = (signal orelse return).toPosix();
     const rc = sys.call(std.os.linux.prctl, .{ @backingInt(std.os.linux.PR.SET_PDEATHSIG), @backingInt(sig), 0, 0, 0 });
     if (door.linuxErrno(rc) != .SUCCESS) bail(sys, report, .parent_death_signal);
-    // The parent may have ended between the fork and the line above,
-    // and then nothing will send it: the child is an orphan already.
+    // The parent may have ended at any point between the fork and the line
+    // above, and then nothing will send it: the child is an orphan already.
     if (sys.call(c.getppid, .{}) != parent) {
         _ = sys.call(c.kill, .{ sys.call(c.getpid, .{}), sig });
         sys.call(c._exit, .{127});
