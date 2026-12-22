@@ -235,7 +235,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     unit_step.dependOn(&b.addRunArtifact(tests).step);
     b.step("check-unit", "Compile the conduit tests without running them").dependOn(&tests.step);
     // The suite as a program of its own, for a run as another user: only root
-    // may make a cgroup on CI's Linux runner, so its cgroup leg runs
+    // may make a cgroup or a child of another user on most Linux machines, and
+    // no CI job is root, so those tests run by hand:
     // `sudo zig-out/bin/conduit-tests`.
     b.step("install-unit", "Install the test binary, to run it directly").dependOn(&b.addInstallArtifact(tests, .{}).step);
 

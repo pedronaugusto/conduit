@@ -4738,7 +4738,8 @@ test "a child given a parent death signal ends with the thread that started it" 
 
 test "a child given a parent death signal and another user's credentials ends with the thread that started it" {
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
-    // Only root may start a child as somebody else; CI's cgroup leg is.
+    // Only root may start a child as somebody else, and no CI job is root: this
+    // runs only by hand, `sudo zig-out/bin/conduit-tests` after `bay install-unit`.
     if (std.c.getuid() != 0) return error.SkipZigTest;
     // The kernel clears the setting at either change, so each is one of its own.
     const nobody = 65534;
