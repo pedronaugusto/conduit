@@ -666,11 +666,13 @@ pub const Signal = union(enum) {
     /// POSIX: `SIGTERM`. Windows: `CTRL_BREAK_EVENT` to the child's process
     /// group when it has one — and, when it does not, `TerminateProcess`,
     /// which it cannot catch. Windows offers nothing else: there is no
-    /// catchable request that reaches a process outside your console. For a
-    /// detached child that shares no console with this process this can report
-    /// success while reaching nobody: a child on a pseudoconsole, or any child
-    /// of a process that has no console itself, such as a service or a program
-    /// run by a build or test harness. `Child.killWait` goes on to `.kill`
+    /// catchable request that reaches a process outside your console. A
+    /// detached child still running that the system says the event cannot
+    /// reach is `error.Unsupported`, and nothing was sent: any child of a
+    /// process that has no console itself, such as a service, or a child on a
+    /// console other than this process's. `Child.killWait` goes on to `.kill`
+    /// at once then. For a child on a pseudoconsole the system can report
+    /// success while the event reaches nobody; `killWait` goes on to `.kill`
     /// when its grace has passed.
     ///
     /// A child that ends because of the console control event chooses its own
@@ -740,8 +742,8 @@ pub const Signal = union(enum) {
         };
     }
 
-    /// Whether this system has the signal at all; `Child.kill` refuses one it
-    /// does not with `error.Unsupported`. POSIX: every named member, and a
+    /// Whether this system has the signal at all, for some child; `Child.kill`
+    /// refuses one it does not with `error.Unsupported`. POSIX: every named member, and a
     /// number between one and the last signal the system defines. Windows:
     /// `.terminate` and `.kill`. For a signal known at compile time so is the
     /// answer: `comptime Child.Signal.valid(.interrupt)`.
@@ -764,8 +766,10 @@ pub const KillError = error{
     OutOfMemory,
     /// This process may not signal the child.
     PermissionDenied,
-    /// This system does not have the signal (`Signal.valid`), and nothing was
-    /// sent. Windows: any but `.terminate` and `.kill`. POSIX: a `.posix`
+    /// This system does not have the signal (`Signal.valid`), or has no way to
+    /// carry it to this child, and nothing was sent. Windows: any but
+    /// `.terminate` and `.kill`, and a `.terminate` for a detached child no
+    /// console of this process's reaches (`Signal.terminate`). POSIX: a `.posix`
     /// number this system does not define.
     Unsupported,
     /// The system answered in a way this package does not expect.

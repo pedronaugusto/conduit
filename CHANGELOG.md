@@ -8,7 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
-- On Windows `Child.kill` with `.interrupt` is `error.Unsupported` for a detached child too, and sends nothing: the call returned success, and no process in the child's group received the Ctrl-C, which Windows cannot limit to a group. `Child.Signal.valid(.interrupt)` is false there, an answer a program can have at compile time, and a child under `conduit.testing` refuses it as well. `.terminate` and `.kill` are as they were. Migration: ask a detached child with `.terminate`, a Ctrl-Break it can catch, or end it with `killWait`.
+- On Windows `Child.kill` with `.interrupt` is `error.Unsupported` for a detached child too, and sends nothing: the call returned success, and no process in the child's group received the Ctrl-C, which Windows cannot limit to a group. `Child.Signal.valid(.interrupt)` is false there, an answer a program can have at compile time, and a child under `conduit.testing` refuses it as well. Migration: ask a detached child with `.terminate`, a Ctrl-Break it can catch, or end it with `killWait`.
+- On Windows `Child.kill` with `.terminate` is `error.Unsupported` for a detached child that still runs and that no console of this process's reaches, such as any child of a service: the call returned success with nothing sent. `Child.killWait`, `Reaper.kill` and a run past its timeout send the `.kill` at once then, where they waited out the whole grace. Migration: on `error.Unsupported`, end the child with `.kill`, or call `killWait`, which does.
 
 ### Fixed
 

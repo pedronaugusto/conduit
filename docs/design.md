@@ -95,8 +95,11 @@ everything on this process's console, this process included. A caller that
 waited for a child to act on a Ctrl-C it never got would wait for good; one
 that is refused goes on to `.terminate` or `.kill`. `killWait`, `Reaper.kill`
 and a run past its timeout start at `.terminate`, whose Ctrl-Break needs a
-console the child shares with this process: without one the request can report
-success and reach nobody, and the grace bounds the wait for it.
+console the child shares with this process. Where the system says there is none
+and the child still runs, `.terminate` is `error.Unsupported` and the `.kill`
+follows at once: nobody was asked, so there is no grace to give. For a child on
+a pseudoconsole the system can report success with nobody reached, and there
+the grace bounds the wait.
 `Child.Signal.valid` says whether the system has a signal without a child, at
 compile time for a signal known there, and a simulated child refuses what the
 system's would.

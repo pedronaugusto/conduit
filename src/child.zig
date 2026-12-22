@@ -895,7 +895,8 @@ pub const Child = struct {
     /// **What it reaches.** On Windows every child is in a job object of its own,
     /// and `.kill` ends the job, so it reaches the whole tree whether or not the
     /// child was detached. `.terminate` is a Ctrl-Break to a detached child's
-    /// group, and ends the job for a child without one. Every other signal is
+    /// group, `error.Unsupported` where the system says no console carries it
+    /// there, and ends the job for a child without a group. Every other signal is
     /// `error.Unsupported` there and sends nothing, `.interrupt` with them: a
     /// Ctrl-C cannot be addressed to one child.
     ///
@@ -1164,9 +1165,10 @@ pub const Child = struct {
     ///
     /// A `.terminate` that `kill` reports as refused is not an error here: the
     /// `.kill` follows at once, a request nobody was sent having no grace to use.
-    /// On Windows a detached child that shares no console with this process may
-    /// receive no Ctrl-Break from a `.terminate` that reports success
-    /// (`Signal.terminate`); the `.kill` then follows once the grace has passed.
+    /// On Windows that is a detached child this process's console does not
+    /// reach (`Signal.terminate`). A child on a pseudoconsole may be asked with
+    /// success and receive nothing; the `.kill` then follows once the grace has
+    /// passed.
     ///
     /// **What the returned `Term` says differs by system, and by which of the two
     /// requests did it.** On POSIX a child that does not catch `SIGTERM` reports
@@ -2601,6 +2603,9 @@ pub const Child = struct {
 
     fn killWindows(child: *Child, signal: Signal) KillError!void {
         const sys = child.state.sys;
+        // What the child started is ended with it only where the child was
+        // asked: a request the system refused leaves the policy as it was.
+        const before = child.state.end_descendants;
         switch (signal) {
             .terminate => {},
             .kill => return child.terminateWindows(),
@@ -2614,9 +2619,14 @@ pub const Child = struct {
         if (sys.?.call(win32.GenerateConsoleCtrlEvent, .{ win32.ctrl_break_event, group }) != .FALSE) return;
         return switch (sys.?.call(windows.GetLastError, .{})) {
             .ACCESS_DENIED => error.PermissionDenied,
-            // The group is gone, which is the Windows spelling of "the child ended
-            // between the check and here".
-            .INVALID_PARAMETER, .INVALID_HANDLE => {},
+            // Nobody was asked: this process has no console, or no process on it
+            // is in the group. Either the child has ended, which is no error, or
+            // it runs where no Ctrl-Break of this process's can reach it.
+            .INVALID_PARAMETER, .INVALID_HANDLE => {
+                if (sys.?.call(win32.WaitForSingleObject, .{ child.state.spawned, 0 }) == win32.wait_object_0) return;
+                child.state.end_descendants = before;
+                return error.Unsupported;
+            },
             else => |err| door.unexpectedWin32(err),
         };
     }

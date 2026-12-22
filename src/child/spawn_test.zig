@@ -1498,6 +1498,45 @@ test "a signal with no meaning on this system is refused by name" {
     }
 }
 
+/// Lets go of this process's console.
+extern "kernel32" fn FreeConsole() callconv(.winapi) windows.BOOL;
+/// Takes the console of the process `dwProcessId`.
+extern "kernel32" fn AttachConsole(dwProcessId: windows.DWORD) callconv(.winapi) windows.BOOL;
+
+test "a Ctrl-Break this process has no console to send is refused, and killWait ends the child at once" {
+    // Windows only: no other system's request to end goes through a console.
+    if (!is_windows) return error.SkipZigTest;
+
+    // On the console this process lets go of, so there is a way back to it.
+    var keeper = try Child.spawn(gpa, io, .{ .argv = &script.sleep_forever, .stdio = .ignore });
+    defer keeper.deinit(io);
+    defer reap(&keeper, io);
+    var child = try Child.spawn(gpa, io, .{ .argv = &script.sleep_forever, .stdio = .ignore, .detach = true, .descendants = .survive });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    var ended = try Child.spawn(gpa, io, .{ .argv = &.{ "cmd.exe", "/c", "exit 3" }, .stdio = .ignore, .detach = true });
+    defer ended.deinit(io);
+    defer reap(&ended, io);
+    try testing.expect(endedWithin(ended.state.spawned));
+
+    // A process that has no console already lets go of none, and takes none back.
+    const had_console = FreeConsole() != .FALSE;
+    defer if (had_console and AttachConsole(keeper.processId().?) == .FALSE)
+        std.debug.panic("the console did not come back: Windows error {d}", .{@backingInt(std.os.windows.GetLastError())});
+
+    try testing.expectError(error.Unsupported, child.kill(io, .terminate));
+    try testing.expectEqual(@as(?Child.Term, null), try child.tryWait(io));
+    // Nobody was asked to end, so what the child starts keeps its policy.
+    try testing.expect(!child.state.end_descendants);
+    // One that has ended needs no asking: no error, and its own status.
+    try ended.kill(io, .terminate);
+    try testing.expectEqual(Child.Term{ .exited = 3 }, try waitWithin(&ended));
+
+    // Refused, so the grace is not waited out: 1 is the `.kill`'s status.
+    const grace: conduit.Duration = .literal("1h");
+    try testing.expectEqual(Child.Term{ .exited = 1 }, try child.killWait(io, grace));
+}
+
 test "whether this system has a named signal is known at compile time" {
     inline for (.{ .terminate, .kill }) |signal| {
         try testing.expect(comptime Child.Signal.valid(signal));
