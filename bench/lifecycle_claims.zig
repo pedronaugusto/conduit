@@ -302,8 +302,8 @@ fn forkAlone(x: *Context) !bool {
     var child = try conduit.Child.spawn(x.gpa(), x.io(), .{ .argv = &.{x.true_program}, .stdio = .ignore });
     defer child.deinit(x.io());
     errdefer _ = child.killWait(x.io(), .zero) catch {};
-    var buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
-    const contained = (try child.containment(&buffer)).cgroup != null;
+    var path: [conduit.Record.path_max]u8 = undefined;
+    const contained = (try child.record(&path)).cgroup != null;
     if (!conduit.succeeded(try child.wait(x.io()))) return error.ChildFailed;
     return !contained;
 }

@@ -337,7 +337,7 @@ pub const Orphans = struct {
 
     /// A copied process identity. Retain both fields; the pid alone is not
     /// authority to signal. Save this boot's identity alongside persistent
-    /// records, then use captureStarted or killRecorded within that boot.
+    /// records, then use captureStarted within that boot.
     pub const Record = adoption_record.Record;
 
     pub const ListError = LookError || error{IdentityUnavailable};

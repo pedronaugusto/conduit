@@ -169,7 +169,7 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     const child = started(sys, state, pid, watched.forks, watched.exit_watch, kept, &plan, options);
     state.lineage = watched.tracker;
     if (comptime supervisor.supported) if (channel_ends) |ends| {
-        state.supervisor = .{ .channel = ends[0], .record = watched.record.?, .sys = sys };
+        state.supervisor = .{ .channel = ends[0], .identity = watched.supervisor.?, .sys = sys };
         state.process_id = outcome.root_pid;
         state.pgid = if (options.detach) outcome.root_pid else null;
     };
@@ -253,7 +253,7 @@ fn forkRunning(sys: door.System, options: SpawnOptions, plan: Plan, exec: Exec, 
 /// What watches a forked child from before its `execve`.
 const Watched = struct {
     tracker: ?*lineage.Tracker,
-    record: ?Child.SupervisorRecord,
+    supervisor: ?supervisor.Identity,
     forks: tree.Forks,
     exit_watch: ?reactor.Process,
 };
@@ -277,7 +277,7 @@ fn watchStarted(
         tracker = try lineage.Tracker.start(gpa, io, sys, pid);
     };
     errdefer if (tracker) |owned| owned.destroy(io);
-    const record: ?Child.SupervisorRecord = if (supervised) supervisorRecord(sys, pid) orelse return error.Unexpected else null;
+    const identity: ?supervisor.Identity = if (supervised) supervisorIdentity(sys, pid) orelse return error.Unexpected else null;
     var exit_watch = exit.open(io, .of(pid));
     errdefer if (exit_watch) |*watch| watch.close(io);
     var forks: tree.Forks = .none;
@@ -289,7 +289,7 @@ fn watchStarted(
         held.close(io, ends[1]);
         held.close(io, ends[0]);
     }
-    return .{ .tracker = tracker, .record = record, .forks = forks, .exit_watch = exit_watch };
+    return .{ .tracker = tracker, .supervisor = identity, .forks = forks, .exit_watch = exit_watch };
 }
 
 /// What the fork child execs, built in the parent: between `fork` and
@@ -427,14 +427,12 @@ fn superviseFromForkChild(
     return root_parent;
 }
 
-/// What a supervised scope is recorded as: its supervisor's pid, when that
-/// started and the boot it started in. `null` when the start cannot be read.
-/// A boot the system does not say keeps no child from being contained.
-fn supervisorRecord(sys: door.System, pid: posix.pid_t) ?Child.SupervisorRecord {
+/// The supervisor just started at `pid`; `null` when its start cannot be
+/// read.
+fn supervisorIdentity(sys: door.System, pid: posix.pid_t) ?supervisor.Identity {
     return .{
         .pid = pid,
         .start = (tree.startTimeOf(sys, pid) catch null) orelse return null,
-        .boot = cgroup.bootIdentityOf(sys),
     };
 }
 

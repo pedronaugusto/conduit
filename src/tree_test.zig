@@ -17,9 +17,9 @@ const collect = access.collect;
 const parseLinuxStat = access.parseLinuxStat;
 const startTime = @import("tree.zig").startTime;
 const captureStarted = @import("tree.zig").captureStarted;
-const killRecorded = @import("tree.zig").killRecorded;
-const signalGroupSince = @import("tree.zig").signalGroupSince;
-const signalGroupSinceImpl = access.signalGroupSinceImpl;
+const endStarted = @import("tree.zig").endStarted;
+const EndedStarted = @import("tree.zig").EndedStarted;
+const signalGroupByNumber = @import("tree.zig").signalGroupByNumber;
 const Process = access.Process;
 const DarwinProcess = @import("tree.zig").DarwinProcess;
 const hasChildren = @import("tree.zig").hasChildren;
@@ -54,27 +54,6 @@ test "a descendant snapshot cannot authorize a signal to an unrelated captured i
     var captured = access.capture(leave(), root.state.spawned.pid()).?;
     defer captured.deinit();
     try testing.expectEqual(@as(usize, 0), try captured.signalDescendants(.CONT, null));
-}
-
-test "a group member held before KILL is accounted for while still visible" {
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
-    const testing = std.testing;
-    const Child = @import("child.zig").Child;
-    var child = try Child.spawn(testing.allocator, testing.io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 30 & echo $!; wait" },
-        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .ignore } },
-        .detach = true,
-    });
-    defer child.deinit(testing.io);
-    defer reap(&child, testing.io);
-    var buffer: [32]u8 = undefined;
-    var output = child.stdoutFile().?.reader(testing.io, &buffer);
-    const descendant = try std.fmt.parseInt(posix.pid_t, (try output.interface.takeDelimiter('\n')).?, 10);
-    const since = (try startTime(std.testing.io, child.state.spawned.pid())).?;
-    const descendant_start = (try startTime(std.testing.io, descendant)).?;
-    try testing.expectEqual(@as(usize, 1), try signalGroupSinceImpl(leave(), child.state.spawned.pid(), child.state.spawned.pid(), since, @fromBackingInt(@intCast(0)), &.{}));
-    try testing.expectEqual(@as(usize, 0), try signalGroupSinceImpl(leave(), child.state.spawned.pid(), child.state.spawned.pid(), since, @fromBackingInt(@intCast(0)), &.{.{ .pid = descendant, .start = descendant_start }}));
-    try testing.expectEqual(@as(usize, 1), try signalGroupSinceImpl(leave(), child.state.spawned.pid(), child.state.spawned.pid(), since, @fromBackingInt(@intCast(0)), &.{.{ .pid = descendant, .start = descendant_start +% 1 }}));
 }
 
 test "the descendants of this process include a child it just started" {
@@ -251,7 +230,7 @@ test "a captured pid wait expires while it runs and wakes when it ends" {
     _ = try child.wait(testing.io);
 }
 
-test "killRecorded waits for a recorded root and a descendant it captured" {
+test "a started root is ended with a stopped descendant, and both have ended when it returns" {
     switch (builtin.target.os.tag) {
         .linux, .macos => {},
         else => return error.SkipZigTest,
@@ -269,22 +248,19 @@ test "killRecorded waits for a recorded root and a descendant it captured" {
     const descendant = try std.fmt.parseInt(posix.pid_t, (try output.interface.takeDelimiter('\n')).?, 10);
     const since = (try startTime(std.testing.io, child.state.spawned.pid())).?;
     var stage: []const u8 = "rejecting a mismatched start time";
-    errdefer std.debug.print("recorded tree: {s} failed; root {d} start {?d}, descendant {d} start {?d}\n", .{
+    errdefer std.debug.print("started tree: {s} failed; root {d} start {?d}, descendant {d} start {?d}\n", .{
         stage,      child.state.spawned.pid(),                        startTime(std.testing.io, child.state.spawned.pid()) catch null,
         descendant, startTime(std.testing.io, descendant) catch null,
     });
     var captured = (try captureStarted(std.testing.io, descendant, (try startTime(std.testing.io, descendant)).?)).?;
     defer captured.deinit();
     defer _ = captured.signal(.KILL);
-    try testing.expect(!try killRecorded(testing.io, .{ .pid = child.state.spawned.pid(), .start = since +% 1, .grace = .literal("20ms") }));
+    try testing.expectEqual(EndedStarted.gone, try endStarted(testing.io, leave(), child.state.spawned.pid(), since +% 1, .literal("20ms")));
     try testing.expect((try startTime(std.testing.io, child.state.spawned.pid())) != null);
-    stage = "ending the recorded tree";
-    try testing.expect(try killRecorded(testing.io, .{ .pid = child.state.spawned.pid(), .start = since, .grace = .literal("20ms") }));
-    stage = "observing the descendant's exit";
-    // Cleanup proves delivery of KILL, which may precede observable exit:
-    // the held identity's exit is waited on, not a time, which a loaded
-    // machine overruns. A descendant that never ends meets the watchdog.
-    if (!try captured.wait(testing.io, .none)) return error.TestDescendantStayed;
+    stage = "ending the started tree";
+    try testing.expectEqual(EndedStarted.ended, try endStarted(testing.io, leave(), child.state.spawned.pid(), since, .literal("20ms")));
+    stage = "finding the descendant ended";
+    try testing.expect(!captured.alive());
     try testing.expect((try startTime(std.testing.io, descendant)) == null);
     _ = try child.wait(testing.io);
 }
@@ -341,7 +317,7 @@ test "a leaderless Linux group keeps the child its leader started" {
     leader.closeStdin(testing.io);
     _ = try leader.wait(testing.io);
     try testing.expectEqual(Members.others, members(leave(), group, leader.state.spawned.pid()));
-    try testing.expectEqual(@as(usize, 1), try signalGroupSince(leave(), group, leader.state.spawned.pid(), since, .KILL));
+    try testing.expectEqual(@as(usize, 1), try signalGroupByNumber(leave(), group, leader.state.spawned.pid(), since, .KILL));
     // A killed member that is not a child announces nothing: its start
     // time is looked at until it is gone, however long that takes.
     while ((try startTime(std.testing.io, member)) != null) {

@@ -47,6 +47,8 @@ pub const Context = struct {
     found: []u8 = &.{},
     inherited: usize = 0,
     started: u64 = 0,
+    /// The child written down, with nothing borrowed.
+    record: conduit.Record = undefined,
     /// The signal child's program, and the file it speaks on.
     signal_path: [std.Io.Dir.max_path_bytes]u8 = undefined,
     signal_out: std.posix.fd_t = undefined,

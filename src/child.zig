@@ -460,8 +460,8 @@ pub const Child = struct {
         if (comptime State.supervised) if (state.supervisor) |owner| {
             // The supervisor reaps the root, so the number could be another's
             // by now. While the root is there it is the supervisor's child.
-            if (tree.parentOf(sys, state.process_id) != owner.record.pid) return error.IdentityUnavailable;
-            written.supervisor = .{ .pid = owner.record.pid, .start = owner.record.start };
+            if (tree.parentOf(sys, state.process_id) != owner.identity.pid) return error.IdentityUnavailable;
+            written.supervisor = .{ .pid = owner.identity.pid, .start = owner.identity.start };
         };
         if (state.cgroup.active()) {
             const path = state.cgroup.path(buffer) orelse return error.IdentityUnavailable;
@@ -469,39 +469,6 @@ pub const Child = struct {
             written.cgroup = .{ .id = state.cgroup.id() orelse return error.IdentityUnavailable, .path = path };
         }
         return written;
-    }
-
-    /// Containment facts for a survivor record, with no owned handles.
-    /// The cgroup path borrows the buffer passed to containment; everything else
-    /// is copied. Keep that buffer with the record, independently of this Child.
-    pub const SupervisorRecord = contract.SupervisorRecord;
-
-    pub const Containment = contract.Containment;
-
-    pub const ContainmentError = contract.ContainmentError;
-
-    /// Copies the detached group and, on Linux, the cgroup path, directory inode
-    /// boot id and private supervisor identity. Available through retirement, until transfer or deinit. No cgroup is null;
-    /// a cgroup whose identity cannot be read is IdentityUnavailable, so a ledger
-    /// never silently records incomplete containment. An undersized path buffer
-    /// is BufferTooSmall; std.Io.Dir.max_path_bytes + 64 always holds our path.
-    ///
-    /// Save processId and this record before starting a Reaper. Retain the saved
-    /// id as the ledger key through retirement; it is not permission to signal.
-    pub fn containment(child: *const Child, buffer: []u8) ContainmentError!Containment {
-        const sys = child.state.sys;
-        const state = child.state;
-        var facts: Containment = .{ .group = state.pgid };
-        if (comptime State.supervised) if (state.supervisor) |owner| {
-            facts.supervisor = owner.record;
-        };
-        if (comptime !is_windows) if (state.cgroup.active()) {
-            const path = state.cgroup.path(buffer) orelse return error.BufferTooSmall;
-            const id = state.cgroup.id() orelse return error.IdentityUnavailable;
-            const boot = cgroups.bootIdentityOf(sys.?) orelse return error.IdentityUnavailable;
-            facts.cgroup = .{ .path = path, .id = id, .boot = boot };
-        };
-        return facts;
     }
 
     /// The published answer without asking the OS to reap. Safe alongside a wait

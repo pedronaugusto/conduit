@@ -345,19 +345,22 @@ fn treeTeardown(x: *Context) !void {
     try confirmGone(x.io(), x.descendants[0..x.descendant_count]);
 }
 
-/// `endRecorded` on the same fixed tree, as a later run of a program ends
-/// what an earlier one recorded: the pid and its start time, no group, no
-/// grace. The call and the reap of the root are timed.
+/// `Record.end` on the same fixed tree, as a later run of a program ends what
+/// an earlier one wrote down: by the root alone, with no cgroup, no group and
+/// no grace. The call, which waits for the whole tree to end, and the reap of
+/// the root are timed.
 fn recordedSetup(x: *Context) !void {
     try treeSetup(x);
     errdefer x.release();
-    x.pid = x.child.processId().?;
-    x.started = (try conduit.startTime(x.io(), x.pid)) orelse return error.NoStartTime;
+    var path: [conduit.Record.path_max]u8 = undefined;
+    x.record = try x.child.record(&path);
+    x.record.cgroup = null;
+    x.record.leads_group = false;
 }
 
 fn endRecorded(x: *Context, units: u64) !void {
     try single(units);
-    if (!try conduit.killRecorded(x.io(), .{ .pid = x.pid, .start = x.started, .grace = .fromRaw(0) })) return error.NothingEnded;
+    if (try x.record.end(x.io(), .{ .grace = .zero }) != .ended) return error.NothingEnded;
     _ = try x.wait();
 }
 

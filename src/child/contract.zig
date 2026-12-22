@@ -603,29 +603,6 @@ pub const RecordError = error{
     Unsupported,
 };
 
-/// Containment facts for a survivor record, with no owned handles.
-/// The cgroup path borrows the buffer passed to containment; everything else
-/// is copied. Keep that buffer with the record, independently of this Child.
-pub const SupervisorRecord = struct {
-    pid: Id,
-    start: u64,
-    /// Null where the system does not say which boot this is.
-    boot: ?[36]u8,
-};
-
-pub const Containment = struct {
-    /// Linux: a private scope identity, independently of the root pid.
-    supervisor: ?SupervisorRecord = null,
-    group: ?ProcessGroupId,
-    cgroup: ?struct {
-        path: [:0]const u8,
-        id: u64,
-        boot: [36]u8,
-    } = null,
-};
-
-pub const ContainmentError = error{ BufferTooSmall, IdentityUnavailable };
-
 pub const WaitError = std.process.Child.WaitError || error{ReapedElsewhere};
 
 pub const WaitTimeoutError = TryWaitError || std.Io.Cancelable;

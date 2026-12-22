@@ -321,35 +321,6 @@ test "a private supervisor preserves the root exit code and signal" {
     }
 }
 
-test "a saved private supervisor ends only its recorded scope" {
-    if (!supervised) return error.SkipZigTest;
-    cgroups.testing_hook.cgroups.store(.off, .monotonic);
-    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
-    var first = try Fixture.start(.contain, "--race");
-    defer first.deinit();
-    var second = try Fixture.start(.contain, "--race");
-    defer second.deinit();
-    var buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
-    const record = try first.child.containment(&buffer);
-    try std.testing.expect(record.supervisor != null);
-    try std.testing.expect(record.supervisor.?.pid != first.child.processId().?);
-    // One of no boot proves nothing, whatever runs at its pid.
-    var bootless = record.supervisor.?;
-    bootless.boot = null;
-    try std.testing.expectError(error.Unproven, tree.killRecorded(io, .{ .pid = first.child.processId().?, .start = 0, .supervisor = bootless, .grace = .fromRaw(0) }));
-    try std.testing.expect(first.daemon.alive());
-    // A FreeBSD kernel without `kern.boot_id` has no other kind.
-    if (record.supervisor.?.boot == null) return error.SkipZigTest;
-    var wrong = record.supervisor.?;
-    wrong.start += 1;
-    try std.testing.expect(!try tree.killRecorded(io, .{ .pid = first.child.processId().?, .start = 0, .supervisor = wrong, .grace = .fromRaw(0) }));
-    try std.testing.expect(first.daemon.alive());
-    try std.testing.expect(try tree.killRecorded(io, .{ .pid = first.child.processId().?, .start = 0, .supervisor = record.supervisor, .grace = .fromRaw(0) }));
-    try std.testing.expectEqual(Child.Term{ .signal = .KILL }, (try first.child.waitTimeout(io, within_budget)).?);
-    try first.expectEnded();
-    try std.testing.expect(second.daemon.alive());
-}
-
 test "a failed contained exec leaves no private supervisor to wait for" {
     if (!supervised) return error.SkipZigTest;
     try std.testing.expectError(error.FileNotFound, Child.spawn(gpa, io, .{

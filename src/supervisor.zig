@@ -28,9 +28,12 @@ pub const testing_hook = struct {
     pub const Request = enum(u8) { normal, fail };
 };
 
+/// Who a supervisor is, for `Child.record`: its pid and when it started.
+pub const Identity = struct { pid: posix.pid_t, start: u64 };
+
 pub const Supervisor = struct {
     channel: posix.fd_t,
-    record: Child.SupervisorRecord,
+    identity: Identity,
     /// The leave of the spawn that started it.
     sys: door.System,
 

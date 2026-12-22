@@ -45,7 +45,6 @@ const Deadline = @import("deadline.zig").Deadline;
 const Duration = @import("deadline.zig").Duration;
 const reactor = @import("reactor");
 const adoption_record = @import("orphans/adoption_record.zig");
-const SupervisorRecord = @import("child/contract.zig").SupervisorRecord;
 const cgroups = @import("cgroup.zig");
 const freebsd = @import("freebsd.zig");
 
@@ -747,160 +746,6 @@ fn captureStartedProcess(sys: door.System, pid: posix.pid_t, since: u64) error{U
     }
 }
 
-pub const RecordedOptions = struct {
-    pid: posix.pid_t,
-    start: u64,
-    group: ?posix.pid_t = null,
-    /// A handle returned by `Cgroup.openRecorded`, borrowed for this call.
-    cgroup: ?*cgroups.Cgroup.Recorded = null,
-    /// Linux: the private adoption owner. It receives TERM as a request to
-    /// empty its scope; never kill that owner before it has reaped the tree.
-    supervisor: ?SupervisorRecord = null,
-    /// How long the tree gets between being asked to end and being made to.
-    grace: Duration,
-};
-
-/// What `killRecorded` can meet.
-pub const KillRecordedError = error{
-    /// The record names something this system cannot end by proof: a
-    /// supervisor off Linux and 64-bit FreeBSD, or a group on Darwin; or
-    /// anything under `conduit.testing`'s `Io`, a simulation.
-    Unsupported,
-    /// Something in the recorded group could not be proven to descend from
-    /// the recorded root, and was left alone.
-    Unproven,
-    /// A held process or the recorded cgroup refused to end.
-    UnableToEnd,
-    /// The walk could not hold the recorded root's tree.
-    OutOfMemory,
-    /// The task was cancelled during the grace.
-    Canceled,
-};
-
-/// Ask a recorded process and every descendant still provably below it to
-/// end, wait for the grace, then make any held survivors end. A verified
-/// recorded cgroup is the complete reach on Linux, including orphans and
-/// new forks. Without one, each descendant is captured while the recorded
-/// root is still alive and held through both signals. A group member with no
-/// captured parent link is never signalled; `error.Unproven` reports one on
-/// Linux after the proven processes have ended. Darwin cannot enumerate a
-/// group by proven descent after reparenting and reports `error.Unsupported`
-/// for a requested group. A successful return means the processes this call
-/// proved and held have ended or have been sent SIGKILL; `true` means there
-/// was something to end. A held identity cannot survive a delivered SIGKILL,
-/// even when the kernel has not yet made its exit observable to a waiter.
-pub const killRecorded = if (builtin.target.os.tag != .windows) killRecordedImpl else @compileError("killRecorded is POSIX-only");
-
-fn killRecordedImpl(io: std.Io, options: RecordedOptions) KillRecordedError!bool {
-    const sys = door.of(io) orelse return error.Unsupported;
-    if (options.supervisor) |record| {
-        if (comptime !@import("supervisor.zig").supported) return error.Unsupported;
-        const boot = cgroups.bootIdentityOf(sys) orelse return error.Unproven;
-        if (!std.mem.eql(u8, &boot, &(record.boot orelse return error.Unproven))) return error.Unproven;
-        var ended = false;
-        if (try captureStarted(io, record.pid, record.start)) |captured| {
-            var owner = captured;
-            defer owner.deinit();
-            if (!owner.signal(.TERM) and owner.alive()) return error.UnableToEnd;
-            if (!try owner.wait(io, Deadline.within(options.grace.saturatingAdd(.literal("1s")).toIoDuration()))) return error.UnableToEnd;
-            ended = true;
-        }
-        if (options.cgroup) |contained| {
-            const had_members = contained.populated() != .none;
-            if (had_members) {
-                if (!contained.kill()) return error.UnableToEnd;
-                if (!try contained.waitEmpty(io, Deadline.within(Duration.literal("1s").toIoDuration()))) return error.UnableToEnd;
-            }
-            _ = contained.remove();
-            ended = ended or had_members;
-        }
-        return ended;
-    }
-    if (options.cgroup) |contained| {
-        const had_members = contained.populated() != .none;
-        if (had_members) {
-            // Even if the member list cannot be read, the verified cgroup
-            // can still be ended with cgroup.kill after the grace.
-            _ = try contained.signalMembers(.TERM, 0, null);
-            if (!try contained.waitEmpty(io, Deadline.within(options.grace.toIoDuration()))) {
-                if (!contained.kill()) return error.UnableToEnd;
-                if (!try contained.waitEmpty(io, Deadline.within(Duration.literal("1s").toIoDuration()))) return error.UnableToEnd;
-            }
-        }
-        _ = contained.remove();
-        // A process with permission to leave its cgroup may still be the
-        // recorded root outside it. The pid and start record remains useful.
-        var fallback = options;
-        fallback.cgroup = null;
-        return (try killRecorded(io, fallback)) or had_members;
-    }
-
-    var root = (try captureStartedProcess(sys, options.pid, options.start)) orelse {
-        if (options.group) |group| {
-            if (group != options.pid) return error.Unproven;
-            if (comptime builtin.target.os.tag == .linux) {
-                if ((try signalGroupSince(sys, group, options.pid, options.start, @fromBackingInt(@intCast(0)))) > 0) return error.Unproven;
-            } else return error.Unsupported;
-        }
-        return false;
-    };
-    defer root.deinit();
-    var storage: [64 * 1024]u8 = undefined;
-    var scratch = std.heap.FixedBufferAllocator.init(&storage);
-    const gpa = scratch.allocator();
-    var found: std.ArrayList(Process) = .empty;
-    defer {
-        for (found.items) |*process| process.deinit();
-        found.deinit(gpa);
-    }
-    try collect(sys, gpa, root.pid, null, &found);
-    if (!root.alive()) return error.Unproven;
-
-    var verified: std.ArrayList(bool) = .empty;
-    defer verified.deinit(gpa);
-    var accounted: std.ArrayList(Started) = .empty;
-    defer accounted.deinit(gpa);
-    var unproven = false;
-    for (found.items) |*process| {
-        const holds = try provenBelow(sys, gpa, &root, process);
-        try verified.append(gpa, holds);
-        if (!holds and process.alive()) unproven = true;
-        if (holds and builtin.target.os.tag == .linux and options.group != null) {
-            if (try startTimeOf(sys, process.pid)) |since| try accounted.append(gpa, .{ .pid = process.pid, .start = since });
-        }
-    }
-
-    var i = found.items.len;
-    while (i > 0) {
-        i -= 1;
-        if (verified.items[i]) _ = found.items[i].signal(.TERM);
-    }
-    _ = root.signal(.TERM);
-
-    const grace: Deadline = .after(io, options.grace);
-    for (found.items, verified.items) |*process, holds| {
-        if (holds and process.alive()) _ = try process.wait(io, grace.toTimeout());
-    }
-    if (root.alive()) _ = try root.wait(io, grace.toTimeout());
-
-    for (found.items, verified.items) |*process, holds| {
-        if (holds) try killHeld(Process, process);
-    }
-    try killHeld(Process, &root);
-
-    if (options.group) |group| {
-        if (group != options.pid) return error.Unproven;
-        if (comptime builtin.target.os.tag == .linux) {
-            // A held member may still appear in /proc immediately after a
-            // delivered KILL. It is already accounted for by that signal;
-            // only members outside the captured set are unproven.
-            if ((try signalGroupSinceImpl(sys, group, options.pid, options.start, @fromBackingInt(@intCast(0)), accounted.items)) > 0) return error.Unproven;
-        } else return error.Unsupported;
-    }
-    if (unproven) return error.Unproven;
-    return true;
-}
-
 /// What `endStarted` can meet.
 pub const EndStartedError = error{
     /// The process, or one proven to be below it, did not end after its KILL,
@@ -1051,13 +896,7 @@ test "a held process is ended when KILL is delivered before exit is observable" 
 /// session to join the group, and Darwin exposes no parent history after
 /// reparenting. `CapturedPid.signalGroupSince` handles the narrower case
 /// where the captured leader created the session itself.
-pub fn signalGroupSince(sys: door.System, group: posix.pid_t, leader: posix.pid_t, since: u64, sig: posix.SIG) error{Unsupported}!usize {
-    return signalGroupSinceImpl(sys, group, leader, since, sig, &.{});
-}
-
-const Started = struct { pid: posix.pid_t, start: u64 };
-
-fn signalGroupSinceImpl(sys: door.System, group: posix.pid_t, leader: posix.pid_t, since: u64, sig: posix.SIG, accounted: []const Started) error{Unsupported}!usize {
+pub fn signalGroupByNumber(sys: door.System, group: posix.pid_t, leader: posix.pid_t, since: u64, sig: posix.SIG) error{Unsupported}!usize {
     if (comptime builtin.target.os.tag != .linux) return error.Unsupported;
     if (group <= 1 or since == 0) return 0;
     const dir = sys.callVariadic(c.open, .{ "/proc", std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
@@ -1078,17 +917,6 @@ fn signalGroupSinceImpl(sys: door.System, group: posix.pid_t, leader: posix.pid_
             const relation = processRelationLinux(sys, pid) orelse continue;
             if (relation.pgrp != group or relation.start == null or relation.start.? < since or
                 relation.state == 'Z' or relation.state == 'X') continue;
-            // /proc can briefly show a process after its pidfd reports exit.
-            // Compare its original start too, so a successor at the same
-            // number remains visible to this check.
-            var already_held = false;
-            for (accounted) |held| {
-                if (held.pid == pid and held.start == relation.start.?) {
-                    already_held = true;
-                    break;
-                }
-            }
-            if (already_held) continue;
             // The proc path could now name a successor. The pidfd cannot:
             // an ended capture refuses the signal instead of reaching it.
             if (process.signal(sig)) reached += 1;
@@ -1192,7 +1020,7 @@ const LinuxProcess = struct {
     pub fn signalGroupSince(process: *const LinuxProcess, group: posix.pid_t, since: u64, sig: posix.SIG) error{Unsupported}!usize {
         const sys = process.sys;
         if (process.pid != group or !process.alive() or (try startTimeOf(sys, process.pid)) != since) return 0;
-        return signalGroupSinceImpl(sys, group, process.pid, since, sig, &.{});
+        return signalGroupByNumber(sys, group, process.pid, since, sig);
     }
 
     pub fn wait(process: *const LinuxProcess, io: std.Io, timeout: std.Io.Timeout) std.Io.Cancelable!bool {
@@ -2081,8 +1909,6 @@ pub const test_access = if (builtin.is_test) struct {
     pub const parseLinuxStat = fixtureParseLinuxStat;
     pub const captureStartedProcess = fixtureCaptureStartedProcess;
     pub const killHeld = fixtureKillHeld;
-    pub const Started = FixtureStarted;
-    pub const signalGroupSinceImpl = fixtureSignalGroupSinceImpl;
     pub const ProcBsdInfo = FixtureProcBsdInfo;
     pub const proc_pidtbsdinfo = fixture_proc_pidtbsdinfo;
     pub const proc_status_zombie = fixture_proc_status_zombie;
@@ -2122,8 +1948,6 @@ const fixtureProcessRelationLinux = processRelationLinux;
 const fixtureParseLinuxStat = parseLinuxStat;
 const fixtureCaptureStartedProcess = captureStartedProcess;
 const fixtureKillHeld = killHeld;
-const FixtureStarted = Started;
-const fixtureSignalGroupSinceImpl = signalGroupSinceImpl;
 const FixtureProcBsdInfo = ProcBsdInfo;
 const fixture_proc_pidtbsdinfo = proc_pidtbsdinfo;
 const fixture_proc_status_zombie = proc_status_zombie;

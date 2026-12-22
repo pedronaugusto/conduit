@@ -1785,30 +1785,6 @@ test "a recorded cgroup waits on population changes" {
     try testing.expect(try recorded.waitEmpty(io, .none));
 }
 
-test "killRecorded ends a verified Linux cgroup and its detached grandchild" {
-    if (is_windows or !try cgroupsHere()) return error.SkipZigTest;
-    var child = try Child.spawn(gpa, io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 30 & wait" },
-        .stdio = .ignore,
-        .detach = true,
-    });
-    defer child.deinit(io);
-    defer reap(&child, io);
-    var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
-    var recorded = cgroup.Cgroup.openRecorded(std.testing.io, child.state.cgroup.path(&where).?, child.state.cgroup.id().?).?;
-    defer recorded.close();
-    const since = (try tree.startTime(std.testing.io, child.state.spawned.pid())).?;
-    try testing.expect(try conduit.killRecorded(io, .{
-        .pid = child.state.spawned.pid(),
-        .start = since,
-        .group = child.state.pgid,
-        .cgroup = &recorded,
-        .grace = .literal("20ms"),
-    }));
-    _ = try child.wait(io);
-    try testing.expect(!recorded.active());
-}
-
 test "a grandchild that double-forks and setsid()s away is still ended with the tree, in the child's cgroup" {
     // A system where this process may not make one: the walk, which does
     // not reach this grandchild, and nothing here to show.
@@ -5002,49 +4978,6 @@ test "the Windows PID fixture keeps reading after a successful empty read" {
     try sink.start(source);
     try testing.expectEqual(@as(u32, 12345), try readMarkedNumber(u32, &sink));
     try testing.expectEqual(@as(usize, 1), empty.fired().len);
-}
-
-test "a containment snapshot survives reaping and deinit without owned handles" {
-    var child = try Child.spawn(gpa, io, .{
-        .argv = &script.read_then_exit_5,
-        .stdio = .{ .pipes = .{ .stdout = false, .stderr = false } },
-        .detach = true,
-    });
-    var released = false;
-    defer if (!released) {
-        reap(&child, io);
-        child.deinit(io);
-    };
-    const key = child.processId().?;
-    var path_buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
-    const record = try child.containment(&path_buffer);
-    try testing.expectEqual(key, record.group.?);
-    if (record.cgroup) |contained| {
-        try testing.expect(contained.id != 0);
-        try testing.expectEqual(@as(usize, 36), contained.boot.len);
-        try testing.expect(contained.path.ptr == &path_buffer);
-        try testing.expectError(error.BufferTooSmall, child.containment(&.{}));
-    }
-    var reaper: conduit.Reaper = .init(&child, .{});
-    try reaper.start(io);
-    defer reaper.deinit(io);
-    child.closeStdin(io);
-    try testing.expectEqual(Child.Term{ .exited = 5 }, try reaper.wait(io));
-    try reaper.stop(io);
-    try testing.expectEqual(@as(?Child.Id, null), child.processId());
-    var retired_buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
-    const retired = try child.containment(&retired_buffer);
-    try testing.expectEqual(record.group, retired.group);
-    if (record.cgroup) |contained| {
-        try testing.expectEqualStrings(contained.path, retired.cgroup.?.path);
-        try testing.expect(contained.path.ptr != retired.cgroup.?.path.ptr);
-        try testing.expectEqual(contained.id, retired.cgroup.?.id);
-        try testing.expectEqualStrings(&contained.boot, &retired.cgroup.?.boot);
-    }
-    child.deinit(io);
-    released = true;
-    try testing.expectEqual(key, record.group.?);
-    if (record.cgroup) |contained| try testing.expect(std.mem.startsWith(u8, contained.path, "/"));
 }
 
 test "Reaper start cannot replace an active task or restart a joined lifetime" {

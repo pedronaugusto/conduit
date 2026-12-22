@@ -11,6 +11,7 @@ const seam = @import("conduit.testing");
 const door = @import("door");
 const conduit = @import("conduit.zig");
 const tty = @import("conduit.tty");
+const Cgroup = @import("cgroup.zig").Cgroup;
 const Child = conduit.Child;
 const Pty = conduit.Pty;
 const Reaper = conduit.Reaper;
@@ -113,8 +114,8 @@ fn everyEntry(io: Io) !void {
     try testing.expectError(error.Unsupported, conduit.hostName(io, &host));
     try testing.expectError(error.Unsupported, conduit.processExists(io, 1));
     try testing.expectEqual(@as(?[36]u8, null), conduit.bootIdentity(io));
-    try testing.expectEqual(@as(?conduit.Cgroup.Recorded, null), conduit.Cgroup.openRecorded(io, "/conduit-none/x", 1));
-    try testing.expect(conduit.Cgroup.prepare(io) == null);
+    try testing.expectEqual(@as(?Cgroup.Recorded, null), Cgroup.openRecorded(io, "/conduit-none/x", 1));
+    try testing.expect(Cgroup.prepare(io) == null);
     // One naming a supervisor and a cgroup too: every part of it is refused.
     const recorded: conduit.Record = .{
         .pid = 2,
@@ -128,7 +129,6 @@ fn everyEntry(io: Io) !void {
     if (!is_windows) {
         try testing.expectError(error.Unsupported, conduit.startTime(io, 1));
         try testing.expectError(error.Unsupported, conduit.captureStarted(io, 1, 1));
-        try testing.expectError(error.Unsupported, conduit.killRecorded(io, .{ .pid = 2, .start = 1, .grace = .fromRaw(0) }));
     }
     var orphans: conduit.Orphans = .init(gpa);
     defer orphans.deinit();

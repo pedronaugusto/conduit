@@ -114,10 +114,6 @@ pub const Reaper = @import("reaper.zig").Reaper;
 /// of them ended by `killAll`, for a program that starts every child through
 /// this package. No task, no timer.
 pub const Orphans = @import("orphans.zig").Orphans;
-/// A Linux child's cgroup. `Cgroup.openRecorded` returns the separate
-/// `Cgroup.Recorded` handle for a cgroup saved by an earlier run. On other
-/// systems the handles are empty.
-pub const Cgroup = @import("cgroup.zig").Cgroup;
 /// This boot's identity, a UUID's text in lower case, read whole and checked:
 /// Linux's `/proc/sys/kernel/random/boot_id`, macOS's `kern.bootsessionuuid`
 /// and 64-bit FreeBSD's `kern.boot_id`. `null` where it cannot be had, and on
@@ -125,9 +121,6 @@ pub const Cgroup = @import("cgroup.zig").Cgroup;
 /// something only within the boot they were read in: a record of either is
 /// written down with this and believed only while this is the same.
 pub const bootIdentity = @import("cgroup.zig").bootIdentity;
-/// `bytes` as a boot identity: exactly a UUID's 36-character text, or `null`.
-/// For a boot read back from a record: anything else proves no boot.
-pub const parseBootIdentity = @import("cgroup.zig").parseBootIdentity;
 /// Windows console input records and bounded waits on a console input handle.
 /// The records are data on every system; off Windows each call is refused.
 pub const console = tty.console;
@@ -292,8 +285,3 @@ pub const captureStarted = tree.captureStarted;
 pub const CaptureError = tree.CaptureError;
 /// What `CapturedPid.signalGroupSince` can meet, the same on every system.
 pub const SignalGroupError = tree.SignalGroupError;
-/// Kill a process recorded by an earlier run, together with its provable
-/// descendants, preferring a verified recorded cgroup when one is available.
-pub const killRecorded = tree.killRecorded;
-/// What `killRecorded` can meet.
-pub const KillRecordedError = tree.KillRecordedError;
