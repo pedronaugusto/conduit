@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-22
+
 ### Breaking
 
 - On Windows `Child.kill` with `.interrupt` is `error.Unsupported` for a detached child too, and sends nothing: the call returned success, and no process in the child's group received the Ctrl-C, which Windows cannot limit to a group. `Child.Signal.valid(.interrupt)` is false there, an answer a program can have at compile time, and a child under `conduit.testing` refuses it as well. Migration: ask a detached child with `.terminate`, a Ctrl-Break it can catch, or end it with `killWait`.
@@ -24,6 +26,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Proxy.run` returns `error.WriteFailed` when nobody reads `output` any more, as for any `output` that cannot be written, where it returned as if the child had closed its terminal.
 - On Windows `Child.spawn` and `findProgram` refuse a `.bat` or `.cmd` script by the file name Windows opens, whatever spaces, dots, `.` or `..` the path ends in.
 - `Child.exchangeInto` succeeds for a writer with room for exactly what the child wrote, such as a `std.Io.Writer.fixed` over a buffer of the output's length: `error.WriteFailed` is for a byte that came and had no room. It was returned as soon as the writer was full, before the stream's end had been read.
+
+### Changed
+
+- Pins reactor 0.10.4.
+- Development on shakedown 0.8.2.
+- The tests that need root, of cgroups and of a child given another user, run as root in the nightly tier (`bay root-tests -Drequire-root`): no hosted run held them, and the README said one did.
 
 ## [0.11.3] - 2026-12-20
 
