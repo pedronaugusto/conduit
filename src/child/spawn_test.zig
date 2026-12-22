@@ -1528,13 +1528,15 @@ test "a Ctrl-Break this process has no console to send is refused, and killWait 
     try testing.expectEqual(@as(?Child.Term, null), try child.tryWait(io));
     // Nobody was asked to end, so what the child starts keeps its policy.
     try testing.expect(!child.state.end_descendants);
-    // One that has ended needs no asking: no error, and its own status.
+    // One that has ended needs no asking: no error, its policy and status its own.
     try ended.kill(io, .terminate);
+    try testing.expect(!ended.state.end_descendants);
     try testing.expectEqual(Child.Term{ .exited = 3 }, try waitWithin(&ended));
 
     // Refused, so the grace is not waited out: 1 is the `.kill`'s status.
     const grace: conduit.Duration = .literal("1h");
     try testing.expectEqual(Child.Term{ .exited = 1 }, try child.killWait(io, grace));
+    try testing.expect(child.state.end_descendants);
 }
 
 test "whether this system has a named signal is known at compile time" {

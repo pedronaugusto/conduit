@@ -984,7 +984,8 @@ pub const Child = struct {
         defer child.state.identity.unlock();
         if (child.settled() != null or child.state.identity_retired) return;
         if (!signal.valid()) return error.Unsupported;
-        if (signal.ends()) child.state.end_descendants = true;
+        // On Windows a request can reach nobody: `killWindows` marks it once made.
+        if (!is_windows and signal.ends()) child.state.end_descendants = true;
         if (builtin.is_test) if (signal_probe.load(.acquire)) |probe| probe.beforeSignal(child);
         if (is_windows) return child.killWindows(signal);
         const sig = signal.toPosix();
@@ -2603,9 +2604,6 @@ pub const Child = struct {
 
     fn killWindows(child: *Child, signal: Signal) KillError!void {
         const sys = child.state.sys;
-        // What the child started is ended with it only where the child was
-        // asked: a request the system refused leaves the policy as it was.
-        const before = child.state.end_descendants;
         switch (signal) {
             .terminate => {},
             .kill => return child.terminateWindows(),
@@ -2616,7 +2614,13 @@ pub const Child = struct {
         // catchable Windows equivalent of `SIGTERM`: without a group `.terminate`
         // falls back to the uncatchable one, which is what it documents.
         const group = child.state.pgid orelse return child.terminateWindows();
-        if (sys.?.call(win32.GenerateConsoleCtrlEvent, .{ win32.ctrl_break_event, group }) != .FALSE) return;
+        if (sys.?.call(win32.GenerateConsoleCtrlEvent, .{ win32.ctrl_break_event, group }) != .FALSE) {
+            // What the child started is ended with it only where it was asked:
+            // a refused request leaves that to the spawn's policy. `kill` holds
+            // the identity, so no reap comes between the event and this.
+            child.state.end_descendants = true;
+            return;
+        }
         return switch (sys.?.call(windows.GetLastError, .{})) {
             .ACCESS_DENIED => error.PermissionDenied,
             // Nobody was asked: this process has no console, or no process on it
@@ -2624,7 +2628,6 @@ pub const Child = struct {
             // it runs where no Ctrl-Break of this process's can reach it.
             .INVALID_PARAMETER, .INVALID_HANDLE => {
                 if (sys.?.call(win32.WaitForSingleObject, .{ child.state.spawned, 0 }) == win32.wait_object_0) return;
-                child.state.end_descendants = before;
                 return error.Unsupported;
             },
             else => |err| door.unexpectedWin32(err),
@@ -2633,6 +2636,9 @@ pub const Child = struct {
 
     fn terminateWindows(child: *Child) KillError!void {
         const sys = child.state.sys;
+        // A forced end is the tree's, whatever this call manages: the reap
+        // ends what is left.
+        child.state.end_descendants = true;
         // The job rather than the process, so what the child started goes with it.
         // `TerminateJobObject` is the same uncatchable end as `TerminateProcess`,
         // applied to the whole set, and the exit code is the same 1.
