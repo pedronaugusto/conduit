@@ -6,6 +6,7 @@ const conduit = @import("../conduit.zig");
 const Child = conduit.Child;
 const testing = std.testing;
 const test_options = @import("conduit_test_options");
+const shakedown = @import("shakedown");
 const io = testing.io;
 const gpa = testing.allocator;
 const budget_ms = 5000;
@@ -270,19 +271,43 @@ test "a child whose stream cannot be read is ended, and the other stream read to
     try testing.expect(prompt.remainingMs(io) > 0);
 }
 
-/// A writer slower than any child: each drain of its buffer takes a
+/// A file written slower than any child writes: each write to it takes a
 /// millisecond, in which a pipe is filled again.
 const Slow = struct {
-    writer: std.Io.Writer,
+    tmp: testing.TmpDir,
+    file: std.Io.File,
+    faults: *shakedown.FaultIo,
+    writer: std.Io.File.Writer,
+    plan: [1]shakedown.IoPlan.Entry,
+    hook: shakedown.Hook,
 
-    fn init(buffer: []u8) Slow {
-        return .{ .writer = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+    /// `slow` stays where it is while in use: its plan points into it.
+    fn init(slow: *Slow, buffer: []u8) !void {
+        slow.tmp = testing.tmpDir(.{});
+        errdefer slow.tmp.cleanup();
+        slow.file = try slow.tmp.dir.createFile(io, "out", .{});
+        errdefer slow.file.close(io);
+        slow.hook = .{ .run = pause };
+        slow.plan = .{.{
+            .at = .{ .nth = .{ .call = .file_write_streaming, .n = 1 } },
+            .fault = .{ .call = .{ .hook = &slow.hook } },
+            .times = 0,
+        }};
+        slow.faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &slow.plan });
+        slow.writer = slow.file.writerStreaming(slow.faults.io(), buffer);
     }
 
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch return error.WriteFailed;
-        w.end = 0;
-        return std.Io.Writer.countSplat(data, splat);
+    fn deinit(slow: *Slow) void {
+        slow.faults.deinit();
+        slow.file.close(io);
+        slow.tmp.cleanup();
+    }
+
+    fn pause(_: *shakedown.Hook, base: std.Io) void {
+        std.Io.sleep(base, .fromMilliseconds(1), .awake) catch |err| switch (err) {
+            // A canceled wait is a write that comes sooner.
+            error.Canceled => {},
+        };
     }
 };
 
@@ -308,11 +333,13 @@ test "the drain starts at the child's end, beside a stream that is never empty" 
     var begun: [1]u8 = undefined;
     while (try child.stdoutFile().?.readStreaming(io, &.{&begun}) == 0) {}
     var buffer: [4096]u8 = undefined;
-    var out: Slow = .init(&buffer);
+    var out: Slow = undefined;
+    try out.init(&buffer);
+    defer out.deinit();
     var err = std.Io.Writer.Discarding.init(&.{});
     // Over before the timeout: a run that ends by it reaps the child too.
     const prompt: Deadline = .in(io, budget);
-    const ended = try child.exchangeInto(io, "", .{ .stdout = &out.writer, .stderr = &err.writer }, .{
+    const ended = try child.exchangeInto(io, "", .{ .stdout = &out.writer.interface, .stderr = &err.writer }, .{
         .timeout = within_budget,
         .drain = .literal("50ms"),
         .max_bytes = .fromRaw(std.math.maxInt(usize)),
@@ -333,9 +360,11 @@ test "the deadline holds for a child that never stops writing" {
     try watchdog.start(io);
     defer watchdog.deinit(io);
     var buffer: [4096]u8 = undefined;
-    var out: Slow = .init(&buffer);
+    var out: Slow = undefined;
+    try out.init(&buffer);
+    defer out.deinit();
     var err = std.Io.Writer.Discarding.init(&.{});
-    const ended = try child.exchangeInto(io, "", .{ .stdout = &out.writer, .stderr = &err.writer }, .{
+    const ended = try child.exchangeInto(io, "", .{ .stdout = &out.writer.interface, .stderr = &err.writer }, .{
         .timeout = Deadline.within(.fromMilliseconds(200)),
         .max_bytes = .fromRaw(std.math.maxInt(usize)),
     });
@@ -350,11 +379,13 @@ test "what a child wrote before it ended is read with no drain at all" {
     // still to be read by the slow writer.
     const said = input[0 .. 12 * 1024];
     var buffer: [1024]u8 = undefined;
-    var out: Slow = .init(&buffer);
+    var out: Slow = undefined;
+    try out.init(&buffer);
+    defer out.deinit();
     var err = std.Io.Writer.Discarding.init(&.{});
     var child = try spawn("end");
     defer child.deinit(io);
-    const ended = try child.exchangeInto(io, said, .{ .stdout = &out.writer, .stderr = &err.writer }, .{
+    const ended = try child.exchangeInto(io, said, .{ .stdout = &out.writer.interface, .stderr = &err.writer }, .{
         .timeout = within_budget,
         .drain = .fromRaw(0),
     });
