@@ -4,8 +4,8 @@
     "fork-spawn=true": 200,
     "measure=false": 199,
     "measure=true": 199,
-    "require-cgroups=false": 1,
-    "require-cgroups=true": 2
+    "require-root=false": 1,
+    "require-root=true": 2
   },
   "legs_seconds": {
     "ReleaseSafe": 73,
@@ -13,6 +13,14 @@
     "hardened": 20,
     "coverage": 6
   },
+  "jobs": [
+    {
+      "name": "tests that need root (Linux)",
+      "step": "root-tests",
+      "args": ["-Drequire-root", "-Dci-lint=false"],
+      "tiers": ["nightly"]
+    }
+  ],
   "compile_step": "check",
   "targets": [
     "x86_64-linux-gnu",

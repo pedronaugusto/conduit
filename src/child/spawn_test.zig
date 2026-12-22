@@ -1617,10 +1617,9 @@ fn setsidProgram() ?[]const u8 {
 /// child that leaves nothing behind, so a test can skip before it starts one
 /// that would, and that only a cgroup would end.
 fn cgroupsHere() !bool {
-    if (is_windows or !cgroup.supported) return false;
-    const here = setsidProgram() != null and try madeOne();
-    // `-Drequire-cgroups`: the run that is there to hold these tests.
-    if (!here and test_options.require_cgroups) return error.TestNoCgroupCouldBeMade;
+    const here = if (is_windows or !cgroup.supported) false else setsidProgram() != null and try madeOne();
+    // `-Drequire-root`: the run that is there to hold these tests.
+    if (!here and test_options.require_root) return error.TestNoCgroupCouldBeMade;
     return here;
 }
 
@@ -4737,10 +4736,8 @@ test "a child given a parent death signal ends with the thread that started it" 
 }
 
 test "a child given a parent death signal and another user's credentials ends with the thread that started it" {
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
-    // Only root may start a child as somebody else, and no CI job is root: this
-    // runs only by hand, `sudo zig-out/bin/conduit-tests` after `bay install-unit`.
-    if (std.c.getuid() != 0) return error.SkipZigTest;
+    // Only root may start a child as somebody else: `root-tests` is.
+    if (builtin.target.os.tag != .linux or std.c.getuid() != 0) return if (test_options.require_root) error.TestNotRoot else error.SkipZigTest;
     // The kernel clears the setting at either change, so each is one of its own.
     const nobody = 65534;
     for ([_]Child.Credentials{ .{ .uid = nobody }, .{ .gid = nobody }, .{ .uid = nobody, .gid = nobody } }) |credentials| {

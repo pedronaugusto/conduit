@@ -151,6 +151,9 @@ pub fn dev(b: *std.Build, tools: type) void {
         "test-filter",
         "Run only the tests whose fully qualified name contains one of these",
     ) orelse &[0][]const u8{};
+    // Where the tests that need root cannot run they skip; this makes that a
+    // failure, for the run that is there to hold them.
+    const require_root = b.option(bool, "require-root", "Fail, rather than skip, the tests that need root, or a cgroup, where they have none") orelse false;
 
     const test_module = b.createModule(.{
         .root_source_file = p.path("src/tests.zig"),
@@ -217,9 +220,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         // Measurements that print numbers rather than assert a behaviour, off
         // in the suite: `bay unit -Dmeasure -Dtest-filter=measures`.
         test_options.addOption(bool, "measure", b.option(bool, "measure", "Also run the measurements, which report numbers and assert nothing") orelse false);
-        // A host that cannot make a cgroup skips the tests that need one;
-        // this makes that a failure, for the run that is there to hold them.
-        test_options.addOption(bool, "require_cgroups", b.option(bool, "require-cgroups", "Fail, rather than skip, the cgroup tests where no cgroup can be made") orelse false);
+        test_options.addOption(bool, "require_root", require_root);
         test_module.addOptions("conduit_test_options", test_options);
     }
 
@@ -233,12 +234,26 @@ pub fn dev(b: *std.Build, tools: type) void {
     // two it was.
     const unit_step = b.step("unit", "Run the conduit tests, without the examples");
     unit_step.dependOn(&b.addRunArtifact(tests).step);
-    b.step("check-unit", "Compile the conduit tests without running them").dependOn(&tests.step);
-    // The suite as a program of its own, for a run as another user: only root
-    // may make a cgroup or a child of another user on most Linux machines, and
-    // no CI job is root, so those tests run by hand:
-    // `sudo zig-out/bin/conduit-tests`.
+    const check_unit = b.step("check-unit", "Compile the conduit tests without running them");
+    check_unit.dependOn(&tests.step);
     b.step("install-unit", "Install the test binary, to run it directly").dependOn(&b.addInstallArtifact(tests, .{}).step);
+
+    // Most Linux machines let only root make a cgroup or a child of another
+    // user, and the suite does not run as root: the tests of those two, as root,
+    // are CI's nightly job of their own. A program of their own, since Zig
+    // picks the tests as it compiles them.
+    const root_step = b.step("root-tests", "Run the Linux tests that need root, through sudo (with -Drequire-root)");
+    if (require_root) {
+        const root_tests = b.addTest(.{
+            .name = "conduit-root-tests",
+            .filters = &.{ "cgroup", "another user's credentials" },
+            .root_module = test_module,
+        });
+        check_unit.dependOn(&root_tests.step);
+        const as_root = b.addSystemCommand(&.{ "sudo", "-n" });
+        as_root.addArtifactArg2(root_tests, .{});
+        root_step.dependOn(&as_root.step);
+    } else root_step.dependOn(&b.addFail("root-tests takes -Drequire-root: without it a test that is not root on Linux skips").step);
 
     const test_step = b.step("test", "Run the conduit tests");
     test_step.dependOn(unit_step);

@@ -624,7 +624,7 @@ library; `conduit` itself imports it.
 
 | | Mechanism | Suite |
 |---|---|---|
-| Linux (glibc) | `posix_openpt`, `posix_spawn` or `fork` and `execve`; a cgroup v2 where writable and a private supervisor per contained child; opt-in process subreaper (`Orphans`, 5.4) | `ubuntu-latest`; not the tests that need root, which make a cgroup or a child of another user: those run only by hand, as below |
+| Linux (glibc) | `posix_openpt`, `posix_spawn` or `fork` and `execve`; a cgroup v2 where writable and a private supervisor per contained child; opt-in process subreaper (`Orphans`, 5.4) | `ubuntu-latest`, and nightly as root the tests that need it, of cgroups and of a child of another user |
 | Linux (musl) | the same | `ubuntu-latest`, built for `x86_64-linux-musl` against Zig's own musl |
 | macOS | the same | `macos-latest` |
 | Windows | `CreatePseudoConsole` and `CreateProcessW` | `windows-latest` |
@@ -693,9 +693,9 @@ bay hardened-tsan         # on x86_64 or aarch64 Linux: the suite under ThreadSa
 bay examples               # the examples alone
 zig fmt --check src examples build.zig
 bay test -Dtarget=x86_64-linux-musl  # on Linux: the suite on musl, linked statically
-bay install-unit -Drequire-cgroups && sudo zig-out/bin/conduit-tests
-                                 # on Linux, as root: the cgroup tests, which fail
-                                 # rather than skip where no cgroup can be made
+bay root-tests -Drequire-root    # on Linux, through sudo: the tests of cgroups and of a
+                                 # child of another user, which fail rather than skip
+                                 # where they are not root or no cgroup can be made
 ```
 
 Most of the suite starts a real child process and reaps it, and CI runs it in
