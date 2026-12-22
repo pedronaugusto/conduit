@@ -310,12 +310,15 @@ test "the drain starts at the child's end, beside a stream that is never empty" 
     var buffer: [4096]u8 = undefined;
     var out: Slow = .init(&buffer);
     var err = std.Io.Writer.Discarding.init(&.{});
+    // Over before the timeout: a run that ends by it reaps the child too.
+    const prompt: Deadline = .in(io, budget);
     const ended = try child.exchangeInto(io, "", .{ .stdout = &out.writer, .stderr = &err.writer }, .{
         .timeout = within_budget,
         .drain = .literal("50ms"),
         .max_bytes = .fromRaw(std.math.maxInt(usize)),
     });
     try testing.expect(Child.succeeded(ended.term));
+    try testing.expect(prompt.remainingMs(io) > 0);
     try testing.expect(!ended.timed_out);
     try testing.expect(ended.stdout_held);
 }
