@@ -137,6 +137,45 @@ test "exchange refuses input for a child with no stdin pipe and leaves it runnin
     try testing.expectEqualStrings("still here EOF", result.stdout());
 }
 
+test "output of a child with no output pipe is refused and the child runs on" {
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ test_options.input_fixture, "end" },
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .ignore, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    defer @import("../testing/support.zig").reap(&child, io);
+    try testing.expectError(error.NoOutputPipe, child.output(gpa, io, .{ .timeout = within_budget }));
+    try testing.expectEqual(null, try child.tryWait(io));
+    // Left alone, it ends as its input does.
+    child.closeStdin(io);
+    try testing.expectEqual(Child.Term{ .exited = 0 }, (try child.waitTimeout(io, within_budget)) orelse return error.TestChildDidNotExit);
+}
+
+test "output refuses a child whose one output pipe was taken" {
+    var child = try spawn("end");
+    defer child.deinit(io);
+    defer @import("../testing/support.zig").reap(&child, io);
+    var stdout = child.takeStdout().?;
+    defer stdout.deinit(io);
+    try testing.expectError(error.NoOutputPipe, child.output(gpa, io, .{ .timeout = within_budget }));
+    try testing.expectEqual(null, try child.tryWait(io));
+}
+
+test "exchange runs a child whose output is inherited" {
+    // A program that writes nothing: these are the test runner's own streams.
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ test_options.input_fixture, "exit" },
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .inherit, .stderr = .inherit } },
+    });
+    defer child.deinit(io);
+    defer @import("../testing/support.zig").reap(&child, io);
+    var result = try child.exchange(gpa, io, "input", .{ .timeout = within_budget });
+    defer result.deinit();
+    try testing.expect(Child.succeeded(result.term()));
+    try testing.expectEqualStrings("", result.stdout());
+    try testing.expectEqualStrings("", result.stderr());
+}
+
 test "output takes an allocator nobody shares" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();

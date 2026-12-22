@@ -2,8 +2,9 @@
 //! that says its number into each descriptor it was given above the
 //! standard three, one that answers over the channel its parent named, one
 //! that held some memory and stays until its input ends, one that says its
-//! input on its standard error once the input has ended, or one that never
-//! stops writing.
+//! input on its standard error once the input has ended, one that never
+//! stops writing, or one that writes its number to a file and stays, with
+//! another below it that does the same.
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = std.os.windows;
@@ -21,6 +22,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "hold")) return hold(init.io, try std.fmt.parseInt(usize, args[2], 10));
     if (std.mem.eql(u8, args[1], "said")) return said(init.io);
     if (std.mem.eql(u8, args[1], "flood")) return flood(init.io);
+    if (std.mem.eql(u8, args[1], "stay")) return stay(init, args);
     const input = std.Io.File.stdin();
     const output = std.Io.File.stdout();
     var buffer: [4096]u8 = undefined;
@@ -71,6 +73,16 @@ fn flood(io: std.Io) !void {
         error.BrokenPipe => return,
         else => return err,
     };
+}
+
+/// Writes its process id and a newline to the file its second argument names,
+/// starts one of itself for the third if there is one, and stays.
+fn stay(init: std.process.Init, args: []const [:0]const u8) !void {
+    const id = if (builtin.target.os.tag == .windows) windows.GetCurrentProcessId() else std.c.getpid();
+    var buffer: [32]u8 = undefined;
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[2], .data = try std.mem.print(&buffer, "{d}\n", .{id}) });
+    if (args.len > 3) _ = try std.process.spawn(init.io, .{ .argv = &.{ args[0], "stay", args[3] } });
+    try init.io.sleep(.fromSeconds(30), .awake);
 }
 
 /// Touches every page of `mib` MiB, gives them back, says `held`, and stays

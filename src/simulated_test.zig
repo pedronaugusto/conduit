@@ -109,6 +109,26 @@ const Cases = struct {
         try testing.expect(Child.succeeded(out.term()));
     }
 
+    fn wholeRun(io: Io) !void {
+        const minute: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } };
+        var out = try conduit.run(testing.allocator, io, .{ .argv = &.{"shout"}, .input = "quiet words", .timeout = minute });
+        defer out.deinit();
+        try testing.expectEqualStrings("QUIET WORDS", out.stdout());
+        try testing.expectEqualStrings("done\n", out.stderr());
+        try testing.expectEqual(@as(?u32, 3), Child.exitCode(out.term()));
+        // Whole at exactly what it wrote, and an error one byte short of it.
+        var full = try conduit.run(testing.allocator, io, .{ .argv = &.{"loud"}, .max_bytes = .fromRaw(400 * 256), .timeout = minute });
+        defer full.deinit();
+        try testing.expectEqual(@as(usize, 400 * 256), full.stderr().len);
+        try testing.expectError(error.StreamTooLong, conduit.run(testing.allocator, io, .{ .argv = &.{"loud"}, .max_bytes = .fromRaw(400 * 256 - 1), .timeout = minute }));
+        const before = Io.Timestamp.now(io, .awake);
+        try testing.expectError(error.Timeout, conduit.run(testing.allocator, io, .{
+            .argv = &.{"forever"},
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } },
+        }));
+        try testing.expect(Io.Timestamp.now(io, .awake).nanoseconds - before.nanoseconds >= std.time.ns_per_s);
+    }
+
     fn terminal(io: Io) !void {
         var pty = try Pty.open(testing.allocator, io, .{ .rows = 24, .cols = 80 });
         defer pty.close(io);
@@ -190,6 +210,10 @@ test "simulated: a child on pipes, its output collected and its exit code report
 
 test "simulated: a child that fills standard error before it writes standard output is collected whole" {
     _ = try runIn(5, Cases.stderrFirst);
+}
+
+test "simulated: a program run in one call, whole, too long, and out of time" {
+    _ = try runIn(6, Cases.wholeRun);
 }
 
 test "simulated: a child on a terminal sees one, and the master reads it to the end" {

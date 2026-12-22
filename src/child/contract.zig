@@ -797,16 +797,23 @@ pub const OutputOptions = struct {
     drain: std.Io.Duration = .fromSeconds(1),
 };
 
-/// What running a child to its end while its streams are read can meet.
-pub const RunError = error{
+/// What running a child to its end while its streams are read and kept can
+/// meet, however the run was asked for.
+pub const CollectedError = error{
+    OutOfMemory,
     /// A stream could not be read, for a reason other than ending.
     ReadFailed,
 } || WaitError || TryWaitError || WaitTimeoutError || KillError || std.Io.Cancelable;
 
-pub const OutputError = error{OutOfMemory} || RunError;
+pub const OutputError = CollectedError || error{
+    /// There is nothing to collect: neither of the child's output streams is a
+    /// pipe this `Child` holds, and the child is on no terminal. The child is
+    /// left running.
+    NoOutputPipe,
+};
 
 /// What a run whose streams go to `Sinks` can meet: a run's, and a writer's.
-pub const CollectError = RunError || std.Io.Writer.Error;
+pub const CollectError = CollectedError || std.Io.Writer.Error;
 
 /// What `Child.exchange` takes: `output`'s bounds, with one deadline over
 /// everything.
@@ -824,15 +831,20 @@ pub const ExchangeOptions = struct {
     drain: std.Io.Duration = .fromSeconds(1),
 };
 
-pub const ExchangeError = OutputError || error{
-    /// There is input to give and the child's standard input is not a pipe
-    /// this `Child` holds.
-    NoStdinPipe,
+/// What running a child to its end can meet when its input is written beside
+/// the reading.
+pub const FedError = CollectedError || error{
     /// There is input to give, and the `std.Io` implementation cannot write it
     /// on a task beside the run: the child would block on a full input pipe
     /// while its output waited to be read.
     ConcurrencyUnavailable,
 } || std.Io.File.Writer.Error;
+
+pub const ExchangeError = FedError || error{
+    /// There is input to give and the child's standard input is not a pipe
+    /// this `Child` holds.
+    NoStdinPipe,
+};
 
 /// Where `Child.exchangeInto` writes what the child writes: each read lands in
 /// the writer's buffer, and each writer is flushed once its stream is done.
@@ -858,13 +870,8 @@ pub const Ended = struct {
     stderr_held: bool,
 };
 
-pub const ExchangeIntoError = CollectError || error{
-    /// There is input to give and the child's standard input is not a pipe
-    /// this `Child` holds.
-    NoStdinPipe,
-    /// As `ExchangeError.ConcurrencyUnavailable`.
-    ConcurrencyUnavailable,
-} || std.Io.File.Writer.Error;
+/// What `Child.exchangeInto` can meet: `exchange`'s, and a writer's.
+pub const ExchangeIntoError = ExchangeError || std.Io.Writer.Error;
 
 /// What an `execve` that failed means, as one of `SpawnError`.
 ///

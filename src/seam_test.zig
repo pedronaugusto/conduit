@@ -57,6 +57,15 @@ fn everyEntry(io: Io) !void {
     try testing.expectEqualStrings("line\n", out.stdout());
     try testing.expect(Child.succeeded(out.term()));
 
+    // The same in one call, input included, and one that is out of time.
+    var ran = try conduit.run(gpa, io, .{ .argv = &.{"echo"}, .input = "line\n" });
+    defer ran.deinit();
+    try testing.expectEqualStrings("line\n", ran.stdout());
+    try testing.expectError(error.Timeout, conduit.run(gpa, io, .{
+        .argv = &.{"forever"},
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } },
+    }));
+
     // One that runs until it is signalled, waited for on the simulation's
     // clock, and one under a Reaper.
     var running = try Child.spawn(gpa, io, .{ .argv = &.{"forever"}, .stdio = .ignore });

@@ -7,6 +7,7 @@
 //!   believe it is talking to a terminal, right down to Ctrl-C arriving as
 //!   `SIGINT` — and also on pipes, on inherited streams, or on the null
 //!   device. It kills, reaps, waits, and collects what the child wrote.
+//! * `run` starts a program, gives it its input, and returns all it wrote.
 //! * `rawMode`, `winSize` and the rest are the terminal calls a full-screen
 //!   program needs on its own standard streams.
 //! * `spawnShell` is the user's shell on a pair, with the defaults every
@@ -102,6 +103,13 @@ comptime {
 pub const Pty = @import("pty.zig").Pty;
 /// A child process on a pseudo-terminal, on pipes, or on inherited streams.
 pub const Child = @import("child.zig").Child;
+/// A program run to its end in one call, on pipes, and all it wrote. Its
+/// answer is whole or an error: `Child.output` is for a part of one.
+pub const run = @import("run.zig").run;
+/// The options `run` takes.
+pub const RunOptions = @import("run.zig").RunOptions;
+/// What `run` can meet.
+pub const RunError = @import("run.zig").RunError;
 /// A child written down (`Child.record`), kept as one line of text, and ended
 /// by a later run of the program that reads it back.
 pub const Record = @import("record.zig").Record;

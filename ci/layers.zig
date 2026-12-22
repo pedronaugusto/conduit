@@ -74,6 +74,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     } },
     .{ .name = "reaping and shells", .patterns = &.{
         "src/reaper.zig",
+        "src/run.zig",
         "src/shell.zig",
     } },
     .{ .name = "public", .patterns = &.{
@@ -151,6 +152,7 @@ pub const required = [_][]const u8{
     "src/find.zig",
     "src/proxy.zig",
     "src/reaper.zig",
+    "src/run.zig",
     "src/shell.zig",
     "src/conduit.zig",
     "src/tests.zig",

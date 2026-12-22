@@ -1521,16 +1521,23 @@ pub const Child = struct {
     /// is a run ended, so the child and what it started are killed and reaped
     /// before the error comes back, and no caller is left holding a process it
     /// can no longer wait for. `deinit` is still the caller's to make.
+    ///
+    /// A child with no output for this process to read, neither stream a pipe
+    /// this `Child` holds and no terminal, is `error.NoOutputPipe`: the call is
+    /// refused before it starts and leaves the child running, so an empty
+    /// answer means a program that said nothing. `wait` is for such a child.
     pub fn output(
         child: *Child,
         gpa: Allocator,
         io: std.Io,
         options: OutputOptions,
     ) OutputError!Output {
+        // A call refused for how the child was made leaves it as it was.
+        if (child.stdoutFile() == null and child.stderrFile() == null) return error.NoOutputPipe;
         var collecting: Collecting = undefined;
         collecting.init(gpa);
         defer collecting.deinit();
-        const ended = child.collectInto(io, collecting.sinks(), options, null) catch |failure| switch (failure) {
+        const ended = child.collectInto(io, collecting.sinks(), options, null, .drop) catch |failure| switch (failure) {
             // An allocating writer fails only for want of memory.
             error.WriteFailed => return error.OutOfMemory,
             else => |e| return e,
@@ -1578,6 +1585,18 @@ pub const Child = struct {
         }
     };
 
+    /// What a run makes of a stream that goes past `max_bytes`.
+    const Excess = enum {
+        /// The rest is read and dropped, and the child runs on: `output` and
+        /// `exchange`, which keep what fitted and say what was cut.
+        drop,
+        /// The child is ended at once, as its output can no longer be had
+        /// whole: `conduit.run`, whose answer is all of it or an error. What a
+        /// child that ended in time wrote is then read to its end even at the
+        /// deadline, which bounds the child and the drain after it.
+        end,
+    };
+
     /// Runs the child to the end with its streams written into `sinks`, the
     /// one way `output` and `exchangeInto` read them: with `until` a deadline
     /// over the whole of it, by which the run's own timeout and every drain
@@ -1588,6 +1607,7 @@ pub const Child = struct {
         sinks: Sinks,
         options: OutputOptions,
         until: ?Deadline,
+        excess: Excess,
     ) CollectError!Ended {
         // A call refused for how the child was made leaves it as it was.
         if (child.readsAlone()) return error.Unsupported;
@@ -1599,22 +1619,22 @@ pub const Child = struct {
         const published = try child.result();
         // A simulated child's streams and end are the simulation's: no
         // system call is made for them.
-        if (child.state.simulated != null) return child.outputSimulated(io, sinks, options, until, published);
+        if (child.state.simulated != null) return child.outputSimulated(io, sinks, options, until, excess, published);
         // A published term needs only stream draining. Never register an OS
         // watch on the retired number, which may already name a stranger.
-        if (published != null) return child.outputPolled(io, sinks, options, until, null, published);
-        if (is_windows) return child.outputPolled(io, sinks, options, until, .{ .object = child.state.spawned }, null);
-        if (child.exitWatch()) |watch| return child.outputPolled(io, sinks, options, until, .{ .process = watch }, null);
+        if (published != null) return child.outputPolled(io, sinks, options, until, excess, null, published);
+        if (is_windows) return child.outputPolled(io, sinks, options, until, excess, .{ .object = child.state.spawned }, null);
+        if (child.exitWatch()) |watch| return child.outputPolled(io, sinks, options, until, excess, .{ .process = watch }, null);
         // No watch was had when it was spawned: one is opened now, as a wait
         // opens one (`exit.wait`).
         var opened = reactor.Process.open(io, child.state.spawned.pid()) catch |err| switch (err) {
             // Reaped already, or about to be, by a task holding its reap: it
             // has ended, and its term is read as the streams are drained.
-            error.ProcessNotFound => return child.outputPolled(io, sinks, options, until, null, null),
+            error.ProcessNotFound => return child.outputPolled(io, sinks, options, until, excess, null, null),
             error.SystemResources, error.Unsupported, error.Unexpected => return error.Unexpected,
         };
         defer opened.close(io);
-        return child.outputPolled(io, sinks, options, until, .{ .process = &opened }, null);
+        return child.outputPolled(io, sinks, options, until, excess, .{ .process = &opened }, null);
     }
 
     pub const ExchangeOptions = contract.ExchangeOptions;
@@ -1684,8 +1704,21 @@ pub const Child = struct {
         options: ExchangeOptions,
     ) ExchangeIntoError!Ended {
         // A call refused for how it was made leaves the child as it was.
+        if (input.len != 0 and child.state.stdin == null) return error.NoStdinPipe;
+        return child.feedAndCollect(io, input, sinks, options, .drop);
+    }
+
+    /// The body of `exchangeInto` and of `conduit.run`: `input`, for which the
+    /// child has a pipe when there is any, written beside the reading.
+    fn feedAndCollect(
+        child: *Child,
+        io: std.Io,
+        input: []const u8,
+        sinks: Sinks,
+        options: ExchangeOptions,
+        excess: Excess,
+    ) (contract.FedError || std.Io.Writer.Error)!Ended {
         const state = child.state;
-        if (input.len != 0 and state.stdin == null) return error.NoStdinPipe;
         if (child.readsAlone()) return error.Unsupported;
         errdefer child.abandon(io);
         const until = Deadline.fromTimeout(io, options.timeout);
@@ -1706,7 +1739,7 @@ pub const Child = struct {
             .max_bytes = options.max_bytes,
             .grace = .zero,
             .drain = options.drain,
-        }, until);
+        }, until, excess);
         // The child has ended. What still holds its input is not the child,
         // and a write to it is not waited for.
         group.cancel(io);
@@ -1924,6 +1957,7 @@ pub const Child = struct {
         child: *Child,
         options: OutputOptions,
         until: ?Deadline,
+        excess: Excess,
         collectors: [2]*Collector,
         /// How the child ended, once it has been reaped.
         term: ?Term,
@@ -1938,11 +1972,12 @@ pub const Child = struct {
         /// is told once the child itself has been reaped (`killWait`).
         walk_failed: bool = false,
 
-        fn init(child: *Child, io: std.Io, options: OutputOptions, until: ?Deadline, collectors: [2]*Collector, published: ?Term) Run {
+        fn init(child: *Child, io: std.Io, options: OutputOptions, until: ?Deadline, excess: Excess, collectors: [2]*Collector, published: ?Term) Run {
             return .{
                 .child = child,
                 .options = options,
                 .until = until,
+                .excess = excess,
                 .collectors = collectors,
                 .term = published,
                 .due = runDeadline(io, options, until),
@@ -1952,7 +1987,9 @@ pub const Child = struct {
         /// One look at the child between reads, `ended` once its end may be
         /// there to reap. True once the run is over: the child has been
         /// reaped, and its streams are finished, or the drain is and what the
-        /// child left in them has been read, or `until` has come.
+        /// child left in them has been read, or `until` has come. A run that needs
+        /// its output whole is over at the child's end once some of it was
+        /// dropped, and at `until` only once what the child left is read.
         fn over(run: *Run, io: std.Io, ended: bool) CollectError!bool {
             try std.Io.checkCancel(io);
             // Through the reap claim: a task holding it (a `Reaper`, or a
@@ -1960,12 +1997,13 @@ pub const Child = struct {
             if (run.term == null and ended) run.term = try run.child.tryWait(io);
             if (run.term == null) try run.endWhenDue(io);
             if (run.term == null) return false;
+            if (run.spoiled()) return true;
             if (run.drain == null) {
                 run.drain = drainDeadline(io, run.options, run.until);
                 for (run.collectors) |collector| collector.childEnded();
             }
             if (run.collectors[0].done and run.collectors[1].done) return true;
-            if (run.until) |at| if (at.remainingMs(io) == 0) return true;
+            if (run.excess == .drop) if (run.until) |at| if (at.remainingMs(io) == 0) return true;
             return run.past(io) and run.collectors[0].settled() and run.collectors[1].settled();
         }
 
@@ -1976,10 +2014,11 @@ pub const Child = struct {
 
         /// Asks a child whose time is up to end, and makes it once the grace
         /// is up too. One whose stream cannot be read may fill that pipe and
-        /// block on it, so it is made to at once.
+        /// block on it, so it is made to at once, and so is one whose output
+        /// is no longer whole and has to be.
         fn endWhenDue(run: *Run, io: std.Io) CollectError!void {
             if (run.stage == .forced) return;
-            const broken = run.unreadable();
+            const broken = run.unreadable() or run.spoiled();
             if (!broken and (run.due orelse return).remainingMs(io) != 0) return;
             // A child that has already ended is reaped rather than signalled,
             // and its time did not run out.
@@ -2004,6 +2043,11 @@ pub const Child = struct {
 
         fn unreadable(run: *const Run) bool {
             return run.collectors[0].readFailed() or run.collectors[1].readFailed();
+        }
+
+        /// Whether the output had to be whole and some of it was dropped.
+        fn spoiled(run: *const Run) bool {
+            return run.excess == .end and (run.collectors[0].truncated or run.collectors[1].truncated);
         }
 
         /// The streams are finished, so it is only the child's end that is
@@ -2238,6 +2282,7 @@ pub const Child = struct {
         sinks: Sinks,
         options: OutputOptions,
         until: ?Deadline,
+        excess: Excess,
         exit: ?reactor.Waitable,
         published: ?Term,
     ) CollectError!Ended {
@@ -2260,7 +2305,7 @@ pub const Child = struct {
         // Runs first: no call is outstanding into a buffer that goes.
         defer reads.stop();
 
-        var run: Run = .init(child, io, options, until, collectors, published);
+        var run: Run = .init(child, io, options, until, excess, collectors, published);
         var ended = exit == null and published == null;
         var first: u1 = 0;
         var lag_ms: u32 = 1;
@@ -2333,6 +2378,7 @@ pub const Child = struct {
         sinks: Sinks,
         options: OutputOptions,
         until: ?Deadline,
+        excess: Excess,
         published: ?Term,
     ) CollectError!Ended {
         var out = Collector.init(sinks.stdout);
@@ -2352,7 +2398,7 @@ pub const Child = struct {
         var buffers: [2][1][]u8 = undefined;
         var armed: [2]bool = @splat(false);
 
-        var run: Run = .init(child, io, options, until, collectors, published);
+        var run: Run = .init(child, io, options, until, excess, collectors, published);
         var lag_ms: u32 = 1;
         while (!try run.over(io, true)) {
             if (out.done and err.done) {
@@ -2833,7 +2879,7 @@ pub const Child = struct {
         var collecting: Collecting = undefined;
         collecting.init(testing.allocator);
         defer collecting.deinit();
-        try testing.expectError(error.ReadFailed, child.collectInto(io, collecting.sinks(), .{}, null));
+        try testing.expectError(error.ReadFailed, child.collectInto(io, collecting.sinks(), .{}, null, .drop));
         try testing.expect((try child.tryWait(io)) != null);
     }
 
@@ -2868,7 +2914,7 @@ pub const Child = struct {
         var collecting: Collecting = undefined;
         collecting.init(testing.allocator);
         defer collecting.deinit();
-        const ended = try child.collectInto(io, collecting.sinks(), .{ .drain = .fromMilliseconds(20) }, null);
+        const ended = try child.collectInto(io, collecting.sinks(), .{ .drain = .fromMilliseconds(20) }, null, .drop);
         const took = start.durationTo(std.Io.Clock.awake.now(io));
         // Said whole on a failure: a drain that ended early, with the writer
         // gone, is the writer's doing, not the drain's (seen once on Windows
@@ -2887,6 +2933,32 @@ pub const Child = struct {
             });
             return error.TestUnexpectedResult;
         }
+    }
+
+    test "a child that ended in time is read whole at the deadline when its output has to be whole" {
+        if (is_windows) return error.SkipZigTest;
+        const testing = std.testing;
+        const io = testing.io;
+        const sys = door.of(io).?;
+        var child = try spawn(testing.allocator, io, .{
+            .argv = &.{ "/bin/echo", "said in time" },
+            .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .ignore } },
+        });
+        defer child.deinit(io);
+        defer @import("testing/support.zig").reap(&child, io);
+        const patience: Deadline = .in(io, .fromSeconds(5));
+        while (child_exit.ask(sys, child.state.spawned) == .running) {
+            if (patience.remainingMs(io) == 0) return error.TestChildDidNotExit;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        // Its end and all it wrote are there to be had, and the deadline has come.
+        var collecting: Collecting = undefined;
+        collecting.init(testing.allocator);
+        defer collecting.deinit();
+        const ended = try child.collectInto(io, collecting.sinks(), .{ .grace = .zero }, Deadline.in(io, .zero), .end);
+        try testing.expect(succeeded(ended.term));
+        try testing.expect(!ended.timed_out);
+        try testing.expectEqualStrings("said in time\n", collecting.out.written());
     }
 
     test "a reap reported elsewhere retires the identity before kill can use its number" {
@@ -2966,6 +3038,28 @@ pub const ReapHold = struct {
         child.releaseReap(io);
     }
 };
+
+/// The body of `conduit.run`: `Child.exchange` for a child whose output has to
+/// be whole. The child has a pipe for its standard input when there is `input`.
+/// One that writes past `max_bytes` is ended at once and the `Output` says it
+/// was cut. The child is reaped when this returns, an error included.
+pub fn exchangeWhole(
+    child: *Child,
+    gpa: Allocator,
+    io: std.Io,
+    input: []const u8,
+    options: contract.ExchangeOptions,
+) contract.FedError!Child.Output {
+    var collecting: Child.Collecting = undefined;
+    collecting.init(gpa);
+    defer collecting.deinit();
+    const ended = child.feedAndCollect(io, input, collecting.sinks(), options, .end) catch |failure| switch (failure) {
+        // An allocating writer fails only for want of memory.
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
+    return collecting.output(gpa, ended);
+}
 
 pub const test_access = if (builtin.is_test) struct {
     pub const SignalProbe = Child.SignalProbe;
