@@ -345,7 +345,7 @@ test "what a child wrote before it ended is read with no drain at all" {
     defer gpa.free(input);
     // Less than any pipe holds, so the child can end while most of it is
     // still to be read by the slow writer.
-    const said = input[0..12 * 1024];
+    const said = input[0 .. 12 * 1024];
     var buffer: [1024]u8 = undefined;
     var out: Slow = .init(&buffer);
     var err = std.Io.Writer.Discarding.init(&.{});
