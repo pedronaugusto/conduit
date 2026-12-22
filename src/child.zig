@@ -50,6 +50,9 @@ const is_windows = builtin.target.os.tag == .windows;
 const win32 = @import("win32");
 const tree = @import("tree.zig");
 const cgroups = @import("cgroup.zig");
+const Record = @import("record.zig").Record;
+const createdAt = @import("record.zig").createdAt;
+const isCgroupPath = @import("record.zig").isCgroupPath;
 const child_exit = @import("exit.zig");
 const reactor = @import("reactor");
 const orphans = @import("orphans.zig").Orphans;
@@ -419,6 +422,55 @@ pub const Child = struct {
         return memory_impl.of(state.sys.?, if (is_windows) state.spawned else state.process_id);
     }
 
+    pub const RecordError = contract.RecordError;
+
+    /// The child written down, for a later run of the program to end it by
+    /// should this one end without doing so (`conduit.Record`). `buffer` holds
+    /// the cgroup's path and must outlive the record.
+    ///
+    /// Read under the child's identity, so never of another process given its
+    /// number since. Call it between `spawn` and `Reaper.start`, and write the
+    /// text down before the child is given work. A child that has ended and is
+    /// not yet reaped still has a record, since what it left may run on.
+    pub fn record(child: *const Child, buffer: *[Record.path_max]u8) RecordError!Record {
+        const state = child.state;
+        if (state.simulated != null) return error.Unsupported;
+        state.identity.lock();
+        defer state.identity.unlock();
+        if (state.reaped.load(.acquire) == .reaped or state.identity_retired) return error.ProcessEnded;
+        const sys = state.sys.?;
+        if (comptime is_windows) return .{
+            .pid = state.process_id,
+            .start = createdAt(sys, state.spawned) orelse return error.IdentityUnavailable,
+            .boot = null,
+            .leads_group = state.pgid != null,
+        };
+
+        const started = (try tree.startOf(sys, state.process_id)) orelse {
+            // A supervisor reaps the root last, once nothing else is left.
+            if (comptime State.supervised) if (state.supervisor != null) return error.ProcessEnded;
+            return error.IdentityUnavailable;
+        };
+        var written: Record = .{
+            .pid = state.process_id,
+            .start = started.time,
+            .boot = cgroups.bootIdentityOf(sys),
+            .leads_group = state.pgid != null,
+        };
+        if (comptime State.supervised) if (state.supervisor) |owner| {
+            // The supervisor reaps the root, so the number could be another's
+            // by now. While the root is there it is the supervisor's child.
+            if (tree.parentOf(sys, state.process_id) != owner.record.pid) return error.IdentityUnavailable;
+            written.supervisor = .{ .pid = owner.record.pid, .start = owner.record.start };
+        };
+        if (state.cgroup.active()) {
+            const path = state.cgroup.path(buffer) orelse return error.IdentityUnavailable;
+            if (!isCgroupPath(path)) return error.IdentityUnavailable;
+            written.cgroup = .{ .id = state.cgroup.id() orelse return error.IdentityUnavailable, .path = path };
+        }
+        return written;
+    }
+
     /// Containment facts for a survivor record, with no owned handles.
     /// The cgroup path borrows the buffer passed to containment; everything else
     /// is copied. Keep that buffer with the record, independently of this Child.
@@ -439,17 +491,17 @@ pub const Child = struct {
     pub fn containment(child: *const Child, buffer: []u8) ContainmentError!Containment {
         const sys = child.state.sys;
         const state = child.state;
-        var record: Containment = .{ .group = state.pgid };
+        var facts: Containment = .{ .group = state.pgid };
         if (comptime State.supervised) if (state.supervisor) |owner| {
-            record.supervisor = owner.record;
+            facts.supervisor = owner.record;
         };
         if (comptime !is_windows) if (state.cgroup.active()) {
             const path = state.cgroup.path(buffer) orelse return error.BufferTooSmall;
             const id = state.cgroup.id() orelse return error.IdentityUnavailable;
             const boot = cgroups.bootIdentityOf(sys.?) orelse return error.IdentityUnavailable;
-            record.cgroup = .{ .path = path, .id = id, .boot = boot };
+            facts.cgroup = .{ .path = path, .id = id, .boot = boot };
         };
-        return record;
+        return facts;
     }
 
     /// The published answer without asking the OS to reap. Safe alongside a wait
@@ -854,8 +906,8 @@ pub const Child = struct {
     fn reapSimulated(child: *Child, io: std.Io, timeout: std.Io.Timeout) WaitTimeoutError!?Term {
         if (child.settled()) |term| return term;
         const route = seam.routeOf(io) orelse return error.Unexpected;
-        var record = child.state.simulated.?.get();
-        const ended = route.waitFor(&record, timeout) catch |err| return switch (err) {
+        var process = child.state.simulated.?.get();
+        const ended = route.waitFor(&process, timeout) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
             else => error.Unexpected,
         };
@@ -866,8 +918,8 @@ pub const Child = struct {
     fn pollSimulated(child: *Child, io: std.Io) TryWaitError!?Term {
         if (child.settled()) |term| return term;
         const route = seam.routeOf(io) orelse return error.Unexpected;
-        var record = child.state.simulated.?.get();
-        const ended = route.poll(&record) catch return error.Unexpected;
+        var process = child.state.simulated.?.get();
+        const ended = route.poll(&process) catch return error.Unexpected;
         return child.publishSimulated(ended);
     }
 
@@ -974,8 +1026,8 @@ pub const Child = struct {
             if (child.settled() != null) return;
             if (!signal.valid()) return error.Unsupported;
             const route = seam.routeOf(io) orelse return error.Unexpected;
-            const record = simulated.get();
-            if (child_simulated.termOf(signal)) |term| route.end(&record, term);
+            const process = simulated.get();
+            if (child_simulated.termOf(signal)) |term| route.end(&process, term);
             return;
         }
         // Never wait for an exit here. Whoever holds identity is only delivering

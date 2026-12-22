@@ -217,6 +217,19 @@ pub fn dev(b: *std.Build, tools: type) void {
             }),
         });
         test_options.addOptionPath("tty_fixture", tty_fixture.getEmittedBin());
+        // A program that writes its child down, for the tests to kill: it is
+        // built on the package a consumer gets.
+        const owner_fixture = b.addExecutable(.{
+            .name = "conduit-owner-fixture",
+            .root_module = b.createModule(.{
+                .root_source_file = p.path("src/testing/owner_process.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = link_libc,
+                .imports = &.{.{ .name = "conduit", .module = module }},
+            }),
+        });
+        test_options.addOptionPath("owner_fixture", owner_fixture.getEmittedBin());
         // Measurements that print numbers rather than assert a behaviour, off
         // in the suite: `bay unit -Dmeasure -Dtest-filter=measures`.
         test_options.addOption(bool, "measure", b.option(bool, "measure", "Also run the measurements, which report numbers and assert nothing") orelse false);
@@ -246,7 +259,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     if (require_root) {
         const root_tests = b.addTest(.{
             .name = "conduit-root-tests",
-            .filters = &.{ "cgroup", "another user's credentials" },
+            .filters = &.{ "cgroup", "another user's credentials", "whose owner was killed" },
             .root_module = test_module,
         });
         check_unit.dependOn(&root_tests.step);

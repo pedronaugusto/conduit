@@ -291,7 +291,9 @@ fn provenBelow(sys: door.System, gpa: std.mem.Allocator, root: *const Process, c
     return false;
 }
 
-fn parentOf(sys: door.System, pid: posix.pid_t) ?posix.pid_t {
+/// The parent of the process at `pid` now; null where no process is there or
+/// the system has no cheap way to ask.
+pub fn parentOf(sys: door.System, pid: posix.pid_t) ?posix.pid_t {
     if (comptime builtin.target.os.tag == .linux) return (processRelationLinux(sys, pid) orelse return null).ppid;
     if (comptime builtin.target.os.tag == .macos) {
         var info: ProcBsdInfo = undefined;
@@ -594,24 +596,37 @@ fn startTimeImpl(io: std.Io, pid: posix.pid_t) StartTimeError!?u64 {
 
 /// `startTime` on leave already had.
 pub fn startTimeOf(sys: door.System, pid: posix.pid_t) StartTimeError!?u64 {
+    const found = (try startOf(sys, pid)) orelse return null;
+    return if (found.ended) null else found.time;
+}
+
+/// When a process started, and whether it still runs.
+pub const Start = struct {
+    /// As `startTime` gives it.
+    time: u64,
+    /// It has ended and waits to be reaped: its number is still its own.
+    ended: bool,
+};
+
+/// The start of the process at `pid`, one that has ended and is not yet reaped
+/// included; null when there is none.
+pub fn startOf(sys: door.System, pid: posix.pid_t) StartTimeError!?Start {
     switch (builtin.target.os.tag) {
         .linux => {
             const relation = processRelationLinux(sys, pid) orelse return null;
-            if (relation.state == 'Z' or relation.state == 'X') return null;
-            return relation.start;
+            return .{ .time = relation.start orelse return null, .ended = relation.state == 'Z' or relation.state == 'X' };
         },
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
             var info: ProcBsdInfo = undefined;
-            const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo) });
+            // The one says a process that has ended is asked for too.
+            const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 1, &info, @sizeOf(ProcBsdInfo) });
             if (written != @sizeOf(ProcBsdInfo)) return null;
-            if (info.status == proc_status_zombie) return null;
-            return darwinStart(info.start_tvsec, info.start_tvusec);
+            return .{ .time = darwinStart(info.start_tvsec, info.start_tvusec) orelse return null, .ended = info.status == proc_status_zombie };
         },
         .freebsd => {
             if (!freebsd.supported) return error.Unsupported;
             const entry = freebsd.process(sys, pid) orelse return null;
-            if (entry.zombie) return null;
-            return entry.start;
+            return .{ .time = entry.start orelse return null, .ended = entry.zombie };
         },
         else => return error.Unsupported,
     }
@@ -884,6 +899,107 @@ fn killRecordedImpl(io: std.Io, options: RecordedOptions) KillRecordedError!bool
     }
     if (unproven) return error.Unproven;
     return true;
+}
+
+/// What `endStarted` can meet.
+pub const EndStartedError = error{
+    /// The process, or one proven to be below it, did not end after its KILL,
+    /// or may not be signalled by this one.
+    UnableToEnd,
+    /// The walk could not hold the tree. Nothing was signalled.
+    OutOfMemory,
+} || std.Io.Cancelable;
+
+/// What `endStarted` found.
+pub const EndedStarted = enum {
+    /// The process ran, and it and all below it has ended.
+    ended,
+    /// No process that started then runs at that number.
+    gone,
+    /// The process ran, and something the walk met could not be proven to be
+    /// below it, or the process ended before its tree could be. What was
+    /// proven has ended.
+    unproven,
+};
+
+/// How long a process has to end once it has been sent KILL.
+pub const after_kill: Duration = .literal("1s");
+
+/// Ends the process that started at `since` under the number `pid`, and every
+/// descendant still provably below it: each is captured while the process
+/// runs, asked with TERM, given `grace` and sent KILL through the identity it
+/// is held by, deepest first. A process whose parent links do not prove it
+/// one of them is not signalled.
+pub fn endStarted(io: std.Io, sys: door.System, pid: posix.pid_t, since: u64, grace: Duration) EndStartedError!EndedStarted {
+    var root = (captureStartedProcess(sys, pid, since) catch |err| switch (err) {
+        error.Unsupported => return .unproven,
+    }) orelse {
+        // Not held, and yet still there: one this process may not signal.
+        const there = startTimeOf(sys, pid) catch return .unproven;
+        return if (pid > 1 and there == since) error.UnableToEnd else .gone;
+    };
+    defer root.deinit();
+    if (builtin.is_test and testing_hook.walk.load(.monotonic) == .full) return error.OutOfMemory;
+    var storage: [64 * 1024]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&storage);
+    const gpa = scratch.allocator();
+    var found: std.ArrayList(Process) = .empty;
+    defer {
+        for (found.items) |*process| process.deinit();
+        found.deinit(gpa);
+    }
+    try collect(sys, gpa, root.pid, null, &found);
+
+    var unproven = false;
+    var proven: std.ArrayList(bool) = .empty;
+    defer proven.deinit(gpa);
+    const own = sys.call(c.getpid, .{});
+    for (found.items) |*process| {
+        const below = process.pid > 1 and process.pid != own and try provenBelow(sys, gpa, &root, process);
+        try proven.append(gpa, below);
+        if (!below and process.alive()) unproven = true;
+    }
+    // Every link above was proven against a root that was still there.
+    if (!root.alive()) return .unproven;
+
+    var i = found.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (proven.items[i]) _ = found.items[i].signal(.TERM);
+    }
+    _ = root.signal(.TERM);
+
+    const asked: Deadline = .after(io, grace);
+    for (found.items, proven.items) |*process, below| {
+        if (below) _ = try process.wait(io, asked.toTimeout());
+    }
+    _ = try root.wait(io, asked.toTimeout());
+
+    i = found.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (proven.items[i]) try killHeld(Process, &found.items[i]);
+    }
+    try killHeld(Process, &root);
+
+    const made: Deadline = .after(io, after_kill);
+    for (found.items, proven.items) |*process, below| {
+        if (below and !try process.wait(io, made.toTimeout())) return error.UnableToEnd;
+    }
+    if (!try root.wait(io, made.toTimeout())) return error.UnableToEnd;
+    return if (unproven) .unproven else .ended;
+}
+
+/// Whether this process runs below the one that started at `since` under the
+/// number `pid`: what would end that one's tree would end this process.
+pub fn runsBelow(sys: door.System, pid: posix.pid_t, since: u64) bool {
+    if ((startTimeOf(sys, pid) catch return false) != since) return false;
+    var current = sys.call(c.getpid, .{});
+    while (parentOf(sys, current)) |parent| : (current = parent) {
+        if (parent <= 1 or parent == current) return false;
+        if (parent == pid) return true;
+    }
+    return false;
 }
 
 /// The signal goes through the held identity, so delivery is proof that this

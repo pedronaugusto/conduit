@@ -44,6 +44,8 @@ fn everyEntry(io: Io) !void {
     defer child.deinit(io);
     try testing.expectEqual(@as(?conduit.Term, null), try child.tryWait(io));
     try testing.expectError(error.Unsupported, child.memory());
+    var record_path: [conduit.Record.path_max]u8 = undefined;
+    try testing.expectError(error.Unsupported, child.record(&record_path));
     var one: [1]u8 = undefined;
     try testing.expectError(error.Unsupported, conduit.readAvailable(io, child.stdoutFile().?, &one));
     try testing.expect(!conduit.isTty(io, child.stdinFile().?.handle));
@@ -113,6 +115,16 @@ fn everyEntry(io: Io) !void {
     try testing.expectEqual(@as(?[36]u8, null), conduit.bootIdentity(io));
     try testing.expectEqual(@as(?conduit.Cgroup.Recorded, null), conduit.Cgroup.openRecorded(io, "/conduit-none/x", 1));
     try testing.expect(conduit.Cgroup.prepare(io) == null);
+    // One naming a supervisor and a cgroup too: every part of it is refused.
+    const recorded: conduit.Record = .{
+        .pid = 2,
+        .start = 1,
+        .boot = null,
+        .leads_group = true,
+        .supervisor = .{ .pid = 3, .start = 1 },
+        .cgroup = .{ .id = 1, .path = "/conduit-none/conduit-1-1" },
+    };
+    try testing.expectEqual(conduit.Record.Outcome.unproven, try recorded.end(io, .{}));
     if (!is_windows) {
         try testing.expectError(error.Unsupported, conduit.startTime(io, 1));
         try testing.expectError(error.Unsupported, conduit.captureStarted(io, 1, 1));

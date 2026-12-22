@@ -326,8 +326,8 @@ pub const SpawnOptions = struct {
     ///
     /// Anywhere else it is `error.Unsupported`: macOS has no such thing, and
     /// a program there that must not leave children behind a crash keeps
-    /// their pids and start times (`conduit.startTime`) and ends them the
-    /// next time it runs.
+    /// each one's record (`Child.record`) and ends it (`conduit.Record.end`)
+    /// the next time it runs.
     parent_death_signal: ?Signal = null,
 };
 
@@ -592,6 +592,16 @@ pub const SpawnError = error{
 
 /// What `finish` can meet: ending an unfinished contained scope is `killWait`.
 pub const FinishError = KillWaitError;
+
+/// What `Child.record` can meet.
+pub const RecordError = error{
+    /// The child has been reaped: there is nothing to write down.
+    ProcessEnded,
+    /// The system would not say who the child, its supervisor or its cgroup is.
+    IdentityUnavailable,
+    /// No identity exists here: 32-bit FreeBSD, the other BSDs, a simulated child.
+    Unsupported,
+};
 
 /// Containment facts for a survivor record, with no owned handles.
 /// The cgroup path borrows the buffer passed to containment; everything else

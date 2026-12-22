@@ -52,6 +52,9 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/tree.zig",
         "src/child/windows/completion.zig",
     } },
+    .{ .name = "records", .patterns = &.{
+        "src/record.zig",
+    } },
     .{ .name = "descendant owners", .patterns = &.{
         "src/orphans.zig",
         "src/lineage.zig",
@@ -91,6 +94,7 @@ pub const modules: []const gantry.NamedModule = &.{
     .{ .name = "win32", .path = "src/win32.zig" },
     .{ .name = "libc", .path = "src/libc.zig" },
     .{ .name = "conduit.testing", .path = "src/testing.zig" },
+    .{ .name = "conduit", .path = "src/conduit.zig" },
 };
 pub const references: []const gantry.rules.ReferenceRule = &.{
     .{ .name = "named dependencies", .unresolved_only = true, .except_targets = &.{
@@ -136,6 +140,7 @@ pub const required = [_][]const u8{
     "src/child/stdio_plan.zig",
     "src/tree.zig",
     "src/child/windows/completion.zig",
+    "src/record.zig",
     "src/orphans.zig",
     "src/lineage.zig",
     "src/child/posix/spawn.zig",

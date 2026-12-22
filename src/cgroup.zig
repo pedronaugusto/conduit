@@ -238,25 +238,7 @@ const Place = struct {
     }
 
     fn find(sys: door.System, place: *Found) bool {
-        var own_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const own = ownCgroup(sys, &own_buffer) orelse return false;
-        var mount_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const mount = cgroup2Mount(sys, &mount_buffer, &root_buffer) orelse return false;
-
-        // The hierarchy may be mounted from below its root (a bind mount of a
-        // subtree), in which case this process's path starts with it.
-        const below: []const u8 = if (std.mem.eql(u8, mount.root, "/"))
-            own
-        else if (std.mem.startsWith(u8, own, mount.root) and
-            (own.len == mount.root.len or own[mount.root.len] == '/'))
-            own[mount.root.len..]
-        else
-            return false;
-        const joined = std.mem.printSentinel(&place.buffer, "{s}{s}", .{
-            mount.point,
-            if (std.mem.eql(u8, below, "/")) "" else below,
-        }, 0) catch return false;
+        const joined = (ownDirectory(sys, &place.buffer) orelse return false).path;
         place.len = joined.len;
 
         // A kernel with no `cgroup.kill` (before 5.14) has no way to end a
@@ -266,6 +248,40 @@ const Place = struct {
         return sys.call(c.faccessat, .{ c.AT.FDCWD, kill_path, 0, 0 }) == 0;
     }
 };
+
+/// Where a cgroup is in the file system.
+const Directory = struct {
+    path: [:0]u8,
+    /// How much of `path` is where the hierarchy is mounted: what is above
+    /// that is no cgroup.
+    mount: usize,
+};
+
+/// The directory of the cgroup this process is in now, written into
+/// `buffer`. Null where there is no cgroup v2 hierarchy, or where the one
+/// mounted here does not show this process's cgroup.
+fn ownDirectory(sys: door.System, buffer: *[std.Io.Dir.max_path_bytes:0]u8) ?Directory {
+    var own_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const own = ownCgroup(sys, &own_buffer) orelse return null;
+    var mount_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const mount = cgroup2Mount(sys, &mount_buffer, &root_buffer) orelse return null;
+
+    // The hierarchy may be mounted from below its root (a bind mount of a
+    // subtree), in which case this process's path starts with it.
+    const below: []const u8 = if (std.mem.eql(u8, mount.root, "/"))
+        own
+    else if (std.mem.startsWith(u8, own, mount.root) and
+        (own.len == mount.root.len or own[mount.root.len] == '/'))
+        own[mount.root.len..]
+    else
+        return null;
+    const path = std.mem.printSentinel(buffer, "{s}{s}", .{
+        mount.point,
+        if (std.mem.eql(u8, below, "/")) "" else below,
+    }, 0) catch return null;
+    return .{ .path = path, .mount = mount.point.len };
+}
 
 /// This process's path in the cgroup v2 hierarchy, from the `0::` line of
 /// `/proc/self/cgroup`. `null` on a system with no such line (cgroup v1
@@ -609,9 +625,12 @@ const Name = struct {
     owner: posix.pid_t,
     sequence: u32,
 
+    /// How the owner and the sequence are written.
+    const form = "conduit-{d}-{d}";
+
     fn path(name: Name, buffer: []u8) ?[:0]const u8 {
         const base = Place.path() orelse return null;
-        return std.mem.printSentinel(buffer, "{s}/conduit-{d}-{d}", .{ base, name.owner, name.sequence }, 0) catch null;
+        return std.mem.printSentinel(buffer, "{s}/" ++ form, .{ base, name.owner, name.sequence }, 0) catch null;
     }
 
     /// `true` once the cgroup is gone, whoever removed it.
@@ -622,6 +641,29 @@ const Name = struct {
         return door.cErrno(@as(c_int, -1)) != .BUSY;
     }
 };
+
+/// Whether `text` is a name this package gives a cgroup, byte for byte. Asked
+/// on every system, of a name read back from a record.
+pub fn isName(text: []const u8) bool {
+    const numbers = std.mem.cutPrefix(u8, text, "conduit-") orelse return false;
+    const owner_text, const sequence_text = std.mem.cutScalar(u8, numbers, '-') orelse return false;
+    const owner = std.fmt.parseUnsigned(u31, owner_text, 10) catch return false;
+    const count = std.fmt.parseUnsigned(u32, sequence_text, 10) catch return false;
+    // A number has one form here: no leading zero, no digit separator.
+    var buffer: [32]u8 = undefined; // The longest name is 29 bytes.
+    const written = std.mem.print(&buffer, Name.form, .{ owner, count }) catch return false;
+    return std.mem.eql(u8, text, written);
+}
+
+test "a cgroup's name is conduit's in one form only" {
+    try std.testing.expect(isName("conduit-3990-7"));
+    try std.testing.expect(isName("conduit-2147483647-4294967295"));
+    for ([_][]const u8{
+        "",                   "conduit-",        "conduit-3990",    "conduit-3990-",        "conduit--7",
+        "conduit-3990-07",    "conduit-03990-7", "conduit-3_990-7", "conduit-+3990-7",      "conduit-3990-7-1",
+        "conduit-3990-7 end", " conduit-3990-7", "xconduit-3990-7", "conduit-2147483648-1", "conduit-1-4294967296",
+    }) |text| try std.testing.expect(!isName(text));
+}
 
 /// Cgroups whose processes outlived the `Child` that made them. Removed as
 /// soon as they are empty, by the next spawn or `deinit` to look.
@@ -895,6 +937,23 @@ const LinuxRecorded = struct {
         const sys = recorded.sys;
         if (!recorded.active()) return null;
         return inodeAt(sys, recorded.dir, "", std.os.linux.AT.EMPTY_PATH);
+    }
+
+    /// Whether this process is in the cgroup or in one below it, so that
+    /// ending the cgroup would end this process too. True where the system
+    /// does not say.
+    pub fn holdsSelf(recorded: *const LinuxRecorded) bool {
+        const sys = recorded.sys;
+        var buffer: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+        const own = ownDirectory(sys, &buffer) orelse return true;
+        var end = own.path.len;
+        while (end > 0 and end >= own.mount) {
+            buffer[end] = 0;
+            const inode = inodeAt(sys, c.AT.FDCWD, buffer[0..end :0], 0) orelse return true;
+            if (inode == recorded.recorded_id) return true;
+            end = std.mem.findScalarLast(u8, buffer[0..end], '/') orelse 0;
+        }
+        return false;
     }
 
     /// Whether the name in the held parent is still the recorded
@@ -1312,6 +1371,9 @@ const NoRecorded = struct {
         return true;
     }
     pub fn close(_: *NoRecorded) void {}
+    pub fn holdsSelf(_: *const NoRecorded) bool {
+        return false;
+    }
     pub fn kill(_: *const NoRecorded) bool {
         return false;
     }
@@ -1325,6 +1387,28 @@ const NoRecorded = struct {
         return true;
     }
 };
+
+test "a recorded cgroup says whether this process is in it or below it" {
+    if (comptime !supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    const sys = door.of(io).?;
+    var buffer: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+    const own = ownDirectory(sys, &buffer) orelse return error.SkipZigTest;
+    const id = inodeAt(sys, c.AT.FDCWD, own.path, 0) orelse return error.SkipZigTest;
+    // The hierarchy's root is no cgroup a record can name. Closing it leaves
+    // it: it is not empty.
+    var recorded = LinuxRecorded.open(sys, own.path, id) orelse return error.SkipZigTest;
+    defer recorded.close();
+    try std.testing.expect(recorded.holdsSelf());
+
+    // One this process made, and is not in.
+    var pending = Cgroup.prepare(io) orelse return;
+    defer pending.abandon();
+    var path_buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
+    var other = Cgroup.openRecorded(io, pending.cgroup.path(&path_buffer).?, pending.cgroup.id().?).?;
+    defer other.close();
+    try std.testing.expect(!other.holdsSelf());
+}
 
 test "a cgroup2 line of mountinfo names its mount point and root, and nothing else does" {
     var point: [64]u8 = undefined;

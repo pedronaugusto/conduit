@@ -102,6 +102,9 @@ comptime {
 pub const Pty = @import("pty.zig").Pty;
 /// A child process on a pseudo-terminal, on pipes, or on inherited streams.
 pub const Child = @import("child.zig").Child;
+/// A child written down (`Child.record`), kept as one line of text, and ended
+/// by a later run of the program that reads it back.
+pub const Record = @import("record.zig").Record;
 /// Bounded input, queued without waiting for a child to read, on its own task.
 pub const InputWriter = @import("child.zig").InputWriter;
 /// A background wait, so a caller can poll for a child's death.
@@ -264,10 +267,8 @@ pub const HostNameError = @import("host_name.zig").Error;
 /// it has ended; `error.Unsupported` where the system has no cheap way to
 /// ask (Linux, Darwin and 64-bit FreeBSD have one). POSIX only.
 ///
-/// For a program that must not leave children behind a crash on a system
-/// with no `parent_death_signal`: it writes down each child's pid and start
-/// time, and the next time it runs it ends each that still runs as the same
-/// process.
+/// For a lock or a record of a process this package did not start; a child's
+/// own is `Child.record`.
 pub const startTime = tree.startTime;
 /// What `startTime` can meet.
 pub const StartTimeError = tree.StartTimeError;
