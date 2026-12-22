@@ -239,7 +239,7 @@ fn stopped(io: std.Io) !void {
     // to wake, and the child is still the owner's to reap.
     try io.sleep(.fromMilliseconds(30), .awake);
     const start = std.Io.Clock.Timestamp.now(io, .awake);
-    try reaper.stop(io);
+    reaper.stop(io);
     reaper.deinit(io);
     try std.testing.expect(start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds() < 500);
     try std.testing.expectEqual(@as(?Term, null), try child.tryWait(io));

@@ -67,11 +67,10 @@ fn everyEntry(io: Io) !void {
     var reaped = try Child.spawn(gpa, io, .{ .argv = &.{"forever"}, .stdio = .ignore });
     defer reaped.deinit(io);
     var reaper: Reaper = .init(&reaped, .{});
-    try testing.expectError(error.Unsupported, reaper.enableSubreaper(gpa, io));
     try reaper.start(io);
     reaper.kill(io, .zero);
     _ = try reaper.wait(io);
-    try reaper.stop(io);
+    reaper.stop(io);
 
     // A simulated pair: its window is the simulation's, through the pair
     // and through the free functions on its handles; its modes, name and

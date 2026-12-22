@@ -15,7 +15,6 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/door.zig",
     } },
     .{ .name = "primitives", .patterns = &.{
-        "src/orphans/**",
         "src/child/command_line.zig",
         "src/console.zig",
         "src/deadline.zig",
@@ -113,7 +112,6 @@ pub const required = [_][]const u8{
     "src/seam.zig",
     "src/door.zig",
     "src/child/simulated.zig",
-    "src/orphans/adoption_record.zig",
     "src/child/command_line.zig",
     "src/console.zig",
     "src/deadline.zig",

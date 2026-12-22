@@ -44,7 +44,6 @@ const c = std.c;
 const Deadline = @import("deadline.zig").Deadline;
 const Duration = @import("deadline.zig").Duration;
 const reactor = @import("reactor");
-const adoption_record = @import("orphans/adoption_record.zig");
 const cgroups = @import("cgroup.zig");
 const freebsd = @import("freebsd.zig");
 
@@ -558,10 +557,18 @@ fn parseLinuxStat(text: []const u8) ?LinuxRelation {
     return .{ .state = state[0], .ppid = ppid, .pgrp = pgrp, .session = session, .start = start };
 }
 
+/// An adopted process as it was when it was taken in.
+pub const Adopted = struct {
+    /// As `startTime` gives it.
+    start: u64,
+    /// Whether it led its process group.
+    leads_group: bool,
+};
+
 /// One procfs snapshot for the adoption owner, checked against its held pidfd afterwards.
-pub fn adoptionRecord(sys: door.System, pid: posix.pid_t) ?adoption_record.Record {
+pub fn adoptedAs(sys: door.System, pid: posix.pid_t) ?Adopted {
     const relation = processRelationLinux(sys, pid) orelse return null;
-    return .{ .pid = pid, .start = relation.start orelse return null, .group = relation.pgrp, .session = relation.session };
+    return .{ .start = relation.start orelse return null, .leads_group = relation.pgrp == pid };
 }
 
 /// When the running process `pid` started, as a number no later process

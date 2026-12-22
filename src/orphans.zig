@@ -106,7 +106,8 @@ const reactor = @import("reactor");
 const Deadline = @import("deadline.zig").Deadline;
 const span = @import("deadline.zig").span;
 const linux = std.os.linux;
-const adoption_record = @import("orphans/adoption_record.zig");
+const cgroups = @import("cgroup.zig");
+const Record = @import("record.zig").Record;
 
 pub const Orphans = struct {
     /// Private: the allocator of every list here. Must be safe to use from
@@ -335,23 +336,20 @@ pub const Orphans = struct {
         return orphans.adopted.items.len;
     }
 
-    /// A copied process identity. Retain both fields; the pid alone is not
-    /// authority to signal. Save this boot's identity alongside persistent
-    /// records, then use captureStarted within that boot.
-    pub const Record = adoption_record.Record;
-
     pub const ListError = LookError || error{IdentityUnavailable};
 
-    /// Looks, reaps ended adoptees, and copies as many retained identities as
-    /// fit in out. Start times are captured during adoption, while the pidfd
-    /// and this owner's exclusive reap ownership still hold the process.
-    /// A running process whose start time could not be read is
-    /// IdentityUnavailable; its numeric pid is never returned alone.
-    /// Empty when this is not running. Records own no handle and remain valid
-    /// as saved facts after killAll or stop; they do not promise liveness.
+    /// Looks, reaps ended adoptees, and writes down as many of the others as
+    /// fit in `out`: each one's `pid`, `start`, `boot` and `leads_group`, for a
+    /// later run of the program to end it by (`conduit.Record.end`). The start
+    /// and the group were read as it was adopted, while the pidfd and this
+    /// owner's exclusive right to reap held the process. `IdentityUnavailable`
+    /// where a start or the boot could not be read: a pid is never given
+    /// alone. Empty when this is not running. A record holds nothing, and
+    /// stays true after `killAll` or `stop`; it does not say the process runs.
     pub fn list(orphans: *Orphans, io: std.Io, out: []Record) ListError![]Record {
         orphans.pin.check(orphans);
-        if (!supported or !orphans.running) return out[0..0];
+        if (comptime !supported) return out[0..0];
+        if (!orphans.running) return out[0..0];
         gate.lock();
         orphans.lock.lock();
         defer orphans.lock.unlock();
@@ -361,8 +359,11 @@ pub const Orphans = struct {
         }
         orphans.reapEnded(orphans.sys.?);
         const n = @min(out.len, orphans.adopted.items.len);
+        if (n == 0) return out[0..0];
+        const boot = cgroups.bootIdentityOf(orphans.sys.?) orelse return error.IdentityUnavailable;
         for (orphans.adopted.items[0..n], out[0..n]) |held, *record| {
-            record.* = held.record orelse return error.IdentityUnavailable;
+            const as = held.adopted orelse return error.IdentityUnavailable;
+            record.* = .{ .pid = held.pid, .start = as.start, .boot = boot, .leads_group = as.leads_group };
         }
         return out[0..n];
     }
@@ -626,7 +627,9 @@ pub const Orphans = struct {
         pid: posix.pid_t,
         pidfd: posix.fd_t,
         asked: Asked = .nothing,
-        record: ?Record = null,
+        /// What was read of it as it was adopted; null for a child that was
+        /// not, and where it could not be read.
+        adopted: ?tree.Adopted = null,
 
         const Asked = enum(u8) { nothing, terminate, kill };
 
@@ -663,7 +666,7 @@ pub const Orphans = struct {
             var held = try System.open(sys, pid);
             errdefer System.close(sys, held.pidfd);
             if (!try isChildWith(System, sys, held)) return error.Gone;
-            held.record = System.record(sys, pid);
+            held.adopted = System.adopted(sys, pid);
             // A by-number lookup may have met a replacement if another
             // reaper broke the contract. The pidfd must still prove that
             // this owner holds the original identity after that lookup.
@@ -686,8 +689,8 @@ pub const Orphans = struct {
                 return Held.open(sys, pid);
             }
 
-            fn record(sys: door.System, pid: posix.pid_t) ?Record {
-                return tree.adoptionRecord(sys, pid);
+            fn adopted(sys: door.System, pid: posix.pid_t) ?tree.Adopted {
+                return tree.adoptedAs(sys, pid);
             }
 
             fn close(sys: door.System, pidfd: posix.fd_t) void {
@@ -932,8 +935,8 @@ pub const Orphans = struct {
     }
 };
 
-test "orphan records retain a pid and its captured start time" {
-    var storage: [1]Orphans.Record = undefined;
+test "an Orphans that is not running lists nothing" {
+    var storage: [1]Record = undefined;
     var orphans: Orphans = .init(std.testing.allocator);
     defer orphans.deinit();
     try std.testing.expectEqual(@as(usize, 0), (try orphans.list(std.testing.io, &storage)).len);
@@ -966,11 +969,11 @@ test "orphan identity capture refuses a pid recycled during its start-time looku
             return if (retired) .CHILD else .SUCCESS;
         }
 
-        fn record(_: door.System, pid: posix.pid_t) ?Orphans.Record {
+        fn adopted(_: door.System, _: posix.pid_t) ?tree.Adopted {
             // Force another reaper to retire the held process and let a
             // replacement occupy its pid before the by-number lookup returns.
             retired = true;
-            return .{ .pid = pid, .start = 900, .group = pid, .session = pid };
+            return .{ .start = 900, .leads_group = true };
         }
 
         fn close(_: door.System, _: posix.fd_t) void {
@@ -985,9 +988,24 @@ test "orphan identity capture refuses a pid recycled during its start-time looku
     try std.testing.expectEqual(@as(usize, 1), Reuse.closes);
 }
 
-test "orphan records copy group and session from the held adoption" {
-    try std.testing.expect(@hasField(Orphans.Record, "group"));
-    try std.testing.expect(@hasField(Orphans.Record, "session"));
+test "an adoption keeps the start and the group leadership read while it was held" {
+    const Still = struct {
+        fn open(_: door.System, pid: posix.pid_t) Orphans.Held.OpenError!Orphans.Held {
+            return .{ .pid = pid, .pidfd = if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else 7 };
+        }
+
+        fn child(_: door.System, _: posix.fd_t, _: *linux.siginfo_t) linux.E {
+            return .SUCCESS;
+        }
+
+        fn adopted(_: door.System, _: posix.pid_t) ?tree.Adopted {
+            return .{ .start = 900, .leads_group = true };
+        }
+
+        fn close(_: door.System, _: posix.fd_t) void {}
+    };
+    const held = try Orphans.Held.openAdoptedWith(Still, door.of(std.testing.io).?, if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else 123);
+    try std.testing.expectEqual(@as(?tree.Adopted, .{ .start = 900, .leads_group = true }), held.adopted);
 }
 
 test "an adoption spawn refuses registration after releasing its gate" {

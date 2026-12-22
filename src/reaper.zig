@@ -23,7 +23,7 @@
 //! Lifetime rules, all of them:
 //!
 //! * The `Child` must outlive the `Reaper`, and must not be deinited while
-//!   the `Reaper` is running. `start` copies the `Child` handle, so the
+//!   the `Reaper` is running. `init` copies the `Child` handle, so the
 //!   caller's own copy may move after it.
 //! * A `Reaper` must not be copied or moved once `start` has been called: the
 //!   running task holds a pointer to it. Safe builds assert it on each call.
@@ -31,8 +31,7 @@
 //!   goes out of scope, including on the path where the child never exits.
 //!   Either ends the task and waits for it to finish — and with it any
 //!   insisting `kill` had still to do, so a program that wants a killed
-//!   child gone waits for it first. With `enableSubreaper`, `stop` is the
-//!   call that can fail, and `deinit` follows its success.
+//!   child gone waits for it first.
 //! * After `exit` returns a non-null term, the child has been reaped.
 //!   `Child.wait` and `Child.tryWait` keep returning the same term, and
 //!   `Child.kill` does nothing. A wait failure is returned instead and is
@@ -59,7 +58,6 @@ const Child = @import("child.zig").Child;
 const is_windows = builtin.target.os.tag == .windows;
 const win32 = @import("win32");
 const tree = @import("tree.zig");
-const Orphans = @import("orphans.zig").Orphans;
 const child_exit = @import("exit.zig");
 const reactor = @import("reactor");
 
@@ -99,12 +97,8 @@ pub const Kill = struct {
 };
 
 pub const Reaper = struct {
-    /// Private: the caller's handle, read by `start`: a subreaper's `Child` is
-    /// spawned after `init`.
-    source: *Child,
-    /// Private: the child being waited for, copied from `source` again by `start`. The
-    /// child must not be deinited while this runs; the caller's handle may
-    /// move.
+    /// Private: the child being waited for, copied from the caller's handle,
+    /// which may move. The child must not be deinited while this runs.
     child: Child,
     /// Private: what `init` was given.
     options: Reaper.Options,
@@ -128,17 +122,11 @@ pub const Reaper = struct {
     /// deadline or when the cgroup empties.
     rekill: if (is_windows) void else ?reactor.Wake,
 
-    /// Private: the explicit process-wide adoption scope, owned until stop.
-    orphans: ?*Orphans,
-    /// Private: a look at the adoption scope failed while the task waited.
-    observation_failed: aegis.Atomic(Observation),
-
     /// Private: one claim for start and stop.
     lifetime: aegis.Atomic(Lifetime),
     /// Private: in safe builds, where this was when `start` began to hold a pointer to it.
     pin: Pin = .{},
 
-    const Observation = enum(u8) { watching, failed };
     const Lifetime = enum(u8) { ready, started, closed };
 
     pub const Options = struct {
@@ -176,11 +164,10 @@ pub const Reaper = struct {
         tree_grace: std.Io.Duration = .fromSeconds(1),
     };
 
-    /// A `Reaper` that is not waiting for anything yet. Call `start` to put the
-    /// wait in flight.
+    /// A `Reaper` that is not waiting for anything yet, for a child that has
+    /// been spawned. Call `start` to put the wait in flight.
     pub fn init(child: *Child, options: Options) Reaper {
         return .{
-            .source = child,
             .child = child.*,
             .options = options,
             .group = .init,
@@ -189,56 +176,8 @@ pub const Reaper = struct {
             .killing = .{},
             .wake = if (is_windows) {} else null,
             .rekill = if (is_windows) {} else null,
-            .orphans = null,
-            .observation_failed = .init(.watching),
             .lifetime = .init(.ready),
         };
-    }
-
-    /// Make this process a Linux child subreaper before spawning the child.
-    /// One Reaper owns this process-wide scope. All adopted orphans belong to
-    /// it, including those from other direct children; they have no remaining
-    /// per-child attribution. Existing and conduit-spawned direct children keep
-    /// their own waits. Until stop, every new direct child must use conduit,
-    /// and no outside waitpid(-1) or SIGCHLD reaper may consume their statuses.
-    /// The Child address may be reserved before spawn; start needs it initialized.
-    /// End and reap all direct children before stop: a running direct child
-    /// could create another orphan while the process setting is restored.
-    /// Configure once, before start, from the owner's task. Unsupported off Linux.
-    /// An independent task observes and reaps exited adoptees every 5 ms, even
-    /// if another task owns the root wait. Scheduling and procfs access can
-    /// extend that interval.
-    pub fn enableSubreaper(reaper: *Reaper, gpa: std.mem.Allocator, io: std.Io) Orphans.StartError!void {
-        if (reaper.lifetime.load(.acquire) != .ready or reaper.orphans != null)
-            return error.AlreadyStarted;
-        const orphans = try gpa.create(Orphans);
-        errdefer gpa.destroy(orphans);
-        orphans.* = .init(gpa);
-        try orphans.start(io);
-        reaper.orphans = orphans;
-    }
-
-    /// Copy identities owned by this explicit adoption scope. No record borrows
-    /// the scope or confers signal authority. Empty without enableSubreaper.
-    pub fn adoptionRecords(reaper: *Reaper, io: std.Io, out: []Orphans.Record) Orphans.ListError![]Orphans.Record {
-        reaper.pin.check(reaper);
-        const owner = reaper.orphans orelse return out[0..0];
-        return owner.list(io, out);
-    }
-
-    /// Notification of new scoped records. Read the pulse's generation,
-    /// compare adoptionCount, take another snapshot if it changed, then wait
-    /// past that generation.
-    pub fn adoptionPulse(reaper: *Reaper) ?*aegis.Pulse {
-        reaper.pin.check(reaper);
-        const owner = reaper.orphans orelse return null;
-        return owner.adoptionPulse();
-    }
-
-    pub fn adoptionCount(reaper: *const Reaper) u64 {
-        reaper.pin.check(reaper);
-        const owner = reaper.orphans orelse return 0;
-        return owner.adoptionCount();
     }
 
     pub const StartError = std.Io.ConcurrentError || error{AlreadyStarted};
@@ -254,9 +193,7 @@ pub const Reaper = struct {
         if (reaper.lifetime.cmpxchgStrong(.ready, .started, .acq_rel, .acquire) != null)
             return error.AlreadyStarted;
         errdefer reaper.lifetime.store(.ready, .release);
-        reaper.child = reaper.source.*;
         reaper.pin.set(reaper);
-        reaper.observation_failed.store(.watching, .release);
         // Without a wake the wait ends at the cancel, which is only later: it
         // is how a wait is ended early, not a condition of waiting at all.
         if (!is_windows and reaper.child.state.simulated == null) {
@@ -264,10 +201,6 @@ pub const Reaper = struct {
             reaper.rekill = reactor.Wake.init(io) catch null;
         }
         errdefer reaper.closeWake(io);
-        if (reaper.orphans != null) {
-            try reaper.group.concurrent(io, observeAdoption, .{ reaper, io });
-        }
-        errdefer reaper.group.cancel(io);
         return reaper.group.concurrent(io, run, .{ reaper, io });
     }
 
@@ -342,11 +275,11 @@ pub const Reaper = struct {
         // A grace already waiting on the cgroup takes the new deadline now.
         if (!is_windows) if (reaper.rekill) |*wake| wake.signal();
         if (bounded.eql(.fromRaw(0))) {
-            reaper.target().kill(io, .kill) catch |err|
+            reaper.child.kill(io, .kill) catch |err|
                 log.warn("the child's .kill was refused ({t}): it may still run", .{err});
             return;
         }
-        const asked = if (reaper.target().kill(io, .terminate)) true else |err| switch (err) {
+        const asked = if (reaper.child.kill(io, .terminate)) true else |err| switch (err) {
             // The walk could not hold the tree; the child itself was asked.
             error.OutOfMemory => true,
             error.PermissionDenied, error.Unsupported, error.Unexpected => false,
@@ -357,12 +290,6 @@ pub const Reaper = struct {
             // that still ends the child.
             reaper.kill(io, .zero);
         };
-    }
-
-    /// The child as the caller holds it before `start`, and as this holds it
-    /// after.
-    fn target(reaper: *Reaper) *Child {
-        return if (reaper.lifetime.load(.acquire) == .ready) reaper.source else &reaper.child;
     }
 
     fn insist(reaper: *Reaper, io: std.Io, grace: Duration) std.Io.Cancelable!void {
@@ -377,54 +304,23 @@ pub const Reaper = struct {
         if (term == null) reaper.kill(io, .zero);
     }
 
-    /// Stops waiting, releases the task and ends the adoption scope.
+    /// Stops waiting and releases the task.
     ///
     /// If the child has already ended this returns as soon as the task notices. If
     /// it has not, the task is told to go — and any insisting `kill` had yet to
     /// do goes with it — so a program that wants the child gone should see it
-    /// gone first, with `kill` and `wait`.
-    ///
-    /// With enableSubreaper, call after all direct children ended and were reaped.
-    /// It ends and reaps remaining adoptees, then restores the process setting.
-    /// Cancellation, resource and restoration failures retain the scope, and
-    /// the call can be made again. DirectChildrenRemain means a direct child
-    /// still owns a wait. Once it has succeeded another call does nothing, and
-    /// a later `start` or `enableSubreaper` is AlreadyStarted.
-    pub const StopError = Orphans.KillError || Orphans.StopError;
-
-    pub fn stop(reaper: *Reaper, io: std.Io) StopError!void {
+    /// gone first, with `kill` and `wait`. Another call does nothing, and a
+    /// later `start` is AlreadyStarted.
+    pub fn stop(reaper: *Reaper, io: std.Io) void {
         reaper.pin.check(reaper);
         reaper.joinTask(io);
-        if (reaper.orphans) |orphans| {
-            // A process-wide owner cannot leave an adoptee without a future
-            // wait. End before restoring the attribute and releasing pidfds.
-            try orphans.killAll(io, .zero);
-            try orphans.stop(io);
-            const gpa = orphans.gpa;
-            orphans.deinit();
-            gpa.destroy(orphans);
-            reaper.orphans = null;
-        }
     }
 
     /// Stops waiting and releases the task, as `stop` does, and leaves the
-    /// `Reaper` undefined. With enableSubreaper, `stop` should have succeeded
-    /// first: the adoption scope is process-wide, and only `stop` can report
-    /// what keeps it from ending. One that did not is ended here as far as it
-    /// can be, so that `deinit` is safe under an `errdefer`; what keeps it from
-    /// ending goes to the program's log (`std.log`, scope `conduit`, at warn).
+    /// `Reaper` undefined.
     pub fn deinit(reaper: *Reaper, io: std.Io) void {
         reaper.pin.check(reaper);
         reaper.joinTask(io);
-        if (reaper.orphans) |orphans| {
-            const gpa = orphans.gpa;
-            // `stop` is the call that reports what keeps the scope from
-            // ending; `deinit` has no caller to tell, so the program's log is.
-            orphans.killAll(io, .zero) catch |err|
-                log.warn("the adoption scope's processes could not all be ended ({t}): some may still run", .{err});
-            orphans.deinit();
-            gpa.destroy(orphans);
-        }
         reaper.* = undefined;
     }
 
@@ -448,40 +344,10 @@ pub const Reaper = struct {
         };
     }
 
-    /// Independent of root wait ownership: another task may hold that wait
-    /// for the root's whole lifetime. This observer still reaps adopted exits.
-    fn observeAdoption(reaper: *Reaper, io: std.Io) std.Io.Cancelable!void {
-        if (builtin.target.os.tag != .linux) return;
-        while (reaper.state.load(.acquire) == running) {
-            reaper.lookOrphans(io) catch {
-                reaper.observation_failed.store(.failed, .release);
-                return;
-            };
-            // A cancel ends the observer with its task.
-            try io.sleep(adoption_interval, .awake);
-        }
-    }
-
     fn run(reaper: *Reaper, io: std.Io) void {
-        const result = reaper.reapOwned(io);
+        const result = reaper.reap(io);
         reaper.state.store(if (result) |term| encode(term) else |err| encodeError(err), .release);
         aegis.assert.invariant(reaper.answered.set(io, {}), "a child is answered once");
-    }
-
-    /// Adoption is process-wide, so its one owner cleans it after every reap
-    /// route, including a Child.wait that won the wait before this task.
-    fn reapOwned(reaper: *Reaper, io: std.Io) ExitError!Term {
-        const term = try reaper.reap(io);
-        if (reaper.orphans) |orphans| {
-            if (reaper.options.end_tree or reaper.killing.remaining(io) != null or
-                reaper.child.state.descendants == .contain)
-                orphans.killAll(io, reaper.killing.remaining(io) orelse .zero) catch |err| switch (err) {
-                    error.Canceled => return error.Canceled,
-                    else => return error.Unexpected,
-                };
-        }
-        if (reaper.observation_failed.load(.acquire) == .failed) return error.Unexpected;
-        return term;
     }
 
     fn reap(reaper: *Reaper, io: std.Io) ExitError!Term {
@@ -503,16 +369,14 @@ pub const Reaper = struct {
         // identity that has been retired. Holding the reap does not conceal the
         // result: result reads it without asking the operating system to reap.
         if (try reaper.child.result()) |term| return term;
-        // With an adoption scope to look at, the wait is cut into the intervals
-        // the looks are made at; without one it lasts as long as the child does.
-        const interval: std.Io.Timeout = if (reaper.orphans != null) .{ .duration = .{ .raw = adoption_interval, .clock = .awake } } else .none;
         const watch: ?*const reactor.Process = if (reaper.child.state.exit_watch) |*existing| existing else null;
         const wake: ?*reactor.Wake = if (reaper.wake) |*existing| existing else null;
-        while (true) switch (try child_exit.wait(io, reaper.child.state.spawned, watch, wake, interval)) {
+        while (true) switch (try child_exit.wait(io, reaper.child.state.spawned, watch, wake, .none)) {
             .ended => break,
             // `stop` or `deinit`: the owner is done with this child.
             .woken => return error.Canceled,
-            .timeout => try reaper.lookOrphans(io),
+            // None was given.
+            .timeout => {},
         };
         // Ended, and not yet reaped: the group's id is still the child's, and
         // what is left in the group can be addressed by it. A child in a cgroup
@@ -526,17 +390,6 @@ pub const Reaper = struct {
             }
         }
         return held.wait(io);
-    }
-
-    /// How often the adoption scope is looked at while the root runs, on
-    /// Linux, which provides no descriptor that says an orphan was adopted.
-    const adoption_interval: std.Io.Duration = .fromMilliseconds(5);
-
-    /// Only an explicitly enabled scope pays this look. Linux provides no
-    /// adoption fd; bounded waits also collect and reap adoptees while the root
-    /// keeps running, so an idle root does not leave an exited orphan a zombie.
-    fn lookOrphans(reaper: *Reaper, io: std.Io) ExitError!void {
-        if (reaper.orphans) |orphans| _ = orphans.count(io) catch return error.Unexpected;
     }
 
     /// What the child left in its cgroup: asked, given the grace, then made.
@@ -831,71 +684,4 @@ test "a kill keeps its first deadline and a force expires the same grace" {
     clock.advance(.fromMilliseconds(50));
     try std.testing.expect(!kill.request(io, .literal("100ms")));
     try std.testing.expectEqual(@as(?u32, 0), kill.current().?.remainingMs(io));
-}
-
-test "subreaping belongs to one Reaper and restores the process attribute" {
-    const sys = door.of(std.testing.io).?;
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
-    const linux = std.os.linux;
-    var before: c_int = 0;
-    try std.testing.expectEqual(linux.E.SUCCESS, door.linuxErrno(sys.call(linux.prctl, .{ @backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&before), 0, 0, 0 })));
-    // The address a subreaper's child is spawned into, after init.
-    var child: Child = undefined;
-    var owner: Reaper = .init(&child, .{});
-    try owner.enableSubreaper(std.testing.allocator, std.testing.io);
-    defer {
-        owner.stop(std.testing.io) catch unreachable;
-        owner.deinit(std.testing.io);
-    }
-    try std.testing.expectError(error.AlreadyStarted, owner.enableSubreaper(std.testing.allocator, std.testing.io));
-    var other: Reaper = .init(&child, .{});
-    defer {
-        other.stop(std.testing.io) catch unreachable;
-        other.deinit(std.testing.io);
-    }
-    try std.testing.expectError(error.AlreadyStarted, other.enableSubreaper(std.testing.allocator, std.testing.io));
-    var during: c_int = 0;
-    try std.testing.expectEqual(linux.E.SUCCESS, door.linuxErrno(sys.call(linux.prctl, .{ @backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&during), 0, 0, 0 })));
-    try std.testing.expectEqual(@as(c_int, 1), during);
-    try owner.stop(std.testing.io);
-    try owner.stop(std.testing.io);
-    try std.testing.expectError(error.AlreadyStarted, owner.enableSubreaper(std.testing.allocator, std.testing.io));
-    var after: c_int = 0;
-    try std.testing.expectEqual(linux.E.SUCCESS, door.linuxErrno(sys.call(linux.prctl, .{ @backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&after), 0, 0, 0 })));
-    try std.testing.expectEqual(before, after);
-    try other.enableSubreaper(std.testing.allocator, std.testing.io);
-}
-
-test "Reaper subreaping is unsupported off Linux" {
-    if (builtin.target.os.tag == .linux) return error.SkipZigTest;
-    // The address a subreaper's child is spawned into, after init.
-    var child: Child = undefined;
-    var reaper: Reaper = .init(&child, .{});
-    defer reaper.deinit(std.testing.io);
-    try std.testing.expectError(error.Unsupported, reaper.enableSubreaper(std.testing.allocator, std.testing.io));
-}
-
-test "a subreaper teardown retains ownership until every direct child is reaped" {
-    const sys = door.of(std.testing.io).?;
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
-    const io = std.testing.io;
-    // The address a subreaper's child is spawned into, after init.
-    var child: Child = undefined;
-    var owner: Reaper = .init(&child, .{});
-    try owner.enableSubreaper(std.testing.allocator, std.testing.io);
-    defer {
-        owner.stop(io) catch unreachable;
-        owner.deinit(io);
-    }
-    var other = try Child.spawn(std.testing.allocator, io, .{
-        .argv = &.{ "/bin/sh", "-c", "read x" },
-        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .ignore, .stderr = .ignore } },
-    });
-    defer other.deinit(io);
-    defer @import("testing/support.zig").reap(&other, io);
-    try std.testing.expectError(error.DirectChildrenRemain, owner.stop(io));
-    var during: c_int = 0;
-    const linux = std.os.linux;
-    try std.testing.expectEqual(linux.E.SUCCESS, door.linuxErrno(sys.call(linux.prctl, .{ @backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&during), 0, 0, 0 })));
-    try std.testing.expectEqual(@as(c_int, 1), during);
 }

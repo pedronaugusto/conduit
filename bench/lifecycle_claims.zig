@@ -409,7 +409,7 @@ fn joinSetup(x: *Context) !void {
 /// `Reaper.stop` with the child alive.
 fn reaperJoin(x: *Context, units: u64) !void {
     try single(units);
-    try x.reaper.stop(x.io());
+    x.reaper.stop(x.io());
 }
 
 fn joinTeardown(x: *Context) !void {

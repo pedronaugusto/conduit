@@ -884,7 +884,7 @@ test "a Reaper told to go while the child runs goes at once, and leaves the chil
         var join_watchdog: Watchdog = .init(@src(), budget_ms);
         try join_watchdog.start(io);
         defer join_watchdog.deinit(io);
-        try reaper.stop(io);
+        reaper.stop(io);
     }
     try testing.expectError(error.Canceled, reaper.exit());
 
@@ -2073,7 +2073,7 @@ test "an orphan that forked twice and called setsid is adopted, reaped at condui
     try expectAdopted(kept);
     try expectCount(&orphans, 1);
     // named, so a program can write it down for a later one to end
-    var names: [4]Orphans.Record = undefined;
+    var names: [4]conduit.Record = undefined;
     const identities = try orphans.list(io, &names);
     try testing.expectEqual(@as(usize, 1), identities.len);
     try testing.expectEqual(kept, identities[0].pid);
@@ -5000,7 +5000,7 @@ test "Reaper start cannot replace an active task or restart a joined lifetime" {
     try testing.expect(rejected);
     child.closeStdin(io);
     try testing.expectEqual(Child.Term{ .exited = 5 }, try reaper.wait(io));
-    try reaper.stop(io);
+    reaper.stop(io);
     try testing.expectError(error.AlreadyStarted, reaper.start(io));
 }
 
@@ -5048,14 +5048,14 @@ test "Orphans list copies the held identity for a record kept after reaping" {
     const kept = try orphanOf(&keeper);
     try expectAdopted(kept);
     try expectCount(&orphans, 1);
-    var records: [4]Orphans.Record = undefined;
+    var records: [4]conduit.Record = undefined;
     const listed = try orphans.list(io, &records);
     try testing.expectEqual(@as(usize, 1), listed.len);
     const saved = listed[0];
     try testing.expectEqual(kept, saved.pid);
     try testing.expectEqual((try conduit.startTime(std.testing.io, kept)).?, saved.start);
-    try testing.expectEqual(getpgid(kept), saved.group);
-    try testing.expectEqual(getsid(kept), saved.session);
+    try testing.expectEqual(conduit.bootIdentity(io), saved.boot);
+    try testing.expectEqual(getpgid(kept) == kept, saved.leads_group);
     try orphans.killAll(io, .zero);
     try testing.expectEqual(@as(usize, 0), (try orphans.list(io, &records)).len);
     try testing.expect((try conduit.captureStarted(std.testing.io, saved.pid, saved.start)) == null);
