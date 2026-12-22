@@ -174,6 +174,7 @@ test "a process's start time is its own: the same while it runs, gone once it is
     const testing = std.testing;
     switch (builtin.target.os.tag) {
         .linux, .macos => {},
+        .freebsd => if (@sizeOf(usize) != 8) return error.SkipZigTest,
         else => return error.SkipZigTest,
     }
     const own = (try startTime(std.testing.io, c.getpid())).?;

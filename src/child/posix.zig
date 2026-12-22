@@ -427,13 +427,14 @@ fn superviseFromForkChild(
     return root_parent;
 }
 
-/// What a supervised scope is recorded as: the root's pid, when it started
-/// and the boot it started in. `null` when either cannot be read.
+/// What a supervised scope is recorded as: its supervisor's pid, when that
+/// started and the boot it started in. `null` when the start cannot be read.
+/// A boot the system does not say keeps no child from being contained.
 fn supervisorRecord(sys: door.System, pid: posix.pid_t) ?Child.SupervisorRecord {
     return .{
         .pid = pid,
         .start = (tree.startTimeOf(sys, pid) catch null) orelse return null,
-        .boot = cgroup.bootIdentityOf(sys) orelse return null,
+        .boot = cgroup.bootIdentityOf(sys),
     };
 }
 

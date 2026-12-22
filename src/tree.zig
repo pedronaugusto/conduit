@@ -572,8 +572,9 @@ pub fn adoptionRecord(sys: door.System, pid: posix.pid_t) ?adoption_record.Recor
 /// field 22 of `/proc/<pid>/stat`, clock ticks after boot. **Darwin**:
 /// `proc_pidinfo`'s `PROC_PIDTBSDINFO`, microseconds since the epoch.
 /// **FreeBSD** (64-bit): `ki_start` of the process's `kinfo_proc`
-/// (`sysctl kern.proc`), microseconds since the epoch; the kernel adds its
-/// boot time to the start it keeps, so a step of the system clock moves it.
+/// (`sysctl kern.proc`) less `kern.boottime`, microseconds after boot: the
+/// kernel adds that boot time to the start it keeps, and a step of the system
+/// clock moves both.
 ///
 /// `null` when there is no such process, or it has ended and waits to be
 /// reaped: a zombie runs nothing. `error.Unsupported` on every other system,
@@ -610,7 +611,7 @@ pub fn startTimeOf(sys: door.System, pid: posix.pid_t) StartTimeError!?u64 {
             if (!freebsd.supported) return error.Unsupported;
             const entry = freebsd.process(sys, pid) orelse return null;
             if (entry.zombie) return null;
-            return darwinStart(entry.start_seconds, entry.start_microseconds);
+            return entry.start;
         },
         else => return error.Unsupported,
     }
@@ -780,7 +781,7 @@ fn killRecordedImpl(io: std.Io, options: RecordedOptions) KillRecordedError!bool
     if (options.supervisor) |record| {
         if (comptime !@import("supervisor.zig").supported) return error.Unsupported;
         const boot = cgroups.bootIdentityOf(sys) orelse return error.Unproven;
-        if (!std.mem.eql(u8, &boot, &record.boot)) return error.Unproven;
+        if (!std.mem.eql(u8, &boot, &(record.boot orelse return error.Unproven))) return error.Unproven;
         var ended = false;
         if (try captureStarted(io, record.pid, record.start)) |captured| {
             var owner = captured;
@@ -1266,8 +1267,8 @@ const ProcUniqueInfo = extern struct {
     reserved4: u64,
 };
 
-/// FreeBSD: a process held by its number and its start to the microsecond
-/// (`kinfo_proc`'s `ki_start`). FreeBSD gives no descriptor for a process
+/// FreeBSD: a process held by its number and its start, to the microsecond
+/// after boot (`startTime`). FreeBSD gives no descriptor for a process
 /// this one did not `pdfork`, so each use reads the entry again and goes on
 /// only while it is the same start and not ended: a signal goes by number
 /// just after that look, and a number given to a new process between the two,
@@ -1284,7 +1285,7 @@ const FreeBsdProcess = struct {
 
     fn held(sys: door.System, entry: freebsd.Process) ?FreeBsdProcess {
         if (entry.zombie or entry.pid <= 0) return null;
-        return .{ .pid = entry.pid, .sys = sys, .start = darwinStart(entry.start_seconds, entry.start_microseconds) orelse return null };
+        return .{ .pid = entry.pid, .sys = sys, .start = entry.start orelse return null };
     }
 
     fn captureStarted(sys: door.System, pid: posix.pid_t, since: u64) ?FreeBsdProcess {

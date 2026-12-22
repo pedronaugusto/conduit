@@ -115,9 +115,10 @@ pub const Orphans = @import("orphans.zig").Orphans;
 /// `Cgroup.Recorded` handle for a cgroup saved by an earlier run. On other
 /// systems the handles are empty.
 pub const Cgroup = @import("cgroup.zig").Cgroup;
-/// This boot's identity, the UUID text of `/proc/sys/kernel/random/boot_id`,
-/// read whole and checked; `null` where it cannot be had, and on every system
-/// but Linux. A process's start time and a cgroup's directory inode name
+/// This boot's identity, a UUID's text in lower case, read whole and checked:
+/// Linux's `/proc/sys/kernel/random/boot_id`, macOS's `kern.bootsessionuuid`
+/// and 64-bit FreeBSD's `kern.boot_id`. `null` where it cannot be had, and on
+/// every other system. A process's start time and a cgroup's directory inode name
 /// something only within the boot they were read in: a record of either is
 /// written down with this and believed only while this is the same.
 pub const bootIdentity = @import("cgroup.zig").bootIdentity;
@@ -242,7 +243,7 @@ pub const ReadAvailableError = @import("handles.zig").ReadAvailableError;
 
 /// Whether a process has an id now: `true`, `false`, or `null` where the
 /// system will not say. One that has ended but is not yet reaped still has
-/// it. Ids are reused: pair the id with `startTime` (Linux and Darwin) to
+/// it. Ids are reused: pair the id with `startTime`, where it answers, to
 /// tell a process from a successor given its number.
 pub const processExists = @import("process_exists.zig").processExists;
 /// What `processExists` can meet.
@@ -261,7 +262,7 @@ pub const HostNameError = @import("host_name.zig").Error;
 /// same pid shares: a pid written down with it can be told, later, from a
 /// stranger given the number since. `null` when there is no such process or
 /// it has ended; `error.Unsupported` where the system has no cheap way to
-/// ask (Linux and Darwin have one). POSIX only.
+/// ask (Linux, Darwin and 64-bit FreeBSD have one). POSIX only.
 ///
 /// For a program that must not leave children behind a crash on a system
 /// with no `parent_death_signal`: it writes down each child's pid and start
@@ -283,8 +284,8 @@ else
 /// Holds the process a pid names if it started when `startTime` said it did,
 /// and `null` if nothing runs there or what does started at another time:
 /// how a program ends what a crashed run of it left, with no window in which
-/// the number could be someone else's. Linux and Darwin; `error.Unsupported`
-/// elsewhere. POSIX only.
+/// the number could be someone else's. Linux, Darwin and 64-bit FreeBSD;
+/// `error.Unsupported` elsewhere. POSIX only.
 pub const captureStarted = tree.captureStarted;
 /// What `captureStarted` can meet.
 pub const CaptureError = tree.CaptureError;

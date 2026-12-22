@@ -90,8 +90,10 @@ test "a /proc name is a process id or none" {
     try std.testing.expectEqual(@as(?posix.pid_t, null), pidOf("-1"));
 }
 
-/// The boot that gives a recorded directory inode its meaning.
-/// A complete UUID is required; a partial read never becomes an identity.
+/// This boot's identity: a UUID on Linux, macOS and 64-bit FreeBSD, null
+/// elsewhere and where the system does not say. It gives a recorded start
+/// time or directory inode its meaning. A complete UUID is required; a
+/// partial read never becomes an identity.
 /// `null` under `conduit.testing`'s `Io`, a simulation, which boots no
 /// system of its own.
 pub fn bootIdentity(io: std.Io) ?[36]u8 {
@@ -100,8 +102,8 @@ pub fn bootIdentity(io: std.Io) ?[36]u8 {
 
 /// `bootIdentity` on leave already had.
 pub fn bootIdentityOf(sys: door.System) ?[36]u8 {
-    // FreeBSD has no boot id: its boot time, the same until the next boot.
     if (comptime @import("freebsd.zig").supported) return @import("freebsd.zig").bootIdentity(sys);
+    if (comptime builtin.target.os.tag == .macos) return bootSession(sys);
     if (comptime !supported) return null;
     const fd = sys.callVariadic(c.open, .{ "/proc/sys/kernel/random/boot_id", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
     if (fd < 0) return null;
@@ -115,6 +117,27 @@ pub fn bootIdentityOf(sys: door.System) ?[36]u8 {
         filled += @intCast(n);
     }
     return parseBootIdentity(&boot);
+}
+
+/// macOS's `kern.bootsessionuuid`: drawn at boot, and kept through a sleep.
+fn bootSession(sys: door.System) ?[36]u8 {
+    var text: [64]u8 = undefined;
+    var len: usize = text.len;
+    if (sys.call(c.sysctlbyname, .{ "kern.bootsessionuuid", &text, &len, null, 0 }) != 0) return null;
+    return lowerCase(std.mem.sliceTo(text[0..@min(len, text.len)], 0));
+}
+
+/// `text` as a boot identity in lower case, the one form this package gives:
+/// macOS writes its own in capitals.
+fn lowerCase(text: []const u8) ?[36]u8 {
+    var boot = parseBootIdentity(text) orelse return null;
+    for (&boot) |*byte| byte.* = std.ascii.toLower(byte.*);
+    return boot;
+}
+
+test "a boot identity in capitals is given in lower case" {
+    try std.testing.expectEqualStrings("0f6c1c1e-8a3b-4d2e-9f10-2b7a5c4d3e21", &lowerCase("0F6C1C1E-8A3B-4D2E-9F10-2B7A5C4D3E21").?);
+    try std.testing.expect(lowerCase("0F6C1C1E-8A3B-4D2E-9F10-2B7A5C4D3E2") == null);
 }
 
 /// `bytes` as a boot identity: exactly a UUID in its 36-character text form,
@@ -140,13 +163,22 @@ test "a boot identity is a whole UUID and nothing else" {
     try std.testing.expect(parseBootIdentity(&@as([36]u8, @splat('b'))) == null);
     try std.testing.expect(parseBootIdentity("0f6c1c1e_8a3b-4d2e-9f10-2b7a5c4d3e21") == null);
     try std.testing.expect(parseBootIdentity("0f6c1c1e-8a3b-4d2e-9f10-2b7a5c4d3e2g") == null);
-    if (comptime supported) {
-        if (bootIdentity(std.testing.io)) |boot| try std.testing.expect(parseBootIdentity(&boot) != null);
-    } else if (comptime @import("freebsd.zig").supported) {
-        // FreeBSD's is its boot time, not a UUID: always there, and one per boot.
-        const boot = bootIdentity(std.testing.io) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqualStrings(&boot, &(bootIdentity(std.testing.io) orelse return error.TestUnexpectedResult));
-    } else try std.testing.expect(bootIdentity(std.testing.io) == null);
+}
+
+test "this boot has one identity, a UUID in lower case, wherever the system has one to give" {
+    const io = std.testing.io;
+    const has_one = supported or builtin.target.os.tag == .macos or @import("freebsd.zig").supported;
+    const boot = bootIdentity(io) orelse {
+        // macOS always answers. A Linux without its `/proc`, and a FreeBSD
+        // kernel without `kern.boot_id`, do not.
+        if (builtin.target.os.tag == .macos) return error.TestUnexpectedResult;
+        if (has_one) return error.SkipZigTest;
+        return;
+    };
+    try std.testing.expect(has_one);
+    try std.testing.expectEqualStrings(&boot, &parseBootIdentity(&boot).?);
+    for (boot) |byte| try std.testing.expect(!std.ascii.isUpper(byte));
+    try std.testing.expectEqualStrings(&boot, &bootIdentity(io).?);
 }
 
 /// Test builds only: what lets a test run a child on the walk where a cgroup

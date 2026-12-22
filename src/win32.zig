@@ -401,6 +401,18 @@ pub extern "kernel32" fn OpenProcess(
     dwProcessId: windows.DWORD,
 ) callconv(.winapi) ?windows.HANDLE;
 
+/// When a process was created and when it ended, and the time it has spent in
+/// the kernel and out of it, all in units of 100 ns. The creation time is set
+/// once, so with the id it tells the process from one given the same id later.
+/// The handle needs `process_query_limited_information`.
+pub extern "kernel32" fn GetProcessTimes(
+    hProcess: windows.HANDLE,
+    lpCreationTime: *windows.FILETIME,
+    lpExitTime: *windows.FILETIME,
+    lpKernelTime: *windows.FILETIME,
+    lpUserTime: *windows.FILETIME,
+) callconv(.winapi) windows.BOOL;
+
 pub extern "kernel32" fn GetExitCodeProcess(
     hProcess: windows.HANDLE,
     lpExitCode: *windows.DWORD,

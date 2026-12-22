@@ -37,6 +37,7 @@ const at = struct {
 const szomb = 5;
 
 const ctl_kern = 1;
+const kern_boottime = 21;
 const kern_proc = 14;
 const kern_proc_pid = 1;
 const kern_proc_pgrp = 2;
@@ -48,25 +49,24 @@ pub const Process = struct {
     parent: posix.pid_t,
     group: posix.pid_t,
     session: posix.pid_t,
-    /// When it started: seconds and microseconds since the epoch, as the
-    /// kernel gives it (its start in uptime, plus the boot time).
-    start_seconds: u64,
-    start_microseconds: u64,
+    /// When it started, in microseconds after boot: a step of the system
+    /// clock moves nothing of it. Null for an entry that says no start.
+    start: ?u64,
     /// Ended and waiting to be reaped: it runs nothing and holds no memory.
     zombie: bool,
     /// Resident pages now, and the most resident memory it has held, in KiB.
     resident_pages: u64,
     max_resident_kib: u64,
 
-    fn read(entry: *const [kinfo_size]u8) ?Process {
+    /// `entry`, copied while the boot time was `boot`.
+    fn read(entry: *const [kinfo_size]u8, boot: i64) ?Process {
         if (field(c_int, entry, at.structsize) != kinfo_size) return null;
         return .{
             .pid = field(posix.pid_t, entry, at.pid),
             .parent = field(posix.pid_t, entry, at.ppid),
             .group = field(posix.pid_t, entry, at.pgid),
             .session = field(posix.pid_t, entry, at.sid),
-            .start_seconds = std.math.cast(u64, field(i64, entry, at.start)) orelse return null,
-            .start_microseconds = std.math.cast(u64, field(i64, entry, at.start + 8)) orelse return null,
+            .start = sinceBoot(field(i64, entry, at.start), field(i64, entry, at.start + 8), boot),
             .zombie = entry[at.stat] == szomb,
             .resident_pages = std.math.cast(u64, field(i64, entry, at.rssize)) orelse return null,
             .max_resident_kib = std.math.cast(u64, field(i64, entry, at.maxrss)) orelse return null,
@@ -78,19 +78,69 @@ fn field(comptime T: type, entry: *const [kinfo_size]u8, offset: usize) T {
     return std.mem.readInt(T, entry[offset..][0..@sizeOf(T)], builtin.target.cpu.arch.endian());
 }
 
+/// A `struct timeval` as one count of microseconds, or null past what it holds.
+fn microseconds(seconds: i64, rest: i64) ?i64 {
+    const whole = std.math.mul(i64, seconds, std.time.us_per_s) catch return null;
+    return std.math.add(i64, whole, rest) catch null;
+}
+
+/// A start the kernel gives by the system clock, as microseconds after boot.
+/// The kernel keeps a start as the time after boot and adds its boot time to
+/// it for each answer, so with the boot time of that answer taken away again
+/// a clock set in between changes nothing. Null for a start of zero, which
+/// an entry without one has, and for one before `boot`.
+fn sinceBoot(seconds: i64, rest: i64, boot: i64) ?u64 {
+    const started = microseconds(seconds, rest) orelse return null;
+    if (started <= 0) return null;
+    return std.math.cast(u64, std.math.sub(i64, started, boot) catch return null);
+}
+
+test "a start counted from boot stays the same when the clock is set" {
+    const boot = 1_700_000_000 * std.time.us_per_s + 250_000;
+    const an_hour = 3600;
+    // Up for ninety seconds and 125 milliseconds, by the clock as it was and
+    // by one set an hour on: the kernel moves the boot time and the start.
+    try std.testing.expectEqual(@as(?u64, 90_125_000), sinceBoot(1_700_000_090, 375_000, boot));
+    try std.testing.expectEqual(@as(?u64, 90_125_000), sinceBoot(1_700_000_090 + an_hour, 375_000, boot + an_hour * std.time.us_per_s));
+    // An entry with no start, and one no boot explains.
+    try std.testing.expectEqual(@as(?u64, null), sinceBoot(0, 0, boot));
+    try std.testing.expectEqual(@as(?u64, null), sinceBoot(1_600_000_000, 0, boot));
+    try std.testing.expectEqual(@as(?u64, null), sinceBoot(std.math.maxInt(i64), 0, boot));
+}
+
+/// `kern.boottime`: when this system booted by its clock, in microseconds
+/// since the epoch. It moves when the clock is set.
+fn bootTime(sys: door.System) ?i64 {
+    comptime std.debug.assert(supported);
+    var boot: extern struct { sec: i64, usec: i64 } = undefined;
+    var len: usize = @sizeOf(@TypeOf(boot));
+    const name = [_]c_int{ ctl_kern, kern_boottime };
+    if (sys.call(c.sysctl, .{ &name, name.len, &boot, &len, null, 0 }) != 0 or len != @sizeOf(@TypeOf(boot))) return null;
+    return microseconds(boot.sec, boot.usec);
+}
+
 /// The entry of `pid`, or null where no process has that number (or the
-/// kernel answers in a shape this file does not read).
+/// kernel answers in a shape this file does not read). The boot time is read
+/// before the entry and after it, and both are read again if it moved.
 pub fn process(sys: door.System, pid: posix.pid_t) ?Process {
     comptime std.debug.assert(supported);
     if (pid <= 0) return null;
-    var entry: [kinfo_size]u8 align(8) = undefined;
-    var len: usize = entry.len;
     const name = [_]c_int{ ctl_kern, kern_proc, kern_proc_pid, pid };
-    if (sys.call(c.sysctl, .{ &name, name.len, &entry, &len, null, 0 }) != 0) return null;
-    // No such process: the kernel answers nothing.
-    if (len != kinfo_size) return null;
-    const found = Process.read(&entry) orelse return null;
-    return if (found.pid == pid) found else null;
+    var boot = bootTime(sys) orelse return null;
+    while (true) {
+        var entry: [kinfo_size]u8 align(8) = undefined;
+        var len: usize = entry.len;
+        if (sys.call(c.sysctl, .{ &name, name.len, &entry, &len, null, 0 }) != 0) return null;
+        // No such process: the kernel answers nothing.
+        if (len != kinfo_size) return null;
+        const after = bootTime(sys) orelse return null;
+        if (after != boot) {
+            boot = after;
+            continue;
+        }
+        const found = Process.read(&entry, boot) orelse return null;
+        return if (found.pid == pid) found else null;
+    }
 }
 
 pub const ListError = std.mem.Allocator.Error || error{Unexpected};
@@ -100,7 +150,8 @@ pub const ListError = std.mem.Allocator.Error || error{Unexpected};
 /// an entry, is held in `raw` only while it is read, so a caller with a small
 /// bounded workspace for the answer gives the copy an allocator of its own.
 /// The table can grow between the size asked and the copy, so the copy is
-/// asked again, larger, until it fits.
+/// asked again, larger, until it fits, and again if the boot time moved
+/// while it was made.
 pub fn list(sys: door.System, raw: std.mem.Allocator, gpa: std.mem.Allocator, group: ?posix.pid_t, into: *std.ArrayList(Process)) ListError!void {
     comptime std.debug.assert(supported);
     const name_all = [_]c_int{ ctl_kern, kern_proc, kern_proc_proc, 0 };
@@ -114,15 +165,17 @@ pub fn list(sys: door.System, raw: std.mem.Allocator, gpa: std.mem.Allocator, gr
         len += len / 4 + kinfo_size * 8;
         const bytes = try raw.alignedAlloc(u8, .of(u64), len);
         defer raw.free(bytes);
+        const boot = bootTime(sys) orelse return error.Unexpected;
         if (sys.call(c.sysctl, .{ name.ptr, @intCast(name.len), bytes.ptr, &len, null, 0 }) != 0) {
             if (door.cErrno(@as(c_int, -1)) == .NOMEM) continue;
             return error.Unexpected;
         }
         if (len % kinfo_size != 0) return error.Unexpected;
+        if ((bootTime(sys) orelse return error.Unexpected) != boot) continue;
         try into.ensureUnusedCapacity(gpa, len / kinfo_size);
         var offset: usize = 0;
         while (offset < len) : (offset += kinfo_size) {
-            const found = Process.read(bytes[offset..][0..kinfo_size]) orelse return error.Unexpected;
+            const found = Process.read(bytes[offset..][0..kinfo_size], boot) orelse return error.Unexpected;
             into.appendAssumeCapacity(found);
         }
         return;
@@ -149,7 +202,8 @@ pub fn othersInGroup(sys: door.System, group: posix.pid_t, leader: posix.pid_t) 
     if (len % kinfo_size != 0) return .unknown;
     var offset: usize = 0;
     while (offset < len) : (offset += kinfo_size) {
-        const found = Process.read(entries[offset..][0..kinfo_size]) orelse return .unknown;
+        // Nobody's start is asked here, so no boot time is read for it.
+        const found = Process.read(entries[offset..][0..kinfo_size], 0) orelse return .unknown;
         if (found.pid != leader and found.group == group and !found.zombie) return .others;
     }
     return if (cut) .unknown else .none;
@@ -254,23 +308,38 @@ pub fn reaperKill(sys: door.System, sig: posix.SIG) bool {
     return door.cErrno(@as(c_int, -1)) == .SRCH;
 }
 
-/// `kern.boottime` as 36 characters, the width of a Linux boot id: the
-/// seconds and microseconds of this boot, the same until the next.
+/// `kern.boot_id` as a UUID's text: sixteen random bytes the kernel draws
+/// once a boot, which no clock moves. Null on a kernel that has none.
 pub fn bootIdentity(sys: door.System) ?[36]u8 {
     comptime std.debug.assert(supported);
-    const kern_boottime = 21;
-    var boot: extern struct { sec: i64, usec: i64 } = undefined;
-    var len: usize = @sizeOf(@TypeOf(boot));
-    const name = [_]c_int{ ctl_kern, kern_boottime };
-    if (sys.call(c.sysctl, .{ &name, name.len, &boot, &len, null, 0 }) != 0 or len != @sizeOf(@TypeOf(boot))) return null;
-    const sec = std.math.cast(u64, boot.sec) orelse return null;
-    const usec = std.math.cast(u64, boot.usec) orelse return null;
+    var id: [16]u8 = undefined;
+    var len: usize = id.len;
+    if (sys.call(c.sysctlbyname, .{ "kern.boot_id", &id, &len, null, 0 }) != 0 or len != id.len) return null;
+    return uuidText(id);
+}
+
+/// `id` in a UUID's text form, in lower case.
+fn uuidText(id: [16]u8) [36]u8 {
+    const digits = std.fmt.bytesToHex(id, .lower);
     var text: [36]u8 = undefined;
-    _ = std.mem.print(&text, "{d:0>20}-{d:0>15}", .{ sec, usec }) catch return null;
+    var filled: usize = 0;
+    for (digits, 0..) |digit, i| {
+        if (i == 8 or i == 12 or i == 16 or i == 20) {
+            text[filled] = '-';
+            filled += 1;
+        }
+        text[filled] = digit;
+        filled += 1;
+    }
     return text;
 }
 
-test "this process becomes a reaper of an empty tree, and the boot it runs in has one identity" {
+test "sixteen bytes are a UUID's text, in lower case" {
+    const id = [16]u8{ 0x0f, 0x6c, 0x1c, 0x1e, 0x8a, 0x3b, 0x4d, 0x2e, 0x9f, 0x10, 0x2b, 0x7a, 0x5c, 0x4d, 0x3e, 0x21 };
+    try std.testing.expectEqualStrings("0f6c1c1e-8a3b-4d2e-9f10-2b7a5c4d3e21", &uuidText(id));
+}
+
+test "this process becomes a reaper of an empty tree" {
     if (!supported) return error.SkipZigTest;
     const sys = door.of(std.testing.io).?;
     // In a child of its own, so the test runner is never made a reaper.
@@ -285,8 +354,6 @@ test "this process becomes a reaper of an empty tree, and the boot it runs in ha
     var status: c_int = 0;
     while (sys.call(c.waitpid, .{ pid, &status, 0 }) < 0 and door.cErrno(@as(c_int, -1)) == .INTR) {}
     try std.testing.expect(posix.W.IFEXITED(@bitCast(status)) and posix.W.EXITSTATUS(@bitCast(status)) == 0);
-    const boot = bootIdentity(sys) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(&boot, &(bootIdentity(sys) orelse return error.TestUnexpectedResult));
 }
 
 test "the table's entry for this process names it, its parent, group and session, and when it started" {
@@ -302,12 +369,13 @@ test "the table's entry for this process names it, its parent, group and session
     try std.testing.expectEqual(sys.call(libc.getpgrp, .{}), me.group);
     try std.testing.expectEqual(sys.call(libc.getsid, .{0}), me.session);
     try std.testing.expect(!me.zombie);
-    try std.testing.expect(me.start_seconds > 0 and me.start_microseconds < 1_000_000);
+    // Counted from boot: after it, and no later than the system has been up.
+    const up = std.Io.Clock.boot.now(std.testing.io).toMicroseconds();
+    try std.testing.expect(me.start.? > 0 and me.start.? <= up + std.time.us_per_s);
     try std.testing.expect(me.resident_pages > 0 and me.max_resident_kib > 0);
     // Asked again, the entry is the same process.
     const again = process(sys, self) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(me.start_seconds, again.start_seconds);
-    try std.testing.expectEqual(me.start_microseconds, again.start_microseconds);
+    try std.testing.expectEqual(me.start.?, again.start.?);
     try std.testing.expectEqual(@as(?Process, null), process(sys, std.math.maxInt(posix.pid_t)));
 }
 

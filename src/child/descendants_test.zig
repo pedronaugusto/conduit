@@ -431,6 +431,13 @@ test "a saved private supervisor ends only its recorded scope" {
     const record = try first.child.containment(&buffer);
     try std.testing.expect(record.supervisor != null);
     try std.testing.expect(record.supervisor.?.pid != first.child.processId().?);
+    // One of no boot proves nothing, whatever runs at its pid.
+    var bootless = record.supervisor.?;
+    bootless.boot = null;
+    try std.testing.expectError(error.Unproven, tree.killRecorded(io, .{ .pid = first.child.processId().?, .start = 0, .supervisor = bootless, .grace = .fromRaw(0) }));
+    try std.testing.expect(first.daemon.alive());
+    // A FreeBSD kernel without `kern.boot_id` has no other kind.
+    if (record.supervisor.?.boot == null) return error.SkipZigTest;
     var wrong = record.supervisor.?;
     wrong.start += 1;
     try std.testing.expect(!try tree.killRecorded(io, .{ .pid = first.child.processId().?, .start = 0, .supervisor = wrong, .grace = .fromRaw(0) }));

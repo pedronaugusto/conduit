@@ -1091,6 +1091,29 @@ test "processExists says whether a process has an id, until it is reaped" {
     if (!is_windows) try testing.expectEqual(@as(?bool, false), try conduit.processExists(std.testing.io, pid));
 }
 
+test "a Windows process's creation time is set once, and outlives the process on a held handle" {
+    if (!is_windows) return error.SkipZigTest;
+    const Created = struct {
+        fn of(process: windows.HANDLE) !u64 {
+            var created: windows.FILETIME = undefined;
+            var ended: windows.FILETIME = undefined;
+            var kernel: windows.FILETIME = undefined;
+            var user: windows.FILETIME = undefined;
+            if (win32.GetProcessTimes(process, &created, &ended, &kernel, &user) == .FALSE) return error.TestUnexpectedResult;
+            return @as(u64, created.dwHighDateTime) << 32 | created.dwLowDateTime;
+        }
+    };
+    var child = try Child.spawn(gpa, io, .{ .argv = &script.sleep_forever, .stdio = .ignore });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    const created = try Created.of(child.state.spawned);
+    try testing.expect(created > 0);
+    try testing.expectEqual(created, try Created.of(child.state.spawned));
+    try child.kill(io, .kill);
+    try testing.expect(endedWithin(child.state.spawned));
+    try testing.expectEqual(created, try Created.of(child.state.spawned));
+}
+
 //======================================================================
 // Killing, waiting, groups.
 //======================================================================

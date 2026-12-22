@@ -599,7 +599,8 @@ pub const FinishError = KillWaitError;
 pub const SupervisorRecord = struct {
     pid: Id,
     start: u64,
-    boot: [36]u8,
+    /// Null where the system does not say which boot this is.
+    boot: ?[36]u8,
 };
 
 pub const Containment = struct {
