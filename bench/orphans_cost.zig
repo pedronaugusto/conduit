@@ -103,7 +103,7 @@ fn start(x: *Context, children: usize) !void {
 /// Every child ended, then `Orphans` stopped.
 fn end(x: *Context) void {
     for (x.children[0..x.live]) |*child| {
-        _ = child.killWait(x.io(), .fromRaw(0)) catch {};
+        _ = child.killWait(x.io(), .zero) catch {};
         child.deinit(x.io());
     }
     x.live = 0;

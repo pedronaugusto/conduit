@@ -9,7 +9,7 @@ const tty = @import("conduit.tty");
 const shakedown = @import("shakedown");
 const Child = conduit.Child;
 const Pty = conduit.Pty;
-const Deadline = tty.Deadline;
+const Deadline = @import("deadline.zig").Deadline;
 const Watchdog = @import("testing/support.zig").Watchdog;
 const Options = conduit.Proxy.Options;
 const run = conduit.Proxy.run;
@@ -226,7 +226,7 @@ test "bytes written to one terminal reach the program on the other, and back" {
 
     // Ending the child closes the last descriptor for its terminal, which is
     // what makes `run` return.
-    _ = try child.killWait(io, .literal("500ms"));
+    _ = try child.killWait(io, .fromMilliseconds(500));
 }
 
 test "a Ctrl-C typed at the proxy's input becomes SIGINT for the child" {

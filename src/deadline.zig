@@ -1,13 +1,19 @@
-//! One clock-based deadline for every bounded wait in conduit, and for a
-//! caller whose wait ends in a system call that counts whole milliseconds.
+//! One clock-based deadline for every bounded wait in conduit, and the
+//! never-negative span its waits count with. conduit's own: a caller gives
+//! `std.Io.Duration` and `std.Io.Timeout`, and sees neither type here.
 const std = @import("std");
 const aegis = @import("aegis");
 
-/// A span conduit is given: a kill's grace, a drain's, a tree's. aegis's
-/// duration in nanoseconds, never negative, read and written in its text form
-/// (`200ms`, `1s`) and logged with `{f}`. A timeout stays std's `Io.Timeout`,
-/// a span or a deadline, as std's own waits take it.
+/// A span as conduit counts with it: a kill's grace, a drain's, a tree's, in
+/// nanoseconds and never negative. `span` makes one of what a caller gave.
 pub const Duration = aegis.units.Duration(.nanosecond, u64);
+
+/// The span a caller gave: none for a negative one, and the longest there is
+/// for one past that.
+pub fn span(given: std.Io.Duration) Duration {
+    if (given.nanoseconds <= 0) return .fromRaw(0);
+    return Duration.fromIoDuration(given, .down) catch .fromRaw(std.math.maxInt(u64));
+}
 
 /// A moment on the awake clock, and a signed span between two: the clock's
 /// own terms, as std's timestamps carry them.
@@ -21,16 +27,16 @@ pub const Deadline = struct {
     /// A deadline that never comes: what `std.Io.Timeout.none` names.
     pub const never: Deadline = .{ .at = Awake.fromRaw(std.math.maxInt(i96)).toIoTimestamp() };
 
-    /// `span` from now, on the awake clock. A span too long to add to the
+    /// `length` from now, on the awake clock. One too long to add to the
     /// clock is `never`; a negative one has already passed.
-    pub fn in(io: std.Io, span: std.Io.Duration) Deadline {
+    pub fn in(io: std.Io, length: std.Io.Duration) Deadline {
         const now = Awake.fromTimestamp(std.Io.Clock.Timestamp.now(io, .awake).raw, .exact);
-        return .{ .at = .{ .raw = now.saturatingAdd(Span.fromIoDuration(span, .exact)).toTimestamp(), .clock = .awake } };
+        return .{ .at = .{ .raw = now.saturatingAdd(Span.fromIoDuration(length, .exact)).toTimestamp(), .clock = .awake } };
     }
 
-    /// `span` from now, on the awake clock.
-    pub fn after(io: std.Io, span: Duration) Deadline {
-        return .in(io, span.toIoDuration());
+    /// `length` from now, on the awake clock.
+    pub fn after(io: std.Io, length: Duration) Deadline {
+        return .in(io, length.toIoDuration());
     }
 
     /// The deadline a timeout names, read against the clock now; `null` for
@@ -39,7 +45,7 @@ pub const Deadline = struct {
     pub fn fromTimeout(io: std.Io, timeout: std.Io.Timeout) ?Deadline {
         return switch (timeout) {
             .none => null,
-            .duration => |span| .in(io, span.raw),
+            .duration => |length| .in(io, length.raw),
             .deadline => |at| .{ .at = at.toClock(io, .awake) },
         };
     }
@@ -71,12 +77,6 @@ pub const Deadline = struct {
         }
     }
 
-    /// What is left of the wait as a span conduit is given; zero once it has
-    /// passed, and the longest span for a deadline past that.
-    pub fn spanLeft(deadline: Deadline, io: std.Io) Duration {
-        return Duration.fromIoDuration(deadline.remaining(io), .down) catch .fromRaw(std.math.maxInt(u64));
-    }
-
     /// What is left, in the whole milliseconds a system wait takes.
     pub fn remainingMs(deadline: Deadline, io: std.Io) u32 {
         const left = Span.fromIoDuration(deadline.at.durationFromNow(io).raw, .exact);
@@ -105,9 +105,9 @@ pub const Deadline = struct {
         return Awake.fromTimestamp(deadline.at.raw, .exact);
     }
 
-    /// A timeout of `span` on the awake clock, the one conduit's own waits
+    /// A timeout of `length` on the awake clock, the one conduit's own waits
     /// count on.
-    pub fn within(span: std.Io.Duration) std.Io.Timeout {
-        return .{ .duration = .{ .raw = span, .clock = .awake } };
+    pub fn within(length: std.Io.Duration) std.Io.Timeout {
+        return .{ .duration = .{ .raw = length, .clock = .awake } };
     }
 };

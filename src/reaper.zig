@@ -58,15 +58,15 @@ const Child = @import("child.zig").Child;
 
 const is_windows = builtin.target.os.tag == .windows;
 const win32 = @import("win32");
-const tty = @import("conduit.tty");
 const tree = @import("tree.zig");
 const Orphans = @import("orphans.zig").Orphans;
 const child_exit = @import("exit.zig");
 const reactor = @import("reactor");
 
 const Term = Child.Term;
-const Deadline = tty.Deadline;
-const Duration = tty.Duration;
+const Deadline = @import("deadline.zig").Deadline;
+const Duration = @import("deadline.zig").Duration;
+const span = @import("deadline.zig").span;
 const Cgroup = @import("cgroup.zig").Cgroup;
 const log = std.log.scoped(.conduit);
 
@@ -93,8 +93,8 @@ pub const Kill = struct {
     }
 
     /// What is left of the kill's grace, if one was requested.
-    fn remaining(kill: *Kill, io: std.Io) ?Duration {
-        return if (kill.current()) |deadline| deadline.spanLeft(io) else null;
+    fn remaining(kill: *Kill, io: std.Io) ?std.Io.Duration {
+        return if (kill.current()) |deadline| deadline.remaining(io) else null;
     }
 };
 
@@ -173,7 +173,7 @@ pub const Reaper = struct {
         end_tree: bool = false,
         /// With `end_tree`, how long what the child left gets between being asked
         /// to end and being made to.
-        tree_grace: Duration = .literal("1s"),
+        tree_grace: std.Io.Duration = .fromSeconds(1),
     };
 
     /// A `Reaper` that is not waiting for anything yet. Call `start` to put the
@@ -323,8 +323,8 @@ pub const Reaper = struct {
     /// `.terminate` now and `.kill` once the grace has passed, each of them
     /// `Child.kill`'s and reaching what `Child.kill` reaches. A held reap also
     /// ends anything left in the owned group or cgroup before releasing its
-    /// identity, using the remainder of the same grace. A zero grace
-    /// is `.kill` now. It never blocks: the grace is waited out on this
+    /// identity, using the remainder of the same grace. A grace of zero or
+    /// less is `.kill` now. It never blocks: the grace is waited out on this
     /// `Reaper`'s task, and ends early once the child and its owned tree end.
     ///
     /// Only the first request with a grace counts. A second one would either
@@ -335,12 +335,13 @@ pub const Reaper = struct {
     /// the system refuses, which leaves the child running and its wait
     /// waiting: it goes to the program's log (`std.log`, scope `conduit`, at
     /// warn).
-    pub fn kill(reaper: *Reaper, io: std.Io, grace: Duration) void {
+    pub fn kill(reaper: *Reaper, io: std.Io, grace: std.Io.Duration) void {
         reaper.pin.check(reaper);
-        if (!reaper.killing.request(io, grace)) return;
+        const bounded = span(grace);
+        if (!reaper.killing.request(io, bounded)) return;
         // A grace already waiting on the cgroup takes the new deadline now.
         if (!is_windows) if (reaper.rekill) |*wake| wake.signal();
-        if (grace.eql(.fromRaw(0))) {
+        if (bounded.eql(.fromRaw(0))) {
             reaper.target().kill(io, .kill) catch |err|
                 log.warn("the child's .kill was refused ({t}): it may still run", .{err});
             return;
@@ -350,11 +351,11 @@ pub const Reaper = struct {
             error.OutOfMemory => true,
             error.PermissionDenied, error.Unsupported, error.Unexpected => false,
         };
-        if (!asked) return reaper.kill(io, .fromRaw(0));
-        reaper.group.concurrent(io, insist, .{ reaper, io, grace }) catch {
+        if (!asked) return reaper.kill(io, .zero);
+        reaper.group.concurrent(io, insist, .{ reaper, io, bounded }) catch {
             // No task to wait out the grace on: insisting now is the one answer
             // that still ends the child.
-            reaper.kill(io, .fromRaw(0));
+            reaper.kill(io, .zero);
         };
     }
 
@@ -373,7 +374,7 @@ pub const Reaper = struct {
             // the child is no longer waited for.
             else => return,
         };
-        if (term == null) reaper.kill(io, .fromRaw(0));
+        if (term == null) reaper.kill(io, .zero);
     }
 
     /// Stops waiting, releases the task and ends the adoption scope.
@@ -397,7 +398,7 @@ pub const Reaper = struct {
         if (reaper.orphans) |orphans| {
             // A process-wide owner cannot leave an adoptee without a future
             // wait. End before restoring the attribute and releasing pidfds.
-            try orphans.killAll(io, .fromRaw(0));
+            try orphans.killAll(io, .zero);
             try orphans.stop(io);
             const gpa = orphans.gpa;
             orphans.deinit();
@@ -419,7 +420,7 @@ pub const Reaper = struct {
             const gpa = orphans.gpa;
             // `stop` is the call that reports what keeps the scope from
             // ending; `deinit` has no caller to tell, so the program's log is.
-            orphans.killAll(io, .fromRaw(0)) catch |err|
+            orphans.killAll(io, .zero) catch |err|
                 log.warn("the adoption scope's processes could not all be ended ({t}): some may still run", .{err});
             orphans.deinit();
             gpa.destroy(orphans);
@@ -474,7 +475,7 @@ pub const Reaper = struct {
         if (reaper.orphans) |orphans| {
             if (reaper.options.end_tree or reaper.killing.remaining(io) != null or
                 reaper.child.state.descendants == .contain)
-                orphans.killAll(io, reaper.killing.remaining(io) orelse .fromRaw(0)) catch |err| switch (err) {
+                orphans.killAll(io, reaper.killing.remaining(io) orelse .zero) catch |err| switch (err) {
                     error.Canceled => return error.Canceled,
                     else => return error.Unexpected,
                 };
@@ -529,7 +530,7 @@ pub const Reaper = struct {
 
     /// How often the adoption scope is looked at while the root runs, on
     /// Linux, which provides no descriptor that says an orphan was adopted.
-    const adoption_interval: std.Io.Duration = Duration.literal("5ms").toIoDuration();
+    const adoption_interval: std.Io.Duration = .fromMilliseconds(5);
 
     /// Only an explicitly enabled scope pays this look. Linux provides no
     /// adoption fd; bounded waits also collect and reap adoptees while the root
@@ -604,7 +605,7 @@ pub const Reaper = struct {
     /// deadline. Nothing announces that a group or a cgroup is empty, so it is
     /// looked at between sleeps.
     fn treeGrace(reaper: *Reaper, io: std.Io, reach: TreeReach) std.Io.Cancelable!enum { empty, elapsed } {
-        const deadline: Deadline = .after(io, reaper.options.tree_grace);
+        const deadline: Deadline = .after(io, span(reaper.options.tree_grace));
         // A cgroup says when it empties (`cgroup.events`), and a kill request wakes
         // the wait to take its deadline; a process group announces nothing, and is
         // looked at between sleeps.
@@ -696,7 +697,7 @@ test "a Reaper tree grace counts elapsed time when its sleeps resume late" {
     // Each sleep resumes two milliseconds late, on the test's clock.
     var clock: shakedown.Clock = .init(io, .{ .advance = .{ .auto = .{ .late = .fromMilliseconds(2) } } });
     const start = clock.read(.awake);
-    var reaper: Reaper = .init(&child, .{ .tree_grace = .literal("100ms") });
+    var reaper: Reaper = .init(&child, .{ .tree_grace = .fromMilliseconds(100) });
     try reaper.endGroup(clock.io(), child.state.pgid.?);
     try testing.expect(start.durationTo(clock.read(.awake)).nanoseconds >= 100 * std.time.ns_per_ms);
 }
@@ -748,7 +749,7 @@ test "a rejected Reaper start may be retried" {
     defer refused.deinit();
     try std.testing.expectError(error.ConcurrencyUnavailable, reaper.start(refused.io()));
     try reaper.start(io);
-    reaper.kill(io, .fromRaw(0));
+    reaper.kill(io, .zero);
     _ = (try reaper.waitTimeout(io, Deadline.within(.fromMilliseconds(5000)))) orelse return error.TestChildDidNotExit;
 }
 

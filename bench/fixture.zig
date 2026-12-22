@@ -115,7 +115,7 @@ pub const Context = struct {
     /// Ends and releases the fixture's child: killed first, unless a row
     /// reaped it.
     pub fn release(x: *Context) void {
-        if (!x.reaped) _ = x.child.killWait(x.io(), .fromRaw(0)) catch {};
+        if (!x.reaped) _ = x.child.killWait(x.io(), .zero) catch {};
         x.child.deinit(x.io());
         x.reaped = true;
     }

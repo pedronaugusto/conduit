@@ -1,5 +1,6 @@
 const std = @import("std");
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("deadline.zig").Deadline;
+const span = @import("deadline.zig").span;
 const Clock = @import("shakedown").Clock;
 
 test "a deadline retains its last fraction of a millisecond until it expires" {
@@ -63,6 +64,17 @@ test "no timeout is a deadline that never comes, and the earlier of two wins" {
     try std.testing.expectEqual(soon, soon.min(second));
     clock.advance(.fromSeconds(2));
     try std.testing.expectEqual(std.Io.Duration.zero, second.remaining(io));
+}
+
+test "a span given is kept to the nanosecond, none when negative and the longest past that" {
+    const longest = std.math.maxInt(u64);
+    try std.testing.expectEqual(@as(u64, 0), span(.zero).raw());
+    try std.testing.expectEqual(@as(u64, 0), span(.fromNanoseconds(-1)).raw());
+    try std.testing.expectEqual(@as(u64, 0), span(.fromNanoseconds(std.math.minInt(i96))).raw());
+    try std.testing.expectEqual(@as(u64, 1), span(.fromNanoseconds(1)).raw());
+    try std.testing.expectEqual(@as(u64, longest), span(.fromNanoseconds(longest)).raw());
+    try std.testing.expectEqual(@as(u64, longest), span(.fromNanoseconds(longest + 1)).raw());
+    try std.testing.expectEqual(@as(u64, longest), span(.max).raw());
 }
 
 test "a sleep to a deadline returns at it, never before" {

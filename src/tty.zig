@@ -36,11 +36,9 @@
 //! Elsewhere the system's own library is the system interface and is linked
 //! whatever a program does.
 //!
-//! Two things a program that waits on its own terminal needs are here too:
-//! `pipe`, close-on-exec at both ends and inside the `ForkGap` conduit's
-//! spawns take, for a wake like a resize; and `Deadline`, a timeout in the
-//! whole milliseconds a kernel wait counts, rounded up so a wait never ends
-//! before its time.
+//! A program that waits on its own terminal needs a wake too, for something
+//! like a resize: `pipe`, close-on-exec at both ends and inside the `ForkGap`
+//! conduit's spawns take.
 //!
 //! Nothing here waits on the terminal. `rawMode` and `restore` take effect
 //! at once and throw away input nobody read, rather than waiting for the
@@ -94,11 +92,6 @@ pub const ForkGap = close_on_exec.ForkGap;
 pub const Channel = @import("channel.zig").Channel;
 /// Whether a descriptor here is opened and marked close-on-exec in two calls.
 pub const opening_is_two_calls = close_on_exec.opening_is_two_calls;
-/// A point on the clock a bounded wait ends at, made from a `std.Io.Timeout`
-/// or a span, and read back in whole milliseconds rounded up.
-pub const Deadline = @import("deadline.zig").Deadline;
-/// A span given to a wait: a grace, a drain.
-pub const Duration = @import("deadline.zig").Duration;
 
 /// A terminal handle. `std.posix.fd_t` on POSIX, `HANDLE` on Windows, which is
 /// what `std.Io.File.Handle` already is on both.

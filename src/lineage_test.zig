@@ -1,5 +1,5 @@
 const std = @import("std");
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("deadline.zig").Deadline;
 const posix = std.posix;
 const c = std.c;
 const testing = std.testing;

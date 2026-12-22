@@ -56,7 +56,7 @@ const aegis = @import("aegis");
 const reactor = @import("reactor");
 const posix = std.posix;
 const c = std.c;
-const Deadline = tty.Deadline;
+const Deadline = @import("deadline.zig").Deadline;
 const tty = @import("conduit.tty");
 
 /// Whether this system has cgroups for `spawn` to use at all.

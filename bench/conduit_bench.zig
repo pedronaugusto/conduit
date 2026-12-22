@@ -179,12 +179,12 @@ fn ptyRoundTrip(x: *Context, end: PtyEnd) !u64 {
         .detach = true,
     });
     defer child.deinit(io);
-    errdefer _ = child.killWait(io, .fromRaw(0)) catch {};
+    errdefer _ = child.killWait(io, .zero) catch {};
     pty.closeSlave(io);
     try pty.writeFile().writeStreamingAll(io, x.input);
     const checksum = try drainExact(io, pty.readFile(), x.input.len);
     switch (end) {
-        .tree => _ = try child.killWait(io, .fromRaw(0)),
+        .tree => _ = try child.killWait(io, .zero),
         .child => {
             if (c.kill(child.processId().?, .KILL) != 0) return error.KillFailed;
             _ = try child.wait(io);
@@ -263,7 +263,7 @@ fn waitTimeoutSetup(x: *Context) !void {
 /// less those ten milliseconds.
 fn waitTimeout(x: *Context, units: u64) !void {
     try single(units);
-    const term = (try x.child.waitTimeout(x.io(), conduit.Deadline.within(.fromSeconds(1)))) orelse return error.UnexpectedTimeout;
+    const term = (try x.child.waitTimeout(x.io(), .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } })) orelse return error.UnexpectedTimeout;
     x.reaped = true;
     if (!conduit.succeeded(term)) return error.ChildFailed;
 }

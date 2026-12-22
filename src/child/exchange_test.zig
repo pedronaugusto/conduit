@@ -1,7 +1,7 @@
 //! `Child.exchange` and `Child.exchangeInto`: input in, output out, one
 //! deadline, through native pipes.
 const std = @import("std");
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("../deadline.zig").Deadline;
 const conduit = @import("../conduit.zig");
 const Child = conduit.Child;
 const testing = std.testing;
@@ -88,7 +88,7 @@ test "exchange says a stream something else still holds is held, not truncated: 
     defer @import("../testing/support.zig").reap(&writer, io);
     child.state.stdout = writer.state.stdout;
     writer.state.stdout = null;
-    var result = try child.exchange(gpa, io, "", .{ .timeout = within_budget, .drain = .literal("20ms"), .max_bytes = .fromRaw(1 << 20) });
+    var result = try child.exchange(gpa, io, "", .{ .timeout = within_budget, .drain = .fromMilliseconds(20), .max_bytes = .fromRaw(1 << 20) });
     defer result.deinit();
     try testing.expect(Child.succeeded(result.term()));
     try testing.expect(!result.timedOut());
@@ -247,7 +247,7 @@ test "output reads a child through its grace, so one that writes as it cleans up
     while (got < ready.len) got += try child.stdoutFile().?.readStreaming(io, &.{ready[got..]});
     try testing.expectEqualStrings("ready\n", &ready);
 
-    var result = try child.output(gpa, io, .{ .timeout = Deadline.within(.fromMilliseconds(1)), .grace = .fromRaw(budget_ms * std.time.ns_per_ms) });
+    var result = try child.output(gpa, io, .{ .timeout = Deadline.within(.fromMilliseconds(1)), .grace = .fromMilliseconds(budget_ms) });
     defer result.deinit();
     try testing.expect(result.timedOut());
     try testing.expectEqual(Child.Term{ .exited = 0 }, result.term());
@@ -267,7 +267,7 @@ test "a child whose stream cannot be read is ended, and the other stream read to
     defer support.dropUnreadableStdout(&child);
     // Standard error ends with the child, long before a drain of a minute.
     const prompt: Deadline = .in(io, budget);
-    try testing.expectError(error.ReadFailed, child.output(gpa, io, .{ .drain = .literal("60s") }));
+    try testing.expectError(error.ReadFailed, child.output(gpa, io, .{ .drain = .fromSeconds(60) }));
     try testing.expect(prompt.remainingMs(io) > 0);
 }
 
@@ -341,7 +341,7 @@ test "the drain starts at the child's end, beside a stream that is never empty" 
     const prompt: Deadline = .in(io, budget);
     const ended = try child.exchangeInto(io, "", .{ .stdout = &out.writer.interface, .stderr = &err.writer }, .{
         .timeout = within_budget,
-        .drain = .literal("50ms"),
+        .drain = .fromMilliseconds(50),
         .max_bytes = .fromRaw(std.math.maxInt(usize)),
     });
     try testing.expect(Child.succeeded(ended.term));
@@ -387,7 +387,7 @@ test "what a child wrote before it ended is read with no drain at all" {
     defer child.deinit(io);
     const ended = try child.exchangeInto(io, said, .{ .stdout = &out.writer.interface, .stderr = &err.writer }, .{
         .timeout = within_budget,
-        .drain = .fromRaw(0),
+        .drain = .zero,
     });
     try testing.expect(Child.succeeded(ended.term));
     try testing.expect(!ended.timed_out);

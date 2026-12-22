@@ -57,8 +57,8 @@ defer shell.deinit(io);
 // the whole thing. A terminal is one stream, so a child on a pair has no
 // separate standard error to collect.
 var result = try shell.child().output(gpa, io, .{
-    .timeout = conduit.Deadline.within(.fromSeconds(5)),
-    .drain = .literal("250ms"),
+    .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    .drain = .fromMilliseconds(250),
 });
 defer result.deinit();
 ```

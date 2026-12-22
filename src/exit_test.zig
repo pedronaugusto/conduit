@@ -7,7 +7,7 @@ const exit = @import("exit.zig");
 const reactor = @import("reactor");
 const shakedown = @import("shakedown");
 const Child = @import("child.zig").Child;
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("deadline.zig").Deadline;
 
 test "a wait for a child ends when the child does, and leaves it unreaped" {
     const testing = std.testing;

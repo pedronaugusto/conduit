@@ -98,9 +98,6 @@ comptime {
     );
 }
 
-/// A span conduit is given (a kill's grace, a drain's): aegis's duration in
-/// nanoseconds, written `.literal("200ms")`.
-pub const Duration = tty.Duration;
 /// A pseudo-terminal pair.
 pub const Pty = @import("pty.zig").Pty;
 /// A child process on a pseudo-terminal, on pipes, or on inherited streams.
@@ -235,11 +232,6 @@ pub const PipeError = tty.PipeError;
 /// names, and `Channel.inherited` in the child. A socket pair on POSIX, a
 /// duplex pipe inherited by handle on Windows, beside a pseudoconsole too.
 pub const Channel = tty.Channel;
-/// A point a bounded wait ends at. `Deadline.fromTimeout` reads a
-/// `std.Io.Timeout` against the clock, and `remainingMs` and `windowsMs` say
-/// what is left in the whole milliseconds a system wait takes, rounded up:
-/// rounding down would end a wait with time still on it.
-pub const Deadline = tty.Deadline;
 
 /// Reads what a pipe holds now, without waiting for more: 0 once nothing is
 /// left at this moment. For the rest of what a child wrote, once it has

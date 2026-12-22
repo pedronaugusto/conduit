@@ -7,7 +7,6 @@ const windows = std.os.windows;
 const c = std.c;
 const Allocator = std.mem.Allocator;
 const Pty = @import("../pty.zig").Pty;
-const Duration = @import("conduit.tty").Duration;
 const environ = @import("../environ.zig");
 const is_windows = builtin.target.os.tag == .windows;
 /// A numeric process id on either platform, never a Windows handle.
@@ -794,8 +793,8 @@ pub const OutputOptions = struct {
     timeout: std.Io.Timeout = .none,
     /// The grace given on a timeout, in the same sense as `killWait`'s
     /// parameter. The streams are read through it, so what the child writes
-    /// as it cleans up is kept, and does not block it.
-    grace: Duration = .literal("200ms"),
+    /// as it cleans up is kept, and does not block it. A negative one is none.
+    grace: std.Io.Duration = .fromMilliseconds(200),
     /// How long to keep reading after the child has ended.
     ///
     /// A stream normally finishes the moment the child does, because the child
@@ -807,7 +806,7 @@ pub const OutputOptions = struct {
     /// was read of it kept: nothing was dropped, and it is not truncated. It
     /// starts at the child's end, however fast the grandchild writes; what the
     /// child had written by then is read even when it is zero.
-    drain: Duration = .literal("1s"),
+    drain: std.Io.Duration = .fromSeconds(1),
 };
 
 /// What running a child to its end while its streams are read can meet.
@@ -834,7 +833,7 @@ pub const ExchangeOptions = struct {
     timeout: std.Io.Timeout = .none,
     /// How long to keep reading after the child has ended, as
     /// `OutputOptions.drain`, and never past the timeout.
-    drain: Duration = .literal("1s"),
+    drain: std.Io.Duration = .fromSeconds(1),
 };
 
 pub const ExchangeError = OutputError || error{

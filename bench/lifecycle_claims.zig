@@ -23,7 +23,7 @@ const bench = @import("shakedown").bench;
 const single = rowset.single;
 
 /// How long one wait here may take before the run is wrong.
-const budget: std.Io.Timeout = conduit.Deadline.within(.fromSeconds(5));
+const budget: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
 const Context = struct {
     init: std.process.Init,
@@ -54,7 +54,7 @@ const Context = struct {
     }
 
     fn release(x: *Context) void {
-        if (!x.reaped) _ = x.child.killWait(x.io(), .fromRaw(0)) catch {};
+        if (!x.reaped) _ = x.child.killWait(x.io(), .zero) catch {};
         x.child.deinit(x.io());
         x.reaped = true;
     }
@@ -284,7 +284,7 @@ fn wait(x: *Context, units: u64, deadlined: bool) !void {
             .stdio = .ignore,
         });
         defer child.deinit(io);
-        errdefer _ = child.killWait(io, .fromRaw(0)) catch {};
+        errdefer _ = child.killWait(io, .zero) catch {};
         const term = if (deadlined)
             (try child.waitTimeout(io, budget)) orelse return error.ChildDidNotExit
         else
@@ -301,7 +301,7 @@ fn forkAlone(x: *Context) !bool {
     if (builtin.target.os.tag != .linux) return true;
     var child = try conduit.Child.spawn(x.gpa(), x.io(), .{ .argv = &.{x.true_program}, .stdio = .ignore });
     defer child.deinit(x.io());
-    errdefer _ = child.killWait(x.io(), .fromRaw(0)) catch {};
+    errdefer _ = child.killWait(x.io(), .zero) catch {};
     var buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
     const contained = (try child.containment(&buffer)).cgroup != null;
     if (!conduit.succeeded(try child.wait(x.io()))) return error.ChildFailed;
@@ -325,7 +325,7 @@ fn spawnWait(x: *Context, units: u64, cwd: ?[]const u8) !void {
             .stdio = .ignore,
         });
         defer child.deinit(io);
-        errdefer _ = child.killWait(io, .fromRaw(0)) catch {};
+        errdefer _ = child.killWait(io, .zero) catch {};
         if (!conduit.succeeded(try child.wait(io))) return error.ChildFailed;
     }
 }
@@ -361,7 +361,7 @@ fn stubbornSetup(x: *Context) !void {
 /// The stop of a child that honours `TERM`, to its end.
 fn stopHonoured(x: *Context, units: u64) !void {
     try single(units);
-    x.reaper.kill(x.io(), .literal("60s"));
+    x.reaper.kill(x.io(), .fromSeconds(60));
     x.term = (try x.reaper.waitTimeout(x.io(), budget)) orelse return error.ChildDidNotExit;
 }
 
@@ -369,13 +369,13 @@ fn stopHonoured(x: *Context, units: u64) !void {
 /// grace is up.
 fn stopCall(x: *Context, units: u64) !void {
     try single(units);
-    x.reaper.kill(x.io(), .literal("300ms"));
+    x.reaper.kill(x.io(), .fromMilliseconds(300));
 }
 
 /// The stop of a child that ignores `TERM`, to its end: the grace, then `KILL`.
 fn stopForced(x: *Context, units: u64) !void {
     try single(units);
-    x.reaper.kill(x.io(), .literal("300ms"));
+    x.reaper.kill(x.io(), .fromMilliseconds(300));
     x.term = (try x.reaper.waitTimeout(x.io(), budget)) orelse return error.ChildDidNotExit;
 }
 

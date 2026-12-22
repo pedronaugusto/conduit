@@ -52,7 +52,7 @@ const Pty = @import("pty.zig").Pty;
 const handles = @import("handles.zig");
 const tty = @import("conduit.tty");
 
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("deadline.zig").Deadline;
 const reactor = @import("reactor");
 
 /// The files to move bytes between, and the buffers to move them in.
@@ -101,7 +101,7 @@ pub const Resize = struct {
     wake: ?*reactor.Wake = null,
     /// How often the size is re-read when nothing has signaled `wake`.
     /// Less than a millisecond uses one, so an idle forwarder still yields.
-    interval: std.Io.Duration = aegis.units.Duration(.nanosecond, u64).literal("50ms").toIoDuration(),
+    interval: std.Io.Duration = .fromMilliseconds(50),
 };
 
 pub const RunError = error{

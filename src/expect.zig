@@ -55,7 +55,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const aegis = @import("aegis");
 const Pin = @import("pin.zig").Pin;
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("deadline.zig").Deadline;
 
 const Pty = @import("pty.zig").Pty;
 const handles = @import("handles.zig");

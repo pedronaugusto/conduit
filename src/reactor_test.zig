@@ -7,7 +7,7 @@ const std = @import("std");
 const reap = @import("testing/support.zig").reap;
 const reactor = @import("reactor");
 const conduit = @import("conduit.zig");
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("deadline.zig").Deadline;
 
 const is_windows = builtin.target.os.tag == .windows;
 const Child = conduit.Child;
@@ -112,7 +112,7 @@ fn killed(io: std.Io) !void {
     });
     defer child.deinit(io);
     const before = reactor.fallbacks();
-    _ = try child.killWait(io, .literal("100ms"));
+    _ = try child.killWait(io, .fromMilliseconds(100));
     try std.testing.expect(try child.tryWait(io) != null);
     try expectNative(before);
 }
@@ -194,7 +194,7 @@ fn timedOut(io: std.Io) !void {
     const before = reactor.fallbacks();
     var output = try child.output(std.testing.allocator, io, .{
         .timeout = Deadline.within(.fromMilliseconds(100)),
-        .grace = .literal("50ms"),
+        .grace = .fromMilliseconds(50),
     });
     defer output.deinit();
     try std.testing.expect(output.timedOut());
@@ -268,7 +268,7 @@ fn forced(io: std.Io) !void {
     const before = reactor.fallbacks();
     // Asked, not waited for: the grace is waited out on the Reaper's own task,
     // which parks on the runtime's one thread beside the task that waits here.
-    reaper.kill(io, .literal("100ms"));
+    reaper.kill(io, .fromMilliseconds(100));
     const term = (try reaper.waitTimeout(io, .none)) orelse return error.TestChildDidNotExit;
     try std.testing.expect(term == .signal or is_windows);
     try expectNative(before);

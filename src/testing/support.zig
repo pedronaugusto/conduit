@@ -4,7 +4,7 @@
 //! that imports `conduit`.
 
 const std = @import("std");
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("../deadline.zig").Deadline;
 const Child = @import("../child.zig").Child;
 
 /// Bounds one step a test promises returns promptly: a stop that must not
@@ -66,7 +66,7 @@ pub const Watchdog = struct {
 /// one writes. A child that cannot be ended outlives the run, so that fails the
 /// test (`std.log.err` does) rather than passing in silence.
 pub fn reap(child: *Child, io: std.Io) void {
-    _ = child.killWait(io, .fromRaw(0)) catch |err| std.log.err("the test's child could not be ended: {t}", .{err});
+    _ = child.killWait(io, .zero) catch |err| std.log.err("the test's child could not be ended: {t}", .{err});
 }
 
 /// Makes a child's standard-output pipe one no read can use: the pipe is taken

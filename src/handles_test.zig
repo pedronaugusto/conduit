@@ -1,6 +1,6 @@
 const std = @import("std");
 const reap = @import("testing/support.zig").reap;
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("deadline.zig").Deadline;
 const builtin = @import("builtin");
 const is_windows = builtin.target.os.tag == .windows;
 const held = @import("conduit.tty").held;

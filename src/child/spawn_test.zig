@@ -28,7 +28,7 @@ const c = std.c;
 
 const conduit = @import("../conduit.zig");
 const Child = conduit.Child;
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("../deadline.zig").Deadline;
 const Pty = conduit.Pty;
 const handles = @import("../handles.zig");
 const child_exit = @import("../exit.zig");
@@ -56,7 +56,6 @@ const child_posix = @import("posix.zig");
 const budget_ms = 5000;
 const budget: std.Io.Duration = .fromMilliseconds(budget_ms);
 const within_budget: std.Io.Timeout = .{ .duration = .{ .raw = budget, .clock = .awake } };
-const kill_budget: conduit.Duration = .fromRaw(budget_ms * std.time.ns_per_ms);
 
 /// The shell each system has, and the scripts these tests need from it.
 ///
@@ -413,7 +412,7 @@ test "output gives up on a child that will not end, and ends it" {
     });
     defer child.deinit(io);
 
-    var result = try child.output(gpa, io, .{ .timeout = Deadline.within(.fromMilliseconds(50)), .grace = .literal("50ms") });
+    var result = try child.output(gpa, io, .{ .timeout = Deadline.within(.fromMilliseconds(50)), .grace = .fromMilliseconds(50) });
     defer result.deinit();
 
     try testing.expect(result.timedOut());
@@ -522,7 +521,7 @@ test "killWait is legal while a Reaper is waiting, and the two share one reap" {
     // nothing survives, and then a wait -- while another task is already
     // inside one. Two waits on one child are one status and one error about a
     // child nobody can account for.
-    const term = try child.killWait(io, .fromRaw(0));
+    const term = try child.killWait(io, .zero);
     try testing.expect(!conduit.succeeded(term));
 
     // The same term, by both routes, and nothing left to reap: a second wait
@@ -611,11 +610,11 @@ test "Reaper.kill returns at once and ends a child that ignores the request, by 
     const grace_ms = 300;
     const counted = try FaultIo.init(gpa, io, .{});
     defer counted.deinit();
-    reaper.kill(counted.io(), .fromRaw(grace_ms * std.time.ns_per_ms));
+    reaper.kill(counted.io(), .fromMilliseconds(grace_ms));
     try testing.expectEqual(@as(u64, 1), counted.count(.groupConcurrent));
     // Asked, not waited for: exactly one task owns the grace.
     // A second request with a grace changes nothing.
-    reaper.kill(counted.io(), .fromRaw(grace_ms * std.time.ns_per_ms));
+    reaper.kill(counted.io(), .fromMilliseconds(grace_ms));
     try testing.expectEqual(@as(u64, 1), counted.count(.groupConcurrent));
 
     const term = (try reaper.waitTimeout(io, within_budget)) orelse return error.TestChildDidNotExit;
@@ -646,7 +645,7 @@ test "Reaper.kill is over the moment a child that honours the request ends" {
     try reaper.start(io);
     defer reaper.deinit(io);
 
-    reaper.kill(io, .literal("60s"));
+    reaper.kill(io, .fromSeconds(60));
     const term = (try reaper.waitTimeout(io, within_budget)) orelse return error.TestChildDidNotExit;
     // The request, not the force: the grace was never waited out.
     try testing.expectEqual(Child.Term{ .signal = .TERM }, term);
@@ -673,8 +672,8 @@ test "Reaper.kill with no grace is the force, now" {
     try reaper.start(io);
     defer reaper.deinit(io);
 
-    reaper.kill(io, .literal("60s"));
-    reaper.kill(io, .fromRaw(0));
+    reaper.kill(io, .fromSeconds(60));
+    reaper.kill(io, .zero);
     const term = (try reaper.waitTimeout(io, within_budget)) orelse return error.TestChildDidNotExit;
     try testing.expectEqual(Child.Term{ .signal = .KILL }, term);
     const deadline: Deadline = .in(io, budget);
@@ -698,7 +697,7 @@ test "killWait retires a forced group only after closing its late fork's pipe" {
         defer sink.deinit();
         try sink.start(child.stdoutFile().?);
         _ = try readPid(&sink);
-        try testing.expectEqual(Child.Term{ .signal = .KILL }, try child.killWait(io, .fromRaw(0)));
+        try testing.expectEqual(Child.Term{ .signal = .KILL }, try child.killWait(io, .zero));
         const deadline: Deadline = .in(io, budget);
         while (!sink.ended()) {
             if (deadline.remainingMs(io) == 0) return error.TestForcedGroupRetainedPipe;
@@ -749,7 +748,7 @@ test "end_tree: what a child leaves in its group ends with it, before the child 
     defer _ = c.kill(stubborn, .KILL);
 
     const grace_ms = 300;
-    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .fromRaw(grace_ms * std.time.ns_per_ms) });
+    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .fromMilliseconds(grace_ms) });
     try reaper.start(io);
     defer reaper.deinit(io);
 
@@ -795,7 +794,7 @@ test "end_tree: a child that ended before its Reaper started still takes what it
     }
     try testing.expect(alive(left));
 
-    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .literal("300ms") });
+    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .fromMilliseconds(300) });
     try reaper.start(io);
     defer reaper.deinit(io);
     const term = (try reaper.waitTimeout(io, within_budget)) orelse return error.TestChildDidNotExit;
@@ -859,7 +858,7 @@ test "end_tree: a child that leaves nothing is reaped without waiting on its gro
     defer child.deinit(io);
     errdefer reap(&child, io);
 
-    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .literal("60s") });
+    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .fromSeconds(60) });
     try reaper.start(io);
     defer reaper.deinit(io);
 
@@ -998,7 +997,7 @@ test "waitTimeout gives up without ending the child" {
     try testing.expectEqual(@as(?Child.Term, null), try child.waitTimeout(io, Deadline.within(.fromMilliseconds(50))));
     try testing.expectEqual(@as(?Child.Term, null), try child.tryWait(io));
 
-    _ = try child.killWait(io, .fromRaw(0));
+    _ = try child.killWait(io, .zero);
     // And once it has ended, the same call answers at once.
     try testing.expect((try child.waitTimeout(io, Deadline.within(.fromMilliseconds(0)))) != null);
 }
@@ -1028,7 +1027,7 @@ test "succeeded, exitCode and signalName say how a child ended" {
         .detach = true,
     });
     defer killed.deinit(io);
-    const killed_term = try killed.killWait(io, .fromRaw(0));
+    const killed_term = try killed.killWait(io, .zero);
     if (is_windows) {
         try testing.expectEqual(@as(?u32, 1), conduit.exitCode(killed_term));
         try testing.expectEqual(@as(?[]const u8, null), conduit.signalName(killed_term));
@@ -1063,7 +1062,7 @@ test "shellStatus says an end as a shell's $? does, and signalNumber names every
         .detach = true,
     });
     defer killed.deinit(io);
-    const killed_term = try killed.killWait(io, .fromRaw(0));
+    const killed_term = try killed.killWait(io, .zero);
     try testing.expectEqual(@as(u8, if (is_windows) 1 else 128 + 9), conduit.shellStatus(killed_term));
 }
 
@@ -1083,7 +1082,7 @@ test "processExists says whether a process has an id, until it is reaped" {
     defer child.deinit(io);
     const pid = child.processId().?;
     try testing.expectEqual(@as(?bool, true), try conduit.processExists(std.testing.io, pid));
-    _ = try child.killWait(io, .fromRaw(0));
+    _ = try child.killWait(io, .zero);
     // Reaped on POSIX: the id is given back, and a pid is taken again only
     // once the counter wraps. On Windows the reap closes the Child's handle,
     // and the id goes back whenever the system lets the ended process go,
@@ -1104,11 +1103,55 @@ test "killWait ends a child that would otherwise outlive the test, and says how"
     });
     defer child.deinit(io);
 
-    const term = try child.killWait(io, .literal("200ms"));
+    const term = try child.killWait(io, .fromMilliseconds(200));
     try expectKilled(term, .TERM);
     // Reaped once: `wait` answers from what `killWait` learned, and so cannot
     // block here.
     try testing.expectEqual(term, try child.wait(io));
+}
+
+test "a negative grace is none, and the longest does not overflow" {
+    const sleeper: Child.SpawnOptions = .{ .argv = &script.sleep_forever, .stdio = .ignore, .detach = true };
+    const longest: std.Io.Duration = .max;
+
+    // None: the kill nothing survives, and no request to end before it.
+    var hurried = try Child.spawn(gpa, io, sleeper);
+    defer hurried.deinit(io);
+    errdefer reap(&hurried, io);
+    try expectKilled(try hurried.killWait(io, .fromSeconds(-1)), .KILL);
+
+    var watched = try Child.spawn(gpa, io, sleeper);
+    defer watched.deinit(io);
+    defer reap(&watched, io);
+    var reaper: conduit.Reaper = .init(&watched, .{});
+    try reaper.start(io);
+    defer reaper.deinit(io);
+    reaper.kill(io, .fromSeconds(-1));
+    try expectKilled((try reaper.waitTimeout(io, within_budget)) orelse return error.TestChildDidNotExit, .KILL);
+
+    var late = try Child.spawn(gpa, io, .{ .argv = &script.sleep_forever, .stdio = .{ .pipes = .{ .stdin = false } } });
+    defer late.deinit(io);
+    errdefer reap(&late, io);
+    var ended = try late.output(gpa, io, .{ .timeout = Deadline.within(.fromMilliseconds(50)), .grace = .fromSeconds(-1), .drain = .fromSeconds(-1) });
+    defer ended.deinit();
+    try testing.expect(ended.timedOut());
+    try expectKilled(ended.term(), .KILL);
+
+    // The longest is a wait like any other, over as soon as what it waits for is.
+    var said = try Child.spawn(gpa, io, .{ .argv = &script.greeting, .stdio = .{ .pipes = .{ .stdin = false } } });
+    defer said.deinit(io);
+    errdefer reap(&said, io);
+    var result = try said.output(gpa, io, .{ .timeout = within_budget, .grace = longest, .drain = longest });
+    defer result.deinit();
+    try testing.expectEqual(Child.Term{ .exited = 3 }, result.term());
+
+    // Windows promises no answer to a request to end, so none is waited for
+    // there without a bound.
+    if (is_windows) return;
+    var obliging = try Child.spawn(gpa, io, sleeper);
+    defer obliging.deinit(io);
+    errdefer reap(&obliging, io);
+    try expectKilled(try obliging.killWait(io, longest), .TERM);
 }
 
 test "killWait reaches what the child started, not only the child" {
@@ -1141,7 +1184,7 @@ test "killWait reaches what the child started, not only the child" {
     try std.Io.sleep(io, .fromMilliseconds(200), .awake);
     try testing.expect(!sink.ended());
 
-    _ = try child.killWait(io, .fromRaw(0));
+    _ = try child.killWait(io, .zero);
 
     // The shell is gone. If what it started were still running it would still
     // be holding the pipe, and this would wait out the whole budget.
@@ -1193,7 +1236,7 @@ test "killWait reaches a grandchild that put itself in a process group of its ow
     // prove.
     if (getpgid(grandchild) == child.state.pgid.?) return error.SkipZigTest;
 
-    _ = try child.killWait(io, .fromRaw(0));
+    _ = try child.killWait(io, .zero);
 
     const deadline: Deadline = .in(io, budget);
     while (deadline.remainingMs(io) > 0) {
@@ -1321,7 +1364,7 @@ test "a grandchild started at once, out of reach of the signal, still ends with 
         if (on_pty and getpgid(grandchild) == child.state.pgid.?) return error.SkipZigTest;
 
         const before = tree.walks.load(.monotonic);
-        _ = try child.killWait(io, .fromRaw(0));
+        _ = try child.killWait(io, .zero);
 
         const deadline: Deadline = .in(io, budget);
         while (alive(grandchild)) {
@@ -1534,8 +1577,7 @@ test "a Ctrl-Break this process has no console to send is refused, and killWait 
     try testing.expectEqual(Child.Term{ .exited = 3 }, try waitWithin(&ended));
 
     // Refused, so the grace is not waited out: 1 is the `.kill`'s status.
-    const grace: conduit.Duration = .literal("1h");
-    try testing.expectEqual(Child.Term{ .exited = 1 }, try child.killWait(io, grace));
+    try testing.expectEqual(Child.Term{ .exited = 1 }, try child.killWait(io, .fromSeconds(60 * 60)));
     try testing.expect(child.state.end_descendants);
 }
 
@@ -1682,7 +1724,7 @@ test "a recorded cgroup opens only at its original directory identity and remove
     try testing.expectEqual(cgroup.Populated.others, recorded.populated());
     try testing.expect(!recorded.remove());
 
-    _ = try child.killWait(io, .fromRaw(0));
+    _ = try child.killWait(io, .zero);
     try testing.expect(recorded.remove());
     try testing.expect(cgroup.Cgroup.openRecorded(std.testing.io, path, identity) == null);
 }
@@ -1699,7 +1741,7 @@ test "a recorded cgroup whose name now holds another is not removed through it" 
 
     // The recorded cgroup empties and goes, and a new empty one takes its
     // name: only the inode check stands between the handle and removing it.
-    _ = try child.killWait(io, .fromRaw(0));
+    _ = try child.killWait(io, .zero);
     try testing.expectEqual(@as(c_int, 0), c.rmdir(path));
     try testing.expectEqual(@as(c_int, 0), c.mkdir(path, 0o755));
     defer _ = c.rmdir(path);
@@ -1716,7 +1758,7 @@ test "a recorded cgroup waits on population changes" {
     var recorded = cgroup.Cgroup.openRecorded(std.testing.io, child.state.cgroup.path(&where).?, child.state.cgroup.id().?).?;
     defer recorded.close();
     try testing.expect(!try recorded.waitEmpty(io, Deadline.within(.fromMilliseconds(20))));
-    _ = try child.killWait(io, .fromRaw(0));
+    _ = try child.killWait(io, .zero);
     try testing.expect(try recorded.waitEmpty(io, .none));
 }
 
@@ -1791,7 +1833,7 @@ test "a grandchild that double-forks and setsid()s away is still ended with the 
         try testing.expect(cgroupExists(path));
 
         const walks_before = tree.walks.load(.monotonic);
-        const term = try child.killWait(io, .fromRaw(grace_ms * std.time.ns_per_ms));
+        const term = try child.killWait(io, .fromMilliseconds(grace_ms));
         try expectKilled(term, if (grace_ms == 0) .KILL else .TERM);
         try expectGone(orphan);
         // The cgroup did it: no walk was asked.
@@ -1825,7 +1867,7 @@ test "end_tree: what a child left in its cgroup ends with it, orphaned and in a 
         _ = c.kill(orphan, .KILL);
     };
 
-    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .literal("2s") });
+    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .fromSeconds(2) });
     try reaper.start(io);
     defer reaper.deinit(io);
     child.closeStdin(io);
@@ -1854,14 +1896,14 @@ test "a kill that forces ends a cgroup tree's grace at once, not at its own dead
         _ = c.kill(orphan, .KILL);
     };
 
-    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .literal("60s") });
+    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .fromSeconds(60) });
     try reaper.start(io);
     defer reaper.deinit(io);
     const started: std.Io.Clock.Timestamp = .now(io, .awake);
     child.closeStdin(io);
     // The child has ended and its grace is running, waiting on the cgroup.
     try std.Io.sleep(io, .fromMilliseconds(300), .awake);
-    reaper.kill(io, .fromRaw(0));
+    reaper.kill(io, .zero);
     const term = (try reaper.waitTimeout(io, within_budget)) orelse return error.TestChildDidNotExit;
     try testing.expectEqual(Child.Term{ .exited = 3 }, term);
     try expectGone(orphan);
@@ -2095,7 +2137,7 @@ test "an orphan that forked twice and called setsid is adopted, reaped at condui
     try testing.expectEqual(Child.Term{ .exited = 3 }, (try keeper.waitTimeout(io, within_budget)) orelse
         return error.TestChildDidNotExit);
     try testing.expect(alive(kept));
-    try orphans.killAll(io, .literal("2s"));
+    try orphans.killAll(io, .fromSeconds(2));
     try expectGone(kept);
     try testing.expectEqual(@as(usize, 0), try orphans.count(io));
 
@@ -2134,7 +2176,7 @@ test "an idle Orphans wakes for nothing: no look runs over a quiet second" {
     try std.Io.sleep(io, .fromMilliseconds(1000), .awake);
     try testing.expectEqual(before, Orphans.looks.load(.monotonic));
 
-    try orphans.killAll(io, .fromRaw(0));
+    try orphans.killAll(io, .zero);
     try expectGone(orphan);
 }
 
@@ -2189,10 +2231,10 @@ test "an adoption sets the owner's event through the Io of the call whose look f
     try testing.expect(!adopted.current().eql(generation));
     try testing.expect(orphans.adoptionCount() > seen);
 
-    try orphans.killAll(io, .fromRaw(0));
+    try orphans.killAll(io, .zero);
     try expectGone(first);
     try expectGone(second);
-    _ = try keeper.killWait(io, .fromRaw(0));
+    _ = try keeper.killWait(io, .zero);
 }
 
 test "a Child's status is never taken by the reaping of orphans, however the two race" {
@@ -2232,7 +2274,7 @@ test "a Child's status is never taken by the reaping of orphans, however the two
     try group.await(io);
     try testing.expectEqual(@as(u32, 0), failures.load(.acquire));
 
-    try orphans.killAll(io, .fromRaw(0));
+    try orphans.killAll(io, .zero);
     try testing.expectEqual(@as(usize, 0), try orphans.count(io));
 }
 
@@ -2627,7 +2669,7 @@ test "killWait with no grace goes straight to the signal nothing survives" {
     });
     defer child.deinit(io);
 
-    try testing.expectEqual(Child.Term{ .signal = .KILL }, try child.killWait(io, .fromRaw(0)));
+    try testing.expectEqual(Child.Term{ .signal = .KILL }, try child.killWait(io, .zero));
 }
 
 //======================================================================
@@ -2670,7 +2712,7 @@ test "what a child writes to its terminal reaches the master" {
     try sink.expect("on the terminal");
     log.debug("master: the child said what it was asked to", .{});
 
-    _ = try child.killWait(io, kill_budget);
+    _ = try child.killWait(io, budget);
     log.debug("master: reaped", .{});
 }
 
@@ -2716,7 +2758,7 @@ test "a cursor shape the child wrote reaches the master where passthrough was gr
     // Byte for byte, as the child wrote it: `DECSCUSR` with parameter 5.
     try sink.expect("\x1b[5 q");
 
-    _ = try child.killWait(io, kill_budget);
+    _ = try child.killWait(io, budget);
 }
 
 test "a child on a pty sees a terminal" {
@@ -2821,7 +2863,7 @@ test "the same Ctrl-C does not reach a child that has no controlling terminal" {
     // just a byte. The child is still there; `killWait` is what ends it.
     try std.Io.sleep(io, .fromMilliseconds(50), .awake);
     try testing.expectEqual(@as(?Child.Term, null), try child.tryWait(io));
-    try testing.expectEqual(Child.Term{ .signal = .TERM }, try child.killWait(io, .literal("500ms")));
+    try testing.expectEqual(Child.Term{ .signal = .TERM }, try child.killWait(io, .fromMilliseconds(500)));
 }
 
 test "a detached pty child is the terminal's foreground process group, and an attached one is not" {
@@ -3676,7 +3718,7 @@ test "spawnShell starts the user's shell on a pair" {
     try sink.expect("hi");
     log.debug("shell: the shell said what it was asked to", .{});
 
-    _ = try shell.child().killWait(io, kill_budget);
+    _ = try shell.child().killWait(io, budget);
     log.debug("shell: reaped", .{});
 }
 
@@ -4816,7 +4858,7 @@ test "a detached child on a pty takes posix_spawn where the platform can give it
     try testing.expectEqual(child.state.spawned.pid(), try conduit.foregroundGroup(std.testing.io, pty.readHandle().?));
 
     // Ended, and what it started with it.
-    _ = try child.killWait(io, .fromRaw(0));
+    _ = try child.killWait(io, .zero);
     try expectGone(grandchild);
 }
 
@@ -5040,7 +5082,7 @@ test "Orphans list copies the held identity for a record kept after reaping" {
         orphans.stop(io) catch unreachable;
         orphans.deinit();
     }
-    defer orphans.killAll(io, .fromRaw(0)) catch |err| std.log.err("the test's orphans could not be ended: {t}", .{err});
+    defer orphans.killAll(io, .zero) catch |err| std.log.err("the test's orphans could not be ended: {t}", .{err});
     var keeper = try Child.spawn(gpa, io, .{
         .argv = &.{ "/bin/sh", "-c", leaves_an_orphan ++ "; read x" },
         .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
@@ -5058,7 +5100,7 @@ test "Orphans list copies the held identity for a record kept after reaping" {
     try testing.expectEqual((try conduit.startTime(std.testing.io, kept)).?, saved.start);
     try testing.expectEqual(getpgid(kept), saved.group);
     try testing.expectEqual(getsid(kept), saved.session);
-    try orphans.killAll(io, .fromRaw(0));
+    try orphans.killAll(io, .zero);
     try testing.expectEqual(@as(usize, 0), (try orphans.list(io, &records)).len);
     try testing.expect((try conduit.captureStarted(std.testing.io, saved.pid, saved.start)) == null);
 }

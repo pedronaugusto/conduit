@@ -66,7 +66,7 @@ fn everyEntry(io: Io) !void {
     var reaper: Reaper = .init(&reaped, .{});
     try testing.expectError(error.Unsupported, reaper.enableSubreaper(gpa, io));
     try reaper.start(io);
-    reaper.kill(io, .fromRaw(0));
+    reaper.kill(io, .zero);
     _ = try reaper.wait(io);
     try reaper.stop(io);
 

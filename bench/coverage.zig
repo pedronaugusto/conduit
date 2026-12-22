@@ -10,7 +10,7 @@ const single = @import("rows.zig").single;
 const c = std.c;
 
 /// How long one wait for the child may take before the run is wrong.
-const budget: std.Io.Timeout = conduit.Deadline.within(.fromSeconds(5));
+const budget: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
 pub const batched = .{
     .{ .name = "exchange", .unit = "exchange", .run = exchange },
@@ -106,7 +106,7 @@ fn inputWriter(x: *Context, units: u64) !void {
             .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
         });
         defer child.deinit(io);
-        errdefer _ = child.killWait(io, .fromRaw(0)) catch {};
+        errdefer _ = child.killWait(io, .zero) catch {};
         var writer = try child.inputWriter(x.gpa(), io, .{ .max_backlog = .fromRaw(x.input.len) });
         defer writer.deinit(io);
         var at: usize = 0;
@@ -289,7 +289,7 @@ fn proxyTeardown(x: *Context) !void {
     if (p.output_open) _ = c.close(p.output[1]);
     if (p.reader) |reader| reader.join();
     if (p.child) |*child| {
-        if (!p.reaped) _ = child.killWait(io, .fromRaw(0)) catch {};
+        if (!p.reaped) _ = child.killWait(io, .zero) catch {};
         child.deinit(io);
     }
     p.pty.close(io);
@@ -314,7 +314,7 @@ fn shellSpawn(x: *Context, units: u64) !void {
         var shell = try conduit.spawnShell(x.gpa(), io, .{ .program = x.sh, .args = &.{ "-c", "echo ready" } });
         defer shell.deinit(io);
         const child = shell.child();
-        errdefer _ = child.killWait(io, .fromRaw(0)) catch {};
+        errdefer _ = child.killWait(io, .zero) catch {};
         var said: [shell_says.len]u8 = undefined;
         var got: usize = 0;
         const master = shell.pty().readFile();
@@ -573,7 +573,7 @@ pub fn waitTreeAvailable(x: *Context) !bool {
     try x.spawn(.{ .argv = &.{x.true_}, .stdio = .ignore });
     defer x.release();
     if (!conduit.succeeded(try x.wait())) return error.ChildFailed;
-    _ = x.child.waitTree(x.io(), conduit.Deadline.within(.fromSeconds(1))) catch |err| switch (err) {
+    _ = x.child.waitTree(x.io(), .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch |err| switch (err) {
         error.Unsupported => return false,
         else => return err,
     };
@@ -590,5 +590,5 @@ fn waitTreeSetup(x: *Context) !void {
 
 fn waitTree(x: *Context, units: u64) !void {
     try single(units);
-    if (!try x.child.waitTree(x.io(), conduit.Deadline.within(.fromSeconds(1)))) return error.TreeRemained;
+    if (!try x.child.waitTree(x.io(), .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } })) return error.TreeRemained;
 }

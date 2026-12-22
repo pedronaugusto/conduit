@@ -53,9 +53,9 @@ const cgroups = @import("cgroup.zig");
 const child_exit = @import("exit.zig");
 const reactor = @import("reactor");
 const orphans = @import("orphans.zig").Orphans;
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("deadline.zig").Deadline;
 const OwnedFile = @import("conduit.tty").OwnedFile;
-const Duration = @import("conduit.tty").Duration;
+const span = @import("deadline.zig").span;
 const input_writer = @import("input_writer.zig");
 const completion = @import("child/windows/completion.zig");
 const contract = @import("child/contract.zig");
@@ -323,7 +323,7 @@ pub const Child = struct {
     pub fn finish(child: *Child, io: std.Io) FinishError!void {
         const state = child.state;
         if (state.descendants == .contain and !state.scope_complete) {
-            _ = try child.killWait(io, .fromRaw(0));
+            _ = try child.killWait(io, .zero);
         }
     }
 
@@ -1162,7 +1162,7 @@ pub const Child = struct {
     ///
     /// `.terminate` first, so a program that cleans up gets to; then `.kill` once
     /// the grace has passed, which nothing survives; then a wait, which therefore
-    /// terminates. A zero grace goes straight to `.kill`.
+    /// terminates. A grace of zero or less goes straight to `.kill`.
     ///
     /// A `.terminate` that `kill` reports as refused is not an error here: the
     /// `.kill` follows at once, a request nobody was sent having no grace to use.
@@ -1189,12 +1189,13 @@ pub const Child = struct {
     ///
     /// `error.OutOfMemory` is `kill`'s: the walk could not hold the child's
     /// tree. The child itself was killed and has been reaped when it returns.
-    pub fn killWait(child: *Child, io: std.Io, grace: Duration) KillWaitError!Term {
+    pub fn killWait(child: *Child, io: std.Io, grace: std.Io.Duration) KillWaitError!Term {
         // A child that has already ended is reaped rather than signalled.
         if (try child.tryWait(io)) |term| return term;
 
-        if (!grace.eql(.fromRaw(0)) and child.askToEnd(io)) {
-            if (try child.waitWithin(io, .after(io, grace))) |term| return term;
+        const bounded = span(grace);
+        if (!bounded.eql(.fromRaw(0)) and child.askToEnd(io)) {
+            if (try child.waitWithin(io, .after(io, bounded))) |term| return term;
         }
 
         // A walk too large to hold still killed the child itself, so it is
@@ -1684,7 +1685,7 @@ pub const Child = struct {
         }
         const ended = try child.collectInto(io, sinks, .{
             .max_bytes = options.max_bytes,
-            .grace = .fromRaw(0),
+            .grace = .zero,
             .drain = options.drain,
         }, until);
         // The child has ended. What still holds its input is not the child,
@@ -1737,7 +1738,7 @@ pub const Child = struct {
         } else if (state.cgroup.active()) _ = state.cgroup.kill();
         // The run's own error is the one returned, and `deinit` returns none:
         // a child that cannot be killed or reaped here goes to the program's log.
-        _ = child.killWait(io, .fromRaw(0)) catch |err|
+        _ = child.killWait(io, .zero) catch |err|
             log.warn("an abandoned run's child could not be ended and reaped ({t}): it may still run", .{err});
     }
 
@@ -1887,7 +1888,7 @@ pub const Child = struct {
     /// When reading stops after the child has ended: `drain` from now, or
     /// `until`, whichever comes first.
     fn drainDeadline(io: std.Io, options: OutputOptions, until: ?Deadline) Deadline {
-        return earlier(Deadline.after(io, options.drain), until).?;
+        return earlier(Deadline.after(io, span(options.drain)), until).?;
     }
 
     fn earlier(a: ?Deadline, b: ?Deadline) ?Deadline {
@@ -1968,7 +1969,7 @@ pub const Child = struct {
                 return;
             }
             if (!broken) run.timed_out = true;
-            const grace = run.options.grace;
+            const grace = span(run.options.grace);
             if (!broken and run.stage == .running and !grace.eql(.fromRaw(0)) and run.child.askToEnd(io)) {
                 run.stage = .asked;
                 run.due = Deadline.after(io, grace);
@@ -2848,7 +2849,7 @@ pub const Child = struct {
         var collecting: Collecting = undefined;
         collecting.init(testing.allocator);
         defer collecting.deinit();
-        const ended = try child.collectInto(io, collecting.sinks(), .{ .drain = .literal("20ms") }, null);
+        const ended = try child.collectInto(io, collecting.sinks(), .{ .drain = .fromMilliseconds(20) }, null);
         const took = start.durationTo(std.Io.Clock.awake.now(io));
         // Said whole on a failure: a drain that ended early, with the writer
         // gone, is the writer's doing, not the drain's (seen once on Windows

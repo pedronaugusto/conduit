@@ -103,8 +103,8 @@ const Allocator = std.mem.Allocator;
 const tree = @import("tree.zig");
 const log = std.log.scoped(.conduit);
 const reactor = @import("reactor");
-const Deadline = @import("conduit.tty").Deadline;
-const Duration = @import("conduit.tty").Duration;
+const Deadline = @import("deadline.zig").Deadline;
+const span = @import("deadline.zig").span;
 const linux = std.os.linux;
 const adoption_record = @import("orphans/adoption_record.zig");
 
@@ -252,8 +252,8 @@ pub const Orphans = struct {
     /// look finds none left.
     ///
     /// Each adopted process and what it started are asked with `SIGTERM`, deepest
-    /// first, given `grace`, and then sent `SIGKILL`; a grace of zero is
-    /// `SIGKILL` at once. An adopted process's own children are reached by the
+    /// first, given `grace`, and then sent `SIGKILL`; a grace of zero or
+    /// less is `SIGKILL` at once. An adopted process's own children are reached by the
     /// walk `Child.kill` uses, and whatever that misses is adopted when its parent
     /// ends and ended in its turn. Every signal to an adopted process goes
     /// through its pidfd.
@@ -265,10 +265,11 @@ pub const Orphans = struct {
     /// process to end, at most until the next look: nothing announces an
     /// adoption, so the looks are what find the processes adopted since. It
     /// is a cancelation point.
-    pub fn killAll(orphans: *Orphans, io: std.Io, grace: Duration) KillError!void {
+    pub fn killAll(orphans: *Orphans, io: std.Io, grace: std.Io.Duration) KillError!void {
         orphans.pin.check(orphans);
         if (!supported or !orphans.running) return;
-        const deadline: Deadline = .after(io, grace);
+        const bounded = span(grace);
+        const deadline: Deadline = .after(io, bounded);
         var interval_ms: u32 = 1;
         // A `children` file read while a child is being reaped elsewhere may pass
         // over another child, so "nothing left" is believed after two looks.
@@ -285,7 +286,7 @@ pub const Orphans = struct {
                     try orphans.look(io);
                 }
                 orphans.reapEnded(orphans.sys.?);
-                const insisting = grace.eql(.fromRaw(0)) or deadline.remainingMs(io) == 0;
+                const insisting = bounded.eql(.fromRaw(0)) or deadline.remainingMs(io) == 0;
                 for (orphans.adopted.items) |*held| {
                     held.ask(orphans.sys.?, if (insisting) .kill else .terminate);
                     if (watched == ending.len) continue;

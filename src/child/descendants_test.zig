@@ -11,7 +11,7 @@ const tree = @import("../tree.zig");
 const cgroups = @import("../cgroup.zig");
 const io = std.testing.io;
 const gpa = std.testing.allocator;
-const Deadline = @import("conduit.tty").Deadline;
+const Deadline = @import("../deadline.zig").Deadline;
 const Reaper = @import("../reaper.zig").Reaper;
 const lineage = @import("../lineage.zig");
 const test_options = @import("conduit_test_options");
@@ -194,14 +194,14 @@ test "timeout kill killWait and output errors end a daemon in either policy" {
             var fixture = try Fixture.start(policy, "--escape");
             defer fixture.deinit();
             if (comptime std.mem.eql(u8, operation, "timeout")) {
-                var output = try fixture.child.output(gpa, io, .{ .timeout = Deadline.within(.fromMilliseconds(50)), .grace = .literal("50ms") });
+                var output = try fixture.child.output(gpa, io, .{ .timeout = Deadline.within(.fromMilliseconds(50)), .grace = .fromMilliseconds(50) });
                 defer output.deinit();
                 try std.testing.expect(output.timedOut());
             } else if (comptime std.mem.eql(u8, operation, "kill")) {
                 try fixture.child.kill(io, .kill);
                 _ = (try fixture.child.waitTimeout(io, within_budget)) orelse return error.TestChildDidNotExit;
             } else if (comptime std.mem.eql(u8, operation, "killWait")) {
-                _ = try fixture.child.killWait(io, .literal("50ms"));
+                _ = try fixture.child.killWait(io, .fromMilliseconds(50));
             } else {
                 @import("../testing/support.zig").unreadableStdout(&fixture.child, io);
                 defer @import("../testing/support.zig").dropUnreadableStdout(&fixture.child);
@@ -230,7 +230,7 @@ test "a walk too large to hold still kills and reaps the child itself" {
     {
         var fixture = try Fixture.start(.survive, "--escape");
         defer fixture.deinit();
-        try std.testing.expectError(error.OutOfMemory, fixture.child.killWait(io, .fromRaw(0)));
+        try std.testing.expectError(error.OutOfMemory, fixture.child.killWait(io, .zero));
         try std.testing.expectEqual(Child.Term{ .signal = .KILL }, (try fixture.child.tryWait(io)).?);
     }
 }
@@ -359,7 +359,7 @@ test "a Reaper subreaper reaps an adopted exit while its root stays idle" {
     var holding = true;
     defer {
         if (holding) held.release(io);
-        reaper.kill(io, .fromRaw(0));
+        reaper.kill(io, .zero);
         reap(&fixture.child, io);
         reaper.stop(io) catch unreachable;
         reaper.deinit(io);
