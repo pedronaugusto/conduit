@@ -75,10 +75,43 @@ system, and the rest of its reasoning: [docs/design.md](docs/design.md).
 ## API
 
 Every wait with a bound takes a `std.Io.Timeout`, and `.none` waits as long as
-it takes; `conduit.Deadline.within(span)` is a timeout of `span` on the awake
-clock, the one conduit's own waits count on. A grace, a drain or an interval
-is a `std.Io.Duration`. Each function that allocates takes the allocator as
+it takes; `.{ .duration = .{ .raw = span, .clock = .awake } }` is a timeout of
+`span` on the clock conduit's own waits count on. A grace, a drain or an
+interval is a `std.Io.Duration`, and a negative one is none. Each function that allocates takes the allocator as
 `gpa`, and a value that keeps it frees with it in `deinit`.
+
+### `run`: a program, to its end
+
+```zig
+var result = try conduit.run(gpa, io, .{
+    .argv = argv,
+    .input = "first\nsecond\n",
+    .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+});
+defer result.deinit();
+```
+
+`conduit.run(gpa, io, options)` starts a program on pipes, writes its input
+while it reads its output, waits for its end and returns a `Child.Output`.
+That `Output` is always whole: more than `max_bytes` on either stream ends the
+program and is `error.StreamTooLong`, and a program still running at the
+timeout is killed and is `error.Timeout`. On any error, a cancel included, the
+program has been killed and reaped and there is nothing to free. A status
+other than zero is not an error; `conduit.succeeded(result.term())` says.
+
+| option | default | |
+|---|---|---|
+| `argv` | | The program and its arguments, found as `Child.spawn` finds it. |
+| `cwd`, `environ` | `null` | This process's own. |
+| `input` | empty | Written to standard input, which then closes. With none, standard input is the null device, so the program never waits on your terminal, and no second task is needed. |
+| `max_bytes` | 10 MiB | The most either stream may hold, an `aegis.units.Bytes(usize)`. |
+| `timeout` | `.none` | One bound over all of it, the start included. |
+| `drain` | 1 s | How long to read on after the program's end, when something it started holds a stream. |
+| `descendants` | `.survive` | As `SpawnOptions.descendants`, below. |
+
+For the first part of a long answer, or what a program said before its time
+was up, use `Child.spawn` and `child.output`, which keep what fitted and say
+what was cut.
 
 ### `Pty` — a pseudo-terminal pair
 
@@ -112,19 +145,19 @@ to read while a wait or Reaper runs.
 | `child.terminalMaster()` | The master, for a child spawned on a pair. Borrowed from the `Pty`. |
 | `child.stdinWriter(io, buf)`, `child.stdoutReader(io, buf)` | The same, as `std.Io` reader and writer interfaces. |
 | `child.expect(buf)` | An `Expect` over both directions, or `null` if this process holds only one. |
-| `child.output(gpa, io, options)` | Run to the end and collect it: a cap (`max_bytes`, an `aegis.units.Bytes(usize)`), a timeout, a bounded drain, both streams and the child's end waited on together from the calling task, on any `std.Io`. |
+| `child.output(gpa, io, options)` | Run to the end and collect it: a cap (`max_bytes`, an `aegis.units.Bytes(usize)`), a timeout, a bounded drain, both streams and the child's end waited on together from the calling task, on any `std.Io`. A child with no output to read, neither stream a pipe this `Child` holds and no terminal, is `error.NoOutputPipe` and runs on. |
 | `child.exchange(gpa, io, input, options)` | `output` with `input` written alongside and then closed, under one deadline over the input, the run, the reap and the drain. `input` is borrowed and never copied; input the child does not read is not an error; the allocator need not be thread-safe. |
 | `child.exchangeInto(io, input, sinks, options)` | `exchange` with the streams written into the caller's two `*std.Io.Writer`s (`Sinks`), each read straight into its writer's buffer, and how the run ended (`Ended`) returned; `exchange` is this into growing writers. A writer over storage wiped when let go keeps a secret the child prints out of any other memory. Each writer takes at most `max_bytes` and is flushed at the end; one that fails is not written again, its stream is still read to the end, and `error.WriteFailed` follows the run. |
 | `child.wait(io)` | Blocks on the child's exit handle, then reaps when signalling has let go of its identity. |
 | `child.result()` | The synchronized result without reaping: `null` before publication, the term afterwards, or `ReapedElsewhere` if the status was taken outside conduit. |
 | `child.tryWait(io)` | Never blocks. `null` while the child runs. |
 | `child.finish(io)` | Ends an unfinished contained scope and confirms it ended, reporting what the cleanup met. The child stays valid either way, so a failed call can be made again, and `deinit` is still owed. |
-| `child.containment(buffer)` | Copies the detached group, private supervisor identity (Linux, 64-bit FreeBSD) and optional cgroup path, inode and boot id. The path borrows your buffer; the record owns no handles and survives retirement and deinit. |
+| `child.record(buffer)` | The child written down as a `Record`, for a later run of the program to end it by. `buffer` is a `[conduit.Record.path_max]u8` that holds the cgroup's path and outlives the record. |
 | `child.holdReap()` | The right to reap the child, taken and held — `null` if another task has it — for a caller that waits for the end its own way and reaps afterwards, as `Reaper` does. `HeldReap.wait(io)` reaps; `release()` gives it back. |
-| `child.waitTimeout(io, ms)` | Reaps it if it ends in time; `null` if it does not, and it is still running. Waits on a handle the system makes ready the moment the child ends — a `pidfd`, a kqueue registration — and asks again on a growing interval where there is neither. |
+| `child.waitTimeout(io, timeout)` | Reaps it if it ends in time; `null` if it does not, and it is still running. Waits on a handle the system makes ready the moment the child ends — a `pidfd`, a kqueue registration — and asks again on a growing interval where there is neither. |
 | `child.kill(io, signal)` | `.interrupt`, `.terminate` or `.kill`, aimed at what the child started and not only at the child: on POSIX the process group of a detached child and a walk of its descendants; on Windows a Ctrl-Break to a detached child's group for `.terminate`, and for `.kill` — or `.terminate` with no group — the job object. A Ctrl-Break needs a console the child shares with this process: where there is none, `.terminate` is `error.Unsupported`, and `killWait` sends the `.kill` at once. On Windows `.interrupt` is `error.Unsupported`, detached or not: a Ctrl-C sent to a process group is received by nobody in it, and one sent to no group goes to everything on this process's console. On POSIX any other signal goes the same way: `.hangup`, `.quit`, `.user1`, `.user2`, `.stop`, `.@"continue"`, `.window_change`, or `.{ .posix = .ALRM }` for one by number. Only the first three end the tree with the child; the rest leave it to `descendants`. Windows refuses each of the others with `error.Unsupported`, as POSIX does a number it does not define. `Child.Signal.valid` says whether this system has a signal, at compile time for one known there. |
 | `child.killWait(io, grace)` | `.terminate`, the grace, `.kill`, a reap. |
-| `child.waitTree(io, ms)` | Waits for the container the child was put in to hold no process at all, which is the question `wait` does not answer — a child that exits having started something is a tree that is still running. Windows: the job object. Linux: the child's own cgroup, woken by `cgroup.events` rather than asking again; a child given none is `error.Unsupported`. A compile error on the other POSIX systems, which have nothing to ask. |
+| `child.waitTree(io, timeout)` | Waits for the container the child was put in to hold no process at all, which is the question `wait` does not answer — a child that exits having started something is a tree that is still running. Windows: the job object. Linux: the child's own cgroup, woken by `cgroup.events` rather than asking again; a child given none is `error.Unsupported`. A compile error on the other POSIX systems, which have nothing to ask. |
 | `child.deinit(io)` | Closes owned resources and leaves the child undefined. A contained scope `finish` has not confirmed is killed and reaped first, with nothing reported. Supplied streams stay open. |
 
 `Child.Output` owns the collected bytes until `deinit()`. `stdout()`
@@ -133,21 +166,6 @@ for the caller to free with the allocator that collected them. `term()`, `timedO
 `stdoutTruncated()` and `stderrTruncated()` copy the result facts. `deinit`
 frees what was not taken and leaves the value undefined. `Output.init(gpa, parts)`
 makes one from bytes the caller allocated.
-
-`conduit.Cgroup` is the cgroup a Linux child holds. Both cgroup handle types
-keep their descriptors in private fields and allocate nothing. `cgroup.id()` gives its
-directory identity. `Cgroup.openRecorded(io, path, id)` returns a separate
-`Cgroup.Recorded` handle only when the saved inode matches. It holds both the
-cgroup and its parent by descriptor, and copies only the final name into a
-fixed buffer; it allocates nothing. `recorded.remove()` checks the name's
-inode through that parent and removes an empty cgroup with `unlinkat`;
-`recorded.close()` tries removal and closes both descriptors. A replacement
-between the inode check and `unlinkat` can still change the final entry.
-The caller must also compare the boot id saved with the inode:
-`conduit.bootIdentity(io)` is this boot's, read whole and checked, and
-`conduit.parseBootIdentity(bytes)` checks one read back from a record; a record
-whose boot is not exactly a UUID proves no boot. On systems without cgroups,
-`openRecorded` returns `null`, and `bootIdentity` is `null` everywhere but Linux.
 
 `conduit.succeeded(term)`, `exitCode(term)`, `signalName(term)` and
 `signalNumber(term)` say what a `Term` holds without matching on it;
@@ -225,13 +243,11 @@ subreaping and signalfd, but no cgroup delegation or PID namespace. Deliberately
 killing the supervisor from outside the library can defeat its adoption scope;
 a writable cgroup remains the kernel containment reach in that case.
 
-`containment` copies the supervisor's pid, start time and boot in `supervisor`,
-beside the root's group and optional cgroup facts. Save that complete record.
-`killRecorded` with its `supervisor` field verifies this identity through a
-pidfd and asks it to empty its scope. It never kills the adoption owner before
-the tree is reaped, and reports `UnableToEnd` if that completion cannot be
-established. A missing recorded supervisor does not authorize a root-group
-sweep; a separately verified cgroup can still be ended and removed.
+A child's `Record` names its supervisor by pid and start time. `Record.end`
+holds that process by a pidfd, or on FreeBSD by its start checked again before
+the signal, asks it to end its scope, and waits until it has gone, which it
+does only once the scope is empty. It is never killed while something of the
+scope remains: one that does not finish in time is `error.UnableToEnd`.
 
 On macOS, a contained spawn holds the root before exec until its lineage
 observer is running. One task owns a kqueue with `NOTE_FORK`, `NOTE_EXEC`
@@ -251,16 +267,12 @@ No names or scans of init's children are used to guess the lost edge.
 The native test measures immediate double-forks and repeats them with a
 controlled observer delay; successful runs do not prove the race absent.
 
-Linux subreaping is explicit: call `reaper.enableSubreaper(gpa, io)` before spawning
-into the Child address passed to `Reaper.init`, then call `start`. It needs
-Linux 5.4 or later and readable procfs. One Reaper owns the process setting;
-a second owner, including `Orphans.start`, is refused with `AlreadyStarted`.
-Cgroups remain the first reach where writable. With containment, Reaper ends
-and reaps all adopted orphans before publishing its completion. While waiting,
-an independent task collects and reaps exited adoptees every 5 ms, including
-while another task owns the root wait; scheduling and procfs access can extend
-that interval. Adoption lookup failure makes
-Reaper fail with `Unexpected` rather than report complete containment.
+Linux subreaping of the whole process is explicit, and `Orphans` alone does it:
+`orphans.start(io)` makes this process the parent of every orphan below it
+until `orphans.stop(io)`. It needs Linux 5.4 or later and readable procfs. One
+`Orphans` owns the process setting; a second `start` is refused with
+`AlreadyStarted`. A `Reaper` changes nothing of the process and waits for its
+one child. For the orphans of one child, use `.descendants = .contain`.
 
 The scope is process-wide, not per child: Linux records no former parent
 for an adopted orphan. Every orphan below this process belongs to this one
@@ -268,24 +280,16 @@ owner, including orphans from other direct children. Existing direct children
 and new conduit children retain their independent waits. Every new direct
 child must use conduit while the scope runs; an outside spawn or a
 `SIGCHLD` handler using `waitpid(-1)` breaks that ownership. End and reap
-all direct children before the owner's `stop`, which ends remaining
-adoptees and restores the previous subreaper setting. `Reaper.stop` and
-`Orphans.stop` are fallible. Cancellation, lookup or restoration failure
-retains the scope for another call; `DirectChildrenRemain` refuses to restore the
-attribute while another direct child still owns a wait. Handle these failures
-before `deinit`, which cannot fail and leaves the owner undefined. This explicit process-wide scope is
-separate from each contained child's private supervisor.
-
-`reaper.adoptionRecords(io, out)` copies the explicit scope's `Orphans.Record`
-values without lending its owner. `reaper.adoptionEvent()` and
-`reaper.adoptionCount()` provide the same notification and reset handshake as
-Orphans: snapshot, reset and compare the count to avoid losing a concurrent
-adoption. These records belong to the scope as a whole;
-they never claim a former child as their parent.
+all direct children, then call `killAll` for the adoptees, before `stop`,
+which restores the previous subreaper setting. A failed lookup or restoration,
+`DirectChildrenRemain` and `OrphansRemain` each retain the scope for another
+call. Handle them before `deinit`, which cannot fail and leaves the owner
+undefined. This explicit process-wide scope is separate from each contained
+child's private supervisor.
 
 Timeouts in `output`, output errors, `kill` and `killWait` still end the tree
 in either mode, within that same reach. `waitTimeout` remains an observation:
-a null answer does not end the child. Explicit `Reaper.end_tree` still ends
+a null answer does not end the child. `Reaper.Options.end_tree` still ends
 survivors. A signal request followed by a normal exit does not release the
 survivors as though the child had completed on its own.
 
@@ -372,14 +376,15 @@ accepted, even when the backlog is full. A later `queue` checks again.
 ```zig
 var input = try child.inputWriter(gpa, io, .{ .max_backlog = .literal("1MiB") });
 defer input.deinit(io);
-try input.queue(io, "first\n");
-try input.queue(io, "second\n");
+// Each message as it comes: taken at once, or refused with `BacklogFull`.
+while (try messages.next(io)) |message| try input.queue(io, message);
 try input.close(io);
-// Read output while the input task writes, so neither pipe waits on the other.
-var result = try child.output(gpa, io, .{ .timeout = conduit.Deadline.within(.fromSeconds(5)) });
-defer result.deinit();
 try input.wait(io);
 ```
+
+It is for input that is not known at the start. Another task reads the child's
+output meanwhile, so neither pipe waits on the other. Input that is known goes
+to `conduit.run` or `child.exchange`.
 
 | | |
 |---|---|
@@ -451,19 +456,94 @@ there.
 child when the thread that spawned it ends, however it ends: Linux's
 `PR_SET_PDEATHSIG`, and `error.Unsupported` anywhere else. Where there is no
 such thing, a program that must not leave children running behind a crash
-writes down each child's pid and `conduit.startTime(io, pid)`, and the next time
-it runs uses `conduit.killRecorded` to end what it can still prove belongs to
-that process. A recorded cgroup reaches the complete Linux tree.
-`conduit.captureStarted(io, pid, start)` holds such a process by a pidfd on Linux
-and a stable unique process id on Darwin, taken before the start time is checked (Linux)
-or with it in one lookup (Darwin), so the signal it sends reaches that
-process or nothing; it is `null` for a start time that does not match.
-`conduit.processExists(io, pid)` says whether any process has an id now, on POSIX
-and Windows; one that has ended but is not yet reaped still has it, and a
-reused id is told apart only by the start time written down beside it.
-`conduit.hostName(io, &buf)` gives the machine's name to write down beside a
-pid in a lock (POSIX `gethostname`'s; on Windows the DNS host name Winsock's
-`gethostname` returns, as WTF-8).
+keeps each one's `Record`, below, and ends it the next time it runs.
+
+`conduit.findProgram(gpa, io, environ, name)` is where `spawn` would
+find `name` for a child given `environ`, by the same rules, or `null`: for a
+program that asks whether something is installed, to say so. `spawn` does not
+need it and searches for itself — resolving a name and then starting what it
+resolved to is two steps, with room between them for the answer to change.
+
+### `Record`: a child a later run can end
+
+A program that is killed ends none of its children by itself. `child.record`
+writes one down, as a line of text, and `Record.end` in a later run of the
+program ends what it can prove is that child's.
+
+```zig
+// Once it is spawned, before it is given work or a Reaper.
+var path: [conduit.Record.path_max]u8 = undefined;
+const record = try child.record(&path);
+try ledger.print("{f}\n", .{record});
+
+// The next run, for each line kept.
+const kept = try conduit.Record.parse(line);
+switch (try kept.end(io, .{})) {
+    .ended, .gone => {},
+    .unproven => try warn(line),
+}
+```
+
+| `end` answers | |
+|---|---|
+| `.ended` | Something of it ran, and all of it that could be found was ended. |
+| `.gone` | Nothing of it runs on this boot of this machine. |
+| `.unproven` | What could be proven its own was ended. Something else may be its own, nothing proves it, and it was left alone. |
+| `error.UnableToEnd` | A process or cgroup proven to be the record's did not end after its kill. |
+| `error.OutOfMemory` | Its descendants could not all be held, so neither they nor the child were signalled. |
+
+- A record is a plain value with no handle and nothing to release. Only
+  `cgroup.path` is borrowed, from the buffer given to `child.record` or from
+  the text given to `parse`.
+- Keep the text in a file that this user alone can write: a record is an
+  instruction to kill. A cgroup path need not be UTF-8, so keep the line as a
+  line, not inside JSON.
+- `parse` takes exactly what `format` writes. A text that was cut or changed is
+  `error.Corrupt`; one whose version is another is `error.UnknownVersion`, and
+  nothing of it is read. `Record.text_max` holds the text of any record.
+- `child.record` is `error.ProcessEnded` once the child has been reaped,
+  `error.IdentityUnavailable` where the system does not say who the child, its
+  supervisor or its cgroup is, and `error.Unsupported` on the other BSDs, on
+  32-bit FreeBSD and for a simulated child.
+- `end` never signals this process nor a pid of 1 or less, and leaves alone a
+  tree this process is itself part of. It may be called again after an error,
+  and after `.ended` it answers `.gone`. `EndOptions.grace` is one second.
+
+| Platform | What `end` reaches |
+| --- | --- |
+| Linux, `.contain` | The supervisor ends its scope when its owner dies, and `end` waits for it to finish. A cgroup, where there is one, is then ended whole and removed. Without one, and with the supervisor killed as well, a descendant that left both the tree and the group is out of reach. |
+| Linux, `.survive` | With a cgroup of its own, every member: `SIGTERM`, the grace, `cgroup.kill`, and the cgroup is removed. Without one, the child by its pidfd and start time and each descendant while the child still runs. |
+| macOS | The child by its unique process id, and each descendant while the child still runs. |
+| FreeBSD (64-bit) | `.contain`: the supervisor and all of its tree. Otherwise as macOS. |
+| Windows | The job ends the tree with the program that owned it, so the answer is `.gone`. A child that still runs as itself, by pid and creation time, is ended at once, without a grace. |
+| Other systems | Nothing: `.unproven`. |
+
+On Linux, macOS and FreeBSD the group a detached or contained child led is looked at
+last. A member still there has no proof that it is the child's: it is left
+alone, and the answer is `.unproven`.
+
+A record holds within one boot. `conduit.bootIdentity(io)` is this boot's, a
+UUID in lower case: Linux's `boot_id`, macOS's `kern.bootsessionuuid` and
+64-bit FreeBSD's `kern.boot_id`, and `null` on every other system and wherever
+it cannot be read. A record of another boot is `.gone`. One that cannot say its
+boot is `.unproven`, but on Windows, where the start time decides.
+
+For a process conduit did not start, a lock file's owner among them, the parts
+are there on their own, POSIX only but for `processExists` and `hostName`:
+
+- `conduit.startTime(io, pid)` is when it started, to write down beside the pid
+  and the boot. On FreeBSD it counts from the boot, so setting the clock does
+  not move it.
+- `conduit.captureStarted(io, pid, start)` holds that process: by a pidfd on
+  Linux, a stable unique process id on macOS, its start on 64-bit FreeBSD. The
+  signal it sends reaches that process or nothing. It is `null` for a start
+  time that does not match.
+- `conduit.processExists(io, pid)` says whether any process has an id now. One
+  that has ended but is not yet reaped still has it, and a reused id is told
+  apart only by the start time written down beside it.
+- `conduit.hostName(io, &buf)` gives the machine's name (POSIX `gethostname`'s;
+  on Windows the DNS host name Winsock's `gethostname` returns, as WTF-8).
+
 `CapturedPid` exposes no token or handle. `captured.processId()` reads its
 number for reports. Release it exactly once with `deinit`; do not copy an
 owning capture. Darwin checks the stable unique id on every lookup, so exec
@@ -476,21 +556,7 @@ captured session leader's group through audit tokens: no process outside a
 new session can join it. For an ordinary group in an existing session it
 returns `error.Unsupported`, since another process there can join the group.
 `captured.wait(io, timeout)` waits for its process to end without reaping
-it. `recorded.waitEmpty(io, timeout)` waits for a recorded Linux cgroup to
-empty. Both return `true` when done and `false` at the deadline.
-`conduit.killRecorded(io, .{ .pid, .start, .group, .cgroup, .grace })`
-asks a recorded process and its provable descendants to end, waits the grace,
-then forces survivors. Pass `&recorded`, from `Cgroup.openRecorded`, for a
-complete Linux tree, including orphans. Without one, an unproven group member is left
-alone and reported as `error.Unproven` on Linux; Darwin reports
-`error.Unsupported` for a requested group after ending provable processes,
-since a member cannot be held after the leader's exit by this call.
-
-`conduit.findProgram(gpa, io, environ, name)` is where `spawn` would
-find `name` for a child given `environ`, by the same rules, or `null`: for a
-program that asks whether something is installed, to say so. `spawn` does not
-need it and searches for itself — resolving a name and then starting what it
-resolved to is two steps, with room between them for the answer to change.
+it: `true` when it has, and `false` at the deadline.
 
 ### `spawnShell`, `Reaper`, `Proxy`
 
@@ -499,14 +565,8 @@ with a terminal emulator's defaults — `$SHELL` or `%COMSPEC%`, 24×80, `TERM`
 set, a controlling terminal on POSIX — absorbing the `closeSlave` timing
 difference below.
 
-A survivor ledger saves `child.processId().?` as its key and
-`try child.containment(&path_buffer)` as its containment record before starting
-Reaper. Keep that key, record and path buffer independently of the Child,
-through retirement; remove the ledger entry with the saved key. A numeric key
-never authorizes a signal.
-
-`Reaper.init(&child, options)` and `start(io)` put the wait for a child on a
-task of its own; `exit()` answers a `Child.WaitError!?Term` without blocking,
+`Reaper.init(&child, options)` and `start(io)` put the wait for a spawned child
+on a task of its own; `exit()` answers a `Child.WaitError!?Term` without blocking,
 and `wait(io)` and `waitTimeout(io, timeout)` wait for the answer on an event the
 task sets, so nothing asks the system again and again. `kill(io, grace)`
 asks the child and what it started to end and makes them once the grace has
@@ -535,24 +595,26 @@ cannot reach a group that has been given the same number since. On Windows the
 job is ended as soon as the child is reaped. The term published is the
 child's own.
 
-`Orphans` keeps its fields private; `init`, `count`, `list`, `adoptionEvent` and
-`adoptionCount` provide construction and observations. It must not move once
-started, which safe builds assert on each call.
+`Orphans` keeps its fields private. It must not move once started, which safe
+builds assert on each call.
 
-`Orphans.init(gpa)` and `start()` make this process, on Linux, the
+`Orphans.init(gpa)` and `start(io)` make this process, on Linux, the
 parent of every orphan below it (`PR_SET_CHILD_SUBREAPER`): a daemon a
 child left, a grandchild that forked twice and called `setsid`. Nothing
 runs for it — no task, no timer: whenever conduit reaps a child or spawns
 one, it also takes in the new orphans and reaps the ended ones. `count(io)`
-does the same on demand and says how many are left. `list(io, out)` copies
-`Orphans.Record` values with `pid`, `start`, `group` and `session`, copied from
-one process snapshot under pidfd and reap ownership during adoption. It
-reports `IdentityUnavailable` if that snapshot could not be read. Retain
-these facts and the boot identity for a later `captureStarted` or
-`killRecorded`; records own no handles. `killAll(io, grace)` ends them all through a pidfd
-each — `SIGTERM`, the grace, then
-`SIGKILL` — for the end of a program. `try stop(io)` restores the attribute
-after every direct child and adoptee has been reaped; failure retains ownership for another call, and `deinit()` follows success.
+does the same on demand and says how many are left, so a program that wants
+ended orphans gone sooner calls it when it likes. `list(io, out)` writes each
+one that is left as a `Record` with `pid`, `start`, `boot` and `leads_group`,
+the start and the group read as it was adopted, for a later run to end; it is
+`error.IdentityUnavailable` where a start or the boot could not be read.
+`adoptionPulse()` tells an owner of a new orphan: read its generation, compare
+`adoptionCount()`, list again if the count moved, then wait past that
+generation, and no adoption is missed. `killAll(io, grace)` ends them all
+through a pidfd each (`SIGTERM`, the grace, then `SIGKILL`), for the end of a
+program, before `stop`. `try stop(io)` restores the attribute after every
+direct child and adoptee has been reaped; failure retains ownership for
+another call, and `deinit()` follows success.
 Opt-in, and only for a program that starts every child through conduit
 (below). `error.Unsupported` elsewhere.
 
@@ -595,11 +657,6 @@ is a pipe with both ends close-on-exec, for a wake such as a resize. Darwin
 has no `pipe2`, so there it is two calls, made under the lock conduit's own
 spawns take, and no child conduit starts is handed it unmarked. A program
 gets that only if it and its dependencies build one conduit.
-
-`Deadline.fromTimeout(io, timeout)` turns a `std.Io.Timeout` into a deadline (`Deadline.of` makes `.none` one that never comes, and `Deadline.in(io, span)` is one `span` from now),
-and `remainingMs(io)` or `windowsMs(io)` (never `INFINITE`) says what is left
-for a system wait that counts whole milliseconds, rounded up, so the wait does
-not end with time still left.
 
 These are also a module of their own, `conduit.tty`, for a program that draws
 its own screen and runs no child:
@@ -686,7 +743,7 @@ Development runs through bay. Local build scripts clear `.zig-cache/{o,h,z,tmp}`
 ```sh
 bay test                   # the suite, and the examples, which are run
 bay test -Dfork-spawn      # the same, with the posix_spawn path off
-bay test --fuzz            # the three properties, under the fuzzer
+bay test --fuzz            # the properties, under the fuzzer
 bay hardened              # the suite with safety on, std.testing.allocator on shakedown's quarantine
 bay hardened-fuzz         # the properties under Zig's fuzzer, judged on what it left
 bay hardened-tsan         # on x86_64 or aarch64 Linux: the suite under ThreadSanitizer
@@ -707,12 +764,13 @@ that. The suite also runs with the `posix_spawn` path turned off, because that
 path is a second implementation of one contract and running both is what says
 they make the same child.
 
-Three things here read bytes the package did not write, and each is a property
-`bay test --fuzz` puts a fuzzer on: that the search behind `until` and
+What reads bytes the package did not write has a property `bay test --fuzz`
+puts a fuzzer on, among them: that the search behind `until` and
 `untilAny` reports what a search of the whole buffer would, however the child's
 output is cut into arrivals; that every candidate a `PATH` produces is an entry
-of it with the program on the end; and that an argument list survives the
-Windows command line it is written into, by the rules that parse it back. Each
+of it with the program on the end; that an argument list survives the
+Windows command line it is written into, by the rules that parse it back; and
+that a record is read back from its text as it was, and from no part of it. Each
 keeps a corpus of its own under `.zig-cache/f`.
 
 The package's own benchmarks are in `bench/`: `bay bench` builds them in
@@ -736,7 +794,7 @@ reaches the system under that `Io`: every one goes through one door that asks
 the `Io` for the route first. What conduit has of the system's alone (a
 terminal's modes, a channel, the host's name, processes by number, cgroups,
 orphans, Windows consoles) answers `error.Unsupported` there, or `null` where
-its answer is optional. Under bay your tests link one shakedown and one aegis; without bay, pin the aegis release shakedown pins
+its answer is optional; `Record.end` answers `.unproven`. Under bay your tests link one shakedown and one aegis; without bay, pin the aegis release shakedown pins
 (shakedown's README says how).
 
 ```zig

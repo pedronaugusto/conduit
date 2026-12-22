@@ -6,6 +6,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `conduit.Duration` and `conduit.tty.Duration` are gone: use `std.Io.Duration`. `.literal("2s")` is `.fromSeconds(2)`, `.fromRaw(0)` is `.zero`.
+- `conduit.Deadline` and `conduit.tty.Deadline` are gone: use `std.Io.Timeout`. `Deadline.within(span)` is `.{ .duration = .{ .raw = span, .clock = .awake } }`; a deadline over several waits is `timeout.toDeadline(io)`.
+- `Child.killWait`, `Reaper.kill`, `Orphans.killAll`, `Child.OutputOptions.grace`, `Child.OutputOptions.drain`, `Child.ExchangeOptions.drain` and `Reaper.Options.tree_grace` take `std.Io.Duration`. The values are the same. A negative one is zero, and one longer than 2^64 nanoseconds is that long.
+- `conduit.killRecorded` and `conduit.KillRecordedError` are gone: use `Record.end` and `Record.EndError`. `true` is `.ended`, `false` is `.gone`, `error.Unproven` and `error.Unsupported` are `.unproven`.
+- `conduit.Cgroup` is gone, with `openRecorded` and `Recorded`: `Record.end` opens, checks and removes the recorded cgroup.
+- `conduit.parseBootIdentity` is gone: `Record.parse` checks the boot. To compare one kept elsewhere, compare its text with `conduit.bootIdentity(io)`.
+- `Child.containment`, `Child.Containment`, `Child.ContainmentError` and `Child.SupervisorRecord` are gone: use `Child.record`, `Record`, `Child.RecordError` and `Record.Process`. `BufferTooSmall` cannot happen.
+- `Orphans.Record` is gone: `Orphans.list` fills `conduit.Record`. `group == pid` is `leads_group`; `session` has no replacement.
+- `Reaper.enableSubreaper`, `Reaper.adoptionRecords`, `Reaper.adoptionPulse` and `Reaper.adoptionCount` are gone: use `Orphans.start`, `list`, `adoptionPulse` and `adoptionCount`. No task reaps orphans by itself: call `count` when ended orphans are to be reaped, and `killAll` before `stop`. For one child, use `.descendants = .contain`.
+- `Reaper.StopError` is gone: `Reaper.stop` returns `void`. `Reaper.init` is given a child that is already spawned.
+- `Child.output` returns `error.NoOutputPipe` for a child with no output to read, and leaves it running: it returned two empty strings, which read as a silent program. `Child.OutputError` has the error; `Child.exchange` and `Child.exchangeInto` take such a child as before. Migration: `wait` for a child whose output is not read.
+- On FreeBSD `startTime` counts from boot and `bootIdentity` is a UUID (`kern.boot_id`), so neither moves when the clock is set. A value kept by 0.12.0 matches nothing.
+
+### Added
+
+- `conduit.run(gpa, io, options)`, with `RunOptions` and `RunError`: a program run to its end in one call, its input written while its output is read. The `Child.Output` it returns is always whole: more than `max_bytes` ends the program and is `error.StreamTooLong`, and a run past `timeout` is killed and is `error.Timeout`. On any error the program is dead and reaped and nothing is left to free.
+- `conduit.Record` and `Child.record`: a child written down as one line of text, so that a later run of the program can end what a crash left. `Record.parse` reads the line back whole or not at all, and `Record.end` ends what it can prove is that child's on this boot, on Linux, macOS, 64-bit FreeBSD and Windows, and says `.ended`, `.gone` or `.unproven`.
+- `bootIdentity` answers on macOS, where it was null: `kern.bootsessionuuid`, in lower case.
+
+### Fixed
+
+- What a gone child left in its process group is told of on every system: `Record.end` answers `.unproven` on macOS and FreeBSD too, where a requested group was refused.
+
 ## [0.12.0] - 2026-12-22
 
 ### Breaking

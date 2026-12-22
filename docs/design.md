@@ -32,8 +32,9 @@ a Windows job says in its own messages that it holds nothing.
 reactor runtime it is an operation of the calling task's loop and holds no
 thread. On `std.Io.Threaded`, or any other `Io`, it holds the calling thread
 and looks for a cancel every few milliseconds. What the system gives nothing to
-wait on is asked about on an interval: whether a group or a cgroup has emptied
-during a `Reaper`'s grace, and the adoptees of `Orphans` on Linux. Two waits
+wait on is asked about on an interval: whether a group has emptied during a
+`Reaper`'s grace or at the end of `Record.end`, and what else this process has
+adopted while `Orphans.killAll` runs. Two waits
 are conduit's own for a reason each: `cgroup.events` is waited on for an urgent
 event, and the Windows console wait lives in `conduit.tty`, which imports
 nothing.
@@ -210,6 +211,45 @@ thread: a child with no child of its own is signalled alone. Either way a
 `.kill` looks again after the signal, and a child made while it was being
 sent puts the stop back on the walk.
 
+**What a crash leaves is ended by a record, or left alone and said so.** A
+program that is killed ends nothing by itself, and a pid written down is an
+instruction to end a stranger once the number is given again. So a `Record`
+names the boot, and the child, its supervisor and its cgroup each by an
+identity the system gives once within that boot, and `Record.end` checks each
+on something it holds before it signals. The boot is looked at first: another
+boot's record is `.gone` without a look at any process. Then the supervisor is
+asked to end its scope and waited for, never killed, since it alone still has
+the tree's orphans; the cgroup is opened by its path and its directory's inode
+and ended whole; the child is held and its descendants proved through it. The
+group it led is only looked at. Its members may have joined since, so one that
+nothing else proved makes the answer `.unproven` rather than a signal to a
+guess. The start time on FreeBSD is counted from the boot: the kernel keeps it
+by the wall clock, and a clock that is set would make a running child look like
+another.
+
+The text of a record is one line in one form, and the parser takes that form
+alone, with an end mark that says the line is whole. A tolerant reader is wrong
+for something that kills: a cut line that still read as a record would name
+another process or another cgroup. The path is not escaped; it has to end in
+the name conduit gives a cgroup, and a path in which the line could be cut and
+still read is not written. Any change to the bytes is another version, which
+`parse` names and does not read. Records of older versions are not read either:
+none outlives its boot.
+
+**`run` answers with all of it or an error.** `output` and `exchange` keep what
+fitted and say what was cut, for a caller that shows a person what a program
+said. A caller that parses the answer has to look at every such flag, and one
+it forgets reads as a short answer. `conduit.run` has no flag to forget: more
+than `max_bytes` ends the program at once and is `StreamTooLong`, a run past
+its time is `Timeout`, and a program that ended in time is read to the end of
+what it wrote, even at the deadline. It has no default timeout, since conduit
+cannot know how long a program takes, and its standard input is the null device
+unless there is input, so it never waits on the caller's terminal. `output`
+refuses a child with nothing to read (`NoOutputPipe`) for the same reason: two
+empty strings would read as a program that said nothing. `exchange` does not,
+as a hook whose output goes straight to the caller's streams is a run like any
+other.
+
 **Two ways to start a child on POSIX, and the same child either way.** A spawn
 that needs nothing done between the fork and the exec is handed to
 `posix_spawn`, which does not copy the parent's page tables.
@@ -270,15 +310,15 @@ it collects and `environ` the map it returns; both say whose they are.
 `Child.exchange` allocates what `output` does, one call at a time, and copies
 none of its input. `Child.exchangeInto` allocates nothing of its own: each read
 lands in the caller's writer's buffer, which grows only as that writer does.
-The descendant walks of POSIX signalling and `killRecorded` use the bounded
-workspace the kill section describes. Recorded
-cgroup handles use fixed storage and allocate nothing. `Orphans` keeps its
+`conduit.run` allocates what `exchange` does, beside the child it starts.
+The descendant walks of POSIX signalling and `Record.end` use the bounded
+workspace the kill section describes. A `Record` and its text take no
+allocation, and a cgroup opened by one is held in fixed storage. `Orphans` keeps its
 lists with the allocator it is given until `deinit`, from spawns on any
 thread, so that one must be thread-safe. Every other heap allocation made by
-the package uses an allocator the caller passed, with two exceptions that run
-on tasks of their own: `Reaper.enableSubreaper` makes its `Orphans` and their
-lists from `std.heap.page_allocator`, and so does the Darwin lineage observer
-of a contained spawn. `Pty.open` retains its allocator
+the package uses an allocator the caller passed, with one exception that runs
+on a task of its own: the Darwin lineage observer of a contained spawn, which
+uses `std.heap.page_allocator`. `Pty.open` retains its allocator
 for Windows geometry until every end of the pair closes; POSIX uses no
 allocation. `spawnShell` forwards its allocator, which must outlive the
 Shell on Windows. Other operations use
