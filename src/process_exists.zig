@@ -27,9 +27,9 @@ pub const Error = error{
 ///
 /// Ids are reused. `true` says that some process has the number, not that it
 /// is the one written down beside it; `false` says that none has, which stays
-/// true only until the next process takes it. On Linux and Darwin, write
-/// `startTime` down with the id and compare it later to tell the process from
-/// a successor.
+/// true only until the next process takes it. Where `startTime` answers, write
+/// it down with the id and compare it later to tell the process from a
+/// successor.
 pub fn processExists(io: std.Io, pid: Id) Error!?bool {
     const sys = door.of(io) orelse return error.Unsupported;
     if (comptime is_windows) return existsWindows(sys, pid);
