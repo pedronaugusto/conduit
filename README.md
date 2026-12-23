@@ -96,7 +96,7 @@ while it reads its output, waits for its end and returns a `Child.Output`.
 That `Output` is always whole: more than `max_bytes` on either stream ends the
 program and is `error.StreamTooLong`, and a program still running at the
 timeout is killed and is `error.Timeout`. On any error, a cancel included, the
-program has been killed and reaped and there is nothing to free. A status
+program is dead and reaped and there is nothing to free. A status
 other than zero is not an error; `conduit.succeeded(result.term())` says.
 
 | option | default | |

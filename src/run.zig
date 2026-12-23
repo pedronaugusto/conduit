@@ -27,9 +27,9 @@ pub const RunOptions = struct {
     /// How long to read on after the program ended, when something it started
     /// holds a stream; never past the timeout. A negative one is none.
     drain: std.Io.Duration = .fromSeconds(1),
-    /// Whether what the program started may outlive its normal exit. A run
-    /// that ends in an error ends it either way, within the reach of
-    /// `Child.kill`.
+    /// Whether what the program started may outlive the program's own exit. A
+    /// program the run has to kill takes it along either way, within the reach
+    /// of `Child.kill`.
     descendants: Child.Descendants = .survive,
 };
 
@@ -51,8 +51,8 @@ pub const RunError = error{
 /// error: `conduit.succeeded(output.term())` says whether the program did its
 /// job.
 ///
-/// On any error, a cancel included, the program has been killed and reaped
-/// and nothing is left to free. Input the program does not read is not an
+/// On any error, a cancel included, the program is dead and reaped and
+/// nothing is left to free. Input the program does not read is not an
 /// error. Without input everything is done from the calling task, on any
 /// `std.Io`; input is written from a second one.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Child.Output {
