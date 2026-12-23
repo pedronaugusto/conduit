@@ -49,8 +49,6 @@ const Host = struct {
             error.BackendUnavailable => return error.SkipZigTest,
             else => |e| return e,
         };
-        errdefer host.runtime.deinit();
-        try host.runtime.start();
         return host;
     }
 
