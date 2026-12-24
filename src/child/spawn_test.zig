@@ -1649,6 +1649,38 @@ test "a console stream is the child's own when it is inherited" {
     }
 }
 
+test "a standard handle that names none is a stream this process does not have" {
+    // Windows only: a descriptor that is not open is what `.close` gives elsewhere.
+    if (!is_windows) return error.SkipZigTest;
+    const parameters = windows.peb().ProcessParameters;
+    const own = parameters.hStdInput;
+    // What a failed `CreateFileW` returns, and a number no handle has.
+    for ([_]windows.HANDLE{ windows.INVALID_HANDLE_VALUE, @ptrFromInt(0x7fff_fff0) }) |value| {
+        parameters.hStdInput = value;
+        const spawned = Child.spawn(gpa, io, .{
+            .argv = &.{ test_options.tty_fixture, "processes" },
+            .stdio = .{ .streams = .{ .stdin = .inherit, .stdout = .ignore, .stderr = .ignore } },
+        });
+        parameters.hStdInput = own;
+        var child = try spawned;
+        defer child.deinit(io);
+        defer reap(&child, io);
+        try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(&child));
+    }
+
+    // Named by the caller it is a mistake, not an absence.
+    const none: std.Io.File = .{ .handle = windows.INVALID_HANDLE_VALUE, .flags = .{ .nonblocking = false } };
+    try testing.expectError(error.Unexpected, Child.spawn(gpa, io, .{
+        .argv = &.{ test_options.tty_fixture, "processes" },
+        .stdio = .{ .streams = .{ .stdin = .{ .file = .of(none) }, .stdout = .ignore, .stderr = .ignore } },
+    }));
+    try testing.expectError(error.Unexpected, Child.spawn(gpa, io, .{
+        .argv = &.{ test_options.tty_fixture, "processes" },
+        .stdio = .ignore,
+        .extra_fds = &.{none},
+    }));
+}
+
 test "whether this system has a named signal is known at compile time" {
     inline for (.{ .terminate, .kill }) |signal| {
         try testing.expect(comptime Child.Signal.valid(signal));

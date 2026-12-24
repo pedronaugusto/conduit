@@ -17,14 +17,22 @@ pub fn main(init: std.process.Init) !void {
             try out.writeStreamingAll(init.io, "\x1b[5 q");
             try init.io.sleep(.fromSeconds(30), .awake);
         }
+        // Ends with 0 when no standard stream is a process: what a value that
+        // is no handle turns into when it is duplicated.
+        if (args.len > 1 and std.mem.eql(u8, args[1], "processes")) {
+            for (0..3) |stream| {
+                const handle = standard(stream) orelse continue;
+                if (win32.GetProcessId(handle) != 0) std.process.exit(10);
+            }
+        }
         // Ends with 0 when each standard stream named, by its number, is a
         // console; otherwise with 10 and the number of the first that is not.
         if (args.len > 1 and std.mem.eql(u8, args[1], "consoles")) {
             for (args[2..]) |arg| {
-                const stream = try std.fmt.parseInt(u8, arg, 10);
+                const stream = try std.fmt.parseInt(u2, arg, 10);
                 var mode: std.os.windows.DWORD = undefined;
-                const handle = standard(stream) orelse std.process.exit(10 + stream);
-                if (win32.GetConsoleMode(handle, &mode) == .FALSE) std.process.exit(10 + stream);
+                const handle = standard(stream) orelse std.process.exit(@as(u8, 10) + stream);
+                if (win32.GetConsoleMode(handle, &mode) == .FALSE) std.process.exit(@as(u8, 10) + stream);
             }
         }
         return;
@@ -43,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// The standard handle this process was started with, 0 to 2.
-fn standard(stream: u8) ?std.os.windows.HANDLE {
+fn standard(stream: usize) ?std.os.windows.HANDLE {
     const parameters = std.os.windows.peb().ProcessParameters;
     return switch (stream) {
         0 => parameters.hStdInput,

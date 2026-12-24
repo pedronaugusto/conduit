@@ -47,7 +47,8 @@ pub const Stream = union(enum) {
     ///
     /// A stream the parent does not have cannot be inherited, and on Windows a
     /// process may genuinely have none — a service, or a program started with
-    /// no console and no redirection. That slot then behaves as `.close`.
+    /// no console and no redirection — or a value that names no handle. That
+    /// slot then behaves as `.close`.
     inherit,
     /// A file the caller opened. Borrowed: `deinit` does not close it, and it
     /// must stay open until `spawn` returns.

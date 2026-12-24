@@ -42,7 +42,7 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
 
     var plan: Plan = try .init(io, sys, options, null);
     errdefer plan.closeAll(io);
-    var child_handles = try ChildHandles.init(sys, childHandles(&plan));
+    var child_handles = try ChildHandles.init(sys, childHandles(sys, &plan));
     defer child_handles.deinit();
     const given = child_handles.given;
     var extras: Extras = try .init(sys, arena, options.extra_fds);
@@ -535,8 +535,8 @@ const Plan = stdio_plan.Plan(struct {
 /// the child nothing at all -- which is what `.close` means and not what
 /// `.inherit` does. A stream this process does not have is `null` either way,
 /// and a child cannot inherit what does not exist.
-fn childHandles(plan: *const Plan) [3]?windows.HANDLE {
-    const inherited = inheritedHandles();
+fn childHandles(sys: door.System, plan: *const Plan) [3]?windows.HANDLE {
+    const inherited = inheritedHandles(sys);
     var given: [3]?windows.HANDLE = @splat(null);
     for (plan.child, 0..) |target, slot| given[slot] = switch (target) {
         .inherit => inherited[slot],
@@ -652,8 +652,9 @@ const runtime_pipe: u8 = 0x08;
 const runtime_device: u8 = 0x40;
 
 /// An inheritable duplicate of one of the caller's handles, which is left as
-/// it was.
+/// it was. A pseudo-handle is refused: its duplicate would be the real thing.
 fn inheritableCopy(sys: door.System, original: windows.HANDLE) SpawnError!windows.HANDLE {
+    if (isPseudo(original)) return error.Unexpected;
     const process = sys.call(windows.GetCurrentProcess, .{});
     var made: windows.HANDLE = undefined;
     if (sys.call(win32.DuplicateHandle, .{ process, original, process, &made, 0, .TRUE, win32.duplicate_same_access }) == .FALSE)
@@ -667,14 +668,30 @@ fn inheritableCopy(sys: door.System, original: windows.HANDLE) SpawnError!window
 /// The process parameters rather than `GetStdHandle`, so a program whose own
 /// standard streams were redirected by *its* parent passes on what it actually
 /// has. A stream this process does not have is `null` here, and a child cannot
-/// inherit what does not exist: that slot behaves as `Stream.close` does.
-fn inheritedHandles() [3]?windows.HANDLE {
+/// inherit what does not exist: that slot behaves as `Stream.close` does. So
+/// is one whose value names no handle, such as the `INVALID_HANDLE_VALUE` of
+/// a launcher that did not look at what it opened.
+fn inheritedHandles(sys: door.System) [3]?windows.HANDLE {
     const parameters = door.peb().ProcessParameters;
-    return .{
+    var handles: [3]?windows.HANDLE = .{
         parameters.hStdInput,
         parameters.hStdOutput,
         parameters.hStdError,
     };
+    for (&handles) |*slot| {
+        const handle = slot.* orelse continue;
+        var flags: windows.DWORD = undefined;
+        if (isPseudo(handle) or sys.call(win32.GetHandleInformation, .{ handle, &flags }) == .FALSE) slot.* = null;
+    }
+    return handles;
+}
+
+/// Whether a value is one of the constants that stand for a thing of the
+/// calling process rather than name a handle: `INVALID_HANDLE_VALUE`, which is
+/// the process itself, then its thread and their tokens. All of them are
+/// negative, and no handle is.
+fn isPseudo(handle: windows.HANDLE) bool {
+    return @as(isize, @bitCast(@intFromPtr(handle))) < 0; // safe: the handle's value, compared and never dereferenced
 }
 
 const PipeDirection = enum {
