@@ -16,9 +16,10 @@
 //! * **Linux** exposes every process's parent and process group in `/proc`, so
 //!   one process-table pass names the whole tree.
 //! * **Darwin** has `proc_listchildpids`, which answers the same question.
-//! * **The BSDs and illumos** have neither without reading the whole process
-//!   table through `sysctl`, so there the process group is the whole of the
-//!   reach, as it was.
+//! * **FreeBSD** (64-bit) gives the whole table in one `sysctl kern.proc`,
+//!   which is walked a level at a time.
+//! * **The other BSDs and illumos** are not asked, so there the process group
+//!   is the whole of the reach.
 //!
 //! A walk cannot name a process that left its group and was orphaned before
 //! anyone looked. Contained Darwin children retain observed lineage separately
@@ -28,8 +29,9 @@
 //! the tree and never the whole process table, and reports
 //! `error.OutOfMemory` if it cannot hold the whole tree rather than
 //! silently leaving a suffix of it alive. A process is captured as a
-//! stable kernel identity before the walk retains it: a pidfd on Linux and
-//! a unique process id on Darwin. Every candidate's ancestry is then proved
+//! stable kernel identity before the walk retains it: a pidfd on Linux, a
+//! unique process id on Darwin, and on FreeBSD its number with its start,
+//! read again before each signal. Every candidate's ancestry is then proved
 //! through held identities before signalling. A PID alone is
 //! never used as a later signal target because it may have been recycled by
 //! then.
@@ -598,6 +600,18 @@ pub fn adoptedAs(sys: door.System, pid: posix.pid_t) ?Adopted {
     return .{ .start = relation.start orelse return null, .leads_group = relation.pgrp == pid };
 }
 
+/// What `startTime` can meet.
+pub const StartTimeError = error{
+    /// The system has no cheap way to ask: everywhere but Linux, Darwin and
+    /// 64-bit FreeBSD, on Darwin a sandbox that hides the process, or the
+    /// `Io` is `conduit.testing`'s, a simulation, whose processes are none
+    /// of the system's.
+    Unsupported,
+    /// This process or the system has no descriptor left to ask with, which
+    /// says nothing of the process.
+    SystemResources,
+};
+
 /// When the running process `pid` started, as a number no later process
 /// given the same pid shares: with the pid, it names one process for as long
 /// as the system is up, so a pid written down now and read back later can be
@@ -615,17 +629,6 @@ pub fn adoptedAs(sys: door.System, pid: posix.pid_t) ?Adopted {
 /// `null` when there is no such process, or it has ended and waits to be
 /// reaped: a zombie runs nothing. `error.Unsupported` on every other system,
 /// where there is no cheap way to ask.
-pub const StartTimeError = error{
-    /// The system has no cheap way to ask: everywhere but Linux, Darwin and
-    /// 64-bit FreeBSD, on Darwin a sandbox that hides the process, or the
-    /// `Io` is `conduit.testing`'s, a simulation, whose processes are none
-    /// of the system's.
-    Unsupported,
-    /// This process or the system has no descriptor left to ask with, which
-    /// says nothing of the process.
-    SystemResources,
-};
-
 pub const startTime = if (builtin.target.os.tag != .windows) startTimeImpl else @compileError("startTime is POSIX-only");
 
 fn startTimeImpl(io: std.Io, pid: posix.pid_t) StartTimeError!?u64 {
@@ -667,16 +670,6 @@ pub fn startOf(sys: door.System, pid: posix.pid_t) StartTimeError!?Start {
     }
 }
 
-/// A process held by a kernel identity rather than by its number: a pidfd on
-/// Linux, a unique process id on Darwin, its start to the microsecond on 64-bit
-/// FreeBSD (checked again before each signal). `signal` reaches that process or
-/// nothing — once it has ended, never a process given the same pid since.
-/// `alive` says whether it has ended (a zombie has); ask it rather than
-/// sending signal 0, which Darwin refuses through a token. `processId()` is the
-/// number it had, for reports. `wait(io, timeout)` waits without reaping:
-/// poll on the held pidfd on Linux, kqueue NOTE_EXIT on Darwin, and bounded
-/// 1–4 ms clock-based checks only if no event registration is available.
-/// `deinit` lets go of it.
 /// What `CapturedPid.signalGroupSince` can meet, the same on every system.
 pub const SignalGroupError = error{
     /// The group cannot be reached by proof here: by number on Darwin, or a
@@ -687,6 +680,16 @@ pub const SignalGroupError = error{
     OutOfMemory,
 };
 
+/// A process held by a kernel identity rather than by its number: a pidfd on
+/// Linux, a unique process id on Darwin, its start to the microsecond on 64-bit
+/// FreeBSD (checked again before each signal). `signal` reaches that process or
+/// nothing — once it has ended, never a process given the same pid since.
+/// `alive` says whether it has ended (a zombie has); ask it rather than
+/// sending signal 0, which Darwin refuses through a token. `processId()` is the
+/// number it had, for reports. `wait(io, timeout)` waits without reaping:
+/// poll on the held pidfd on Linux, kqueue NOTE_EXIT on Darwin, and bounded
+/// 1–4 ms clock-based checks only if no event registration is available.
+/// `deinit` lets go of it.
 pub const CapturedPid = struct {
     /// Private: the held identity.
     process: Process,
@@ -727,6 +730,17 @@ pub const CapturedPid = struct {
     }
 };
 
+/// What `captureStarted` can meet.
+pub const CaptureError = error{
+    /// Everywhere but Linux, Darwin and 64-bit FreeBSD; and under
+    /// `conduit.testing`'s `Io`, a simulation, whose processes are none of
+    /// the system's.
+    Unsupported,
+    /// This process or the system has no descriptor left to hold it by, which
+    /// says nothing of the process.
+    SystemResources,
+};
+
 /// Holds the process `pid` names if it is the one that started at `since`
 /// (a `startTime` answer written down earlier), so that a program sweeping
 /// up after a crashed run of itself can signal what it recorded with no
@@ -743,16 +757,6 @@ pub const CapturedPid = struct {
 /// FreeBSD**: the process's number and its start to the microsecond, read
 /// again before each signal (see `FreeBsdProcess`). `error.Unsupported`
 /// elsewhere.
-pub const CaptureError = error{
-    /// Everywhere but Linux, Darwin and 64-bit FreeBSD; and under
-    /// `conduit.testing`'s `Io`, a simulation, whose processes are none of
-    /// the system's.
-    Unsupported,
-    /// This process or the system has no descriptor left to hold it by, which
-    /// says nothing of the process.
-    SystemResources,
-};
-
 pub const captureStarted = if (builtin.target.os.tag != .windows) captureStartedImpl else @compileError("captureStarted is POSIX-only");
 
 fn captureStartedImpl(io: std.Io, pid: posix.pid_t, since: u64) CaptureError!?CapturedPid {

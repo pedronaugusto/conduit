@@ -22,7 +22,11 @@
 //!   controlling terminal the first terminal it opens, unless another
 //!   session has it. A pair a session already has is left to the fork, whose
 //!   `TIOCSCTTY` fails where the open would not say;
-//! * `credentials` and `resource_limits`, which a process sets on itself;
+//! * `credentials`, `resource_limits` and `parent_death_signal`, which a
+//!   process sets on itself;
+//! * `descendants = .contain` on Linux, whose private supervisor starts the
+//!   child, and on Darwin, where the child is held until its lineage is
+//!   watched;
 //! * `cwd` on Linux, because glibc's file action for it arrived late and has
 //!   a history of not working. Darwin's `posix_spawn_file_actions_addchdir_np`
 //!   (macOS 10.15) is the file action used there;
@@ -35,8 +39,7 @@
 //! * an `extra_fds` file whose number is below the last one the extras are
 //!   placed at: the same `adddup2` onto itself, or a file the actions before
 //!   it would already have written over, which the fork child moves out of
-//!   the way first and a file action cannot.
-//!
+//!   the way first and a file action cannot;
 //! * on Linux, a C library without `posix_spawn_file_actions_addclosefrom_np`
 //!   (glibc before 2.34, and musl): see the next section.
 //!
@@ -75,8 +78,7 @@
 //!
 //! Linux and Darwin. The attribute flags `posix_spawn` takes have the same
 //! values on both, and the suite runs on both. The BSDs number them
-//! differently and are cross-compiled rather than tested here, so they keep
-//! the fork.
+//! differently, so they keep the fork.
 
 const builtin = @import("builtin");
 const std = @import("std");

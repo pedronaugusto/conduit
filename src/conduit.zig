@@ -30,7 +30,7 @@
 //! (`posix_openpt`, `grantpt`, `unlockpt`, `ptsname_r`) is a libc interface on
 //! every one of them, and Darwin has no stable system-call ABI to reach past
 //! it. On Windows nothing of the sort is needed and libc is not required: the
-//! calls are `kernel32` imports, declared in `src/win32.zig`.
+//! calls are `kernel32` and `ntdll` imports.
 //!
 //! Windows 10 version 1809 is the floor. `CreatePseudoConsole` arrived there,
 //! and it is imported statically rather than looked up, so a binary that links
@@ -51,10 +51,12 @@
 //!   program is done. `spawnShell` absorbs that difference; `Pty.closeSlave`
 //!   documents it.
 //!
-//! Three declarations exist only on POSIX, because what they name exists only
+//! Some declarations exist only on POSIX, because what they name exists only
 //! there: `setWinSize` (a console's window belongs to its host), `ttyName` (a
-//! console has no pathname) and `Pty.slaveFile` (a pseudoconsole is not a
-//! stream). Calling one on Windows is a compile error that says so.
+//! console has no pathname), `foregroundGroup` (it has no foreground group),
+//! `Pty.slaveFile` (a pseudoconsole is not a stream), `pipe`, and `startTime`
+//! and `captureStarted` (a process named past its number). Using one on Windows
+//! is a compile error that says so.
 //!
 //! `Child.SpawnOptions.detach` and `Child.Signal` are the two places where the
 //! same call means less on Windows than on POSIX, and both say exactly how

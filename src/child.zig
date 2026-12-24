@@ -8,7 +8,8 @@
 //!
 //! One task at a time may call the methods of a given `Child`, with one
 //! exception that is the whole point of `Reaper`: a wait may be in flight on
-//! another task while the owner calls `kill`, `killWait`, `wait` or `tryWait`.
+//! another task while the owner calls `kill`, `killWait`, `wait`,
+//! `waitTimeout`, `tryWait`, `result` or `processId`, or collects the output.
 //! Exactly one of them is inside the operating system's wait at a time and it
 //! publishes the term to the others, so the child is reaped once however many
 //! ask. `output` is the supported way to read two streams at once.
@@ -960,10 +961,11 @@ pub const Child = struct {
     /// Otherwise POSIX has no container for a tree, and this reaches three things:
     /// the child, the child's process group when `detach` made one, and every
     /// descendant the operating system will name — from one `/proc` process-table
-    /// pass on Linux and from `proc_listchildpids` on Darwin. The descendants are
-    /// signalled deepest first and before the child, because a process signalled
-    /// before the ones below it leaves them orphaned, and an orphan belongs to
-    /// `init` and is related to nothing.
+    /// pass on Linux, from `proc_listchildpids` on Darwin and from one copy of
+    /// the process table on 64-bit FreeBSD. The descendants are signalled
+    /// deepest first and before the child, because a process signalled before
+    /// the ones below it leaves them orphaned, and an orphan belongs to `init`
+    /// and is related to nothing.
     ///
     /// So a descendant that gave itself a process group of its own with `setsid`
     /// or `setpgid` is still reached, and — for `.kill`, which is the request that
@@ -971,8 +973,8 @@ pub const Child = struct {
     /// first signal was being delivered: the group and the walk are asked again
     /// until a pass names nothing. What is not reached on any system is a process
     /// that has *both* left the group and been orphaned before anything looked,
-    /// and on the BSDs and illumos, which name a process's children only through
-    /// the whole process table, the process group is the whole of the reach.
+    /// and on the other BSDs and illumos, which are not asked for a process's
+    /// children, the process group is the whole of the reach.
     ///
     /// `.terminate` and `.interrupt` ask once. They are requests a program is
     /// meant to act on, and sending one twice to a program that is cleaning up is
@@ -1315,10 +1317,8 @@ pub const Child = struct {
     /// grandchild whose parent has exited belongs to `init` and is related to the
     /// child by nothing the system will tell you. A walk that named nothing would
     /// mean "the tree has ended" and "the tree has been orphaned"
-    /// indistinguishably, and on the BSDs and illumos, which name a process's
-    /// children only through the whole process table, it would mean neither. So
-    /// this is a compile error there rather than an answer that is right on one
-    /// system and wrong on three.
+    /// indistinguishably. So this is a compile error there rather than an answer
+    /// that can be wrong.
     pub const waitTree = if (is_windows or builtin.target.os.tag == .linux) waitTreeImpl else @compileError(
         "Child.waitTree is Windows and Linux only: a job object and a cgroup " ++
             "are containers the system accounts for, and this system has no " ++

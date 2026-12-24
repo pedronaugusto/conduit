@@ -63,7 +63,7 @@ const handles = @import("handles.zig");
 pub const Expect = struct {
     /// Private: what the child says, and where a reply goes.
     ///
-    /// `Child.pty` is already this shape, and `Child.expect` builds one for a
+    /// `Child.terminalMaster` gives this shape, and `Child.expect` builds one for a
     /// child on pipes out of its standard output and standard input. Borrowed:
     /// `deinit` closes neither file.
     master: Pty.Master,

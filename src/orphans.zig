@@ -22,8 +22,8 @@
 //!   `output`, a `Reaper`), which is also the moment the processes it left
 //!   have become this one's;
 //! * a spawn returns a child;
-//! * `count` is asked;
-//! * `killAll` runs.
+//! * `count` or `list` is asked;
+//! * `killAll` or `stop` runs.
 //!
 //! **The bound, as it is:** an orphan that ends while none of those happens
 //! stays a zombie until the next of them, or until `killAll`. A program that
@@ -435,7 +435,8 @@ pub const Orphans = struct {
     /// Held shared by a spawn from before its `fork` until the child is on its
     /// `Orphans`' list of conduit's own, and alone by whatever looks at this
     /// process's children or turns adoption on or off. A lock of atomics and
-    /// nothing else, because a reap has no `std.Io` to wait with.
+    /// nothing else, because a spawn as it begins and `deinit` have no `std.Io`
+    /// to wait with.
     var gate: GateLock = .{};
     /// The `Orphans` running in this process, if one is. Read and written
     /// holding `gate`.

@@ -1,6 +1,6 @@
 //! Waits that spin, handing the processor back between tries: for the locks
-//! a reap or a fork has no `std.Io` to wait on, and for the few sections
-//! that are a handful of system calls long.
+//! taken where there is no `std.Io` to wait on, and for the few sections that
+//! are a handful of system calls long.
 const std = @import("std");
 const aegis = @import("aegis");
 
@@ -17,7 +17,8 @@ pub fn yield() void {
 /// A mutex of one aegis cell that spins, yielding between tries: for a lock
 /// held across system calls (a descendant walk and signal delivery, a look
 /// through `/proc`), past the bounded sections an aegis spin guard allows,
-/// and taken where there is no `std.Io` to wait with (a reap, a fork). It is
+/// and taken where there is no `std.Io` to wait with (a spawn as it begins, a
+/// `deinit`, a question asked of a child). It is
 /// async-signal-safe: taking and giving it back are a compare-and-swap and a
 /// store. No data is coupled to it; what it protects its holder says.
 pub const Lock = struct {

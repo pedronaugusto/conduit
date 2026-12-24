@@ -105,7 +105,7 @@ pub const SpawnShellError = Shell.SpawnError;
 /// thing this function exists to absorb.
 ///
 /// On success the caller owns the `Shell` and must reap the child and call
-/// `Shell.deinit`. On Windows the allocator must outlive the Shell.
+/// `Shell.deinit`. The allocator must outlive the `Shell`, whose child it holds.
 pub fn spawnShell(gpa: Allocator, io: std.Io, options: Options) SpawnShellError!Shell {
     var owned_program: ?[]u8 = null;
     defer if (owned_program) |program| gpa.free(program);

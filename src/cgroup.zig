@@ -31,12 +31,13 @@
 //! was before, with the walk as its reach. A shortage of descriptors or
 //! memory is not one of these: only the child it met goes without.
 //!
-//! The child joins by writing `0` to the new cgroup's `cgroup.procs` in the
-//! fork child, before anything else it does: so a contained spawn always
-//! takes the fork, since `posix_spawn` has no step that can write. The
-//! descriptor is opened by the parent, close-on-exec. A child that cannot
-//! join says so on the report pipe and runs uncontained; the parent then
-//! removes the cgroup and stops trying.
+//! With glibc 2.39 and later `posix_spawn` starts the child in the new cgroup
+//! (`CLONE_INTO_CGROUP`). Otherwise the child is forked and joins it by
+//! writing `0` to its `cgroup.procs` before anything else it does, since
+//! `posix_spawn` has no step that can write. The descriptor is opened by the
+//! parent, close-on-exec. A child that cannot join says so on the report pipe
+//! and runs without one; the parent then removes the cgroup, and tries no more
+//! where the refusal is one that lasts.
 //!
 //! `Child.deinit` removes the cgroup. One still holding processes — what a
 //! child started and nobody ended — cannot be removed while they run and is
@@ -1206,8 +1207,6 @@ const MemberOps = struct {
     }
 };
 
-/// The `populated` line of the `cgroup.events` open at `fd`, read from its
-/// start.
 /// The inode of `name` in `dir` (`""` with `AT.EMPTY_PATH`: `dir` itself), by
 /// `statx`; null where it fails or names no inode.
 fn inodeAt(sys: door.System, dir: posix.fd_t, name: [:0]const u8, flags: u32) ?u64 {
@@ -1217,6 +1216,8 @@ fn inodeAt(sys: door.System, dir: posix.fd_t, name: [:0]const u8, flags: u32) ?u
     return if (st.ino == 0) null else st.ino;
 }
 
+/// The `populated` line of the `cgroup.events` open at `fd`, read from its
+/// start.
 fn populatedAt(sys: door.System, fd: posix.fd_t) Populated {
     if (door.linuxErrno(sys.call(std.os.linux.lseek, .{ fd, 0, std.os.linux.SEEK.SET })) != .SUCCESS) return .unknown;
     var text: [256]u8 = undefined;

@@ -843,10 +843,9 @@ fn placeDescriptors(sys: door.System, plan: Plan, extras: []posix.fd_t) bool {
     };
     for (extras, 3..) |fd, slot| if (!place(sys, fd, @intCast(slot))) return false;
 
-    // Everything above the child's own, if that was asked for, is closed
-    // after the placements, so the descriptors being placed are still there to
-    // place -- and after the master and spare slave of a pair are closed
-    // below, for the same reason.
+    // Everything above the child's own is closed after the placements, so the
+    // descriptors being placed are still there to place -- and after the
+    // master and spare slave of a pair are closed below, for the same reason.
     return true;
 }
 

@@ -11,12 +11,12 @@ pub fn build(b: *std.Build) void {
     // libc is linked here rather than left to the consumer, and only where it
     // is needed: the POSIX pseudo-terminal interface is a libc interface, and
     // src/conduit.zig refuses to compile without it there. On Windows every call
-    // this package makes is a kernel32 import, so linking a C runtime would
-    // only be a dependency to explain.
+    // this package makes is a kernel32 or ntdll import, so linking a C runtime
+    // would only be a dependency to explain.
     const link_libc = target.result.os.tag != .windows;
 
-    // The runtime dependencies, both leaves that need only std: aegis, and
-    // reactor, which owns every wait on a kernel object here (a process
+    // The runtime dependencies: aegis, which needs only std, and reactor,
+    // which owns every wait on a kernel object here (a process
     // ending, a descriptor ready, a job object's messages).
     const aegis_module = b.dependency("aegis", .{ .target = target, .optimize = optimize }).module("aegis");
     const reactor = b.dependency("reactor", .{ .target = target, .optimize = optimize }).module("reactor");

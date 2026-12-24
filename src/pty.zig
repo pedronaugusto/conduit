@@ -586,8 +586,8 @@ pub const Pty = struct {
 
     fn openPosix(io: std.Io, sys: door.System, options: OpenOptions) OpenError!Pty {
         const master_fd = try openMaster(sys);
-        // Raw closes: `open` has no `std.Io` to hand, because nothing it does is
-        // an operation `std.Io` abstracts.
+        // Raw closes, as the opens are: nothing done here is an operation
+        // `std.Io` abstracts.
         errdefer _ = sys.call(c.close, .{master_fd});
 
         // `grantpt` fixes the ownership and mode of the slave device and
