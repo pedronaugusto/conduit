@@ -302,7 +302,7 @@ fn waitWithin(child: *Child) !Child.Term {
 /// signalName" below is where that 1 is asserted. Here the claim is the one
 /// that is true on both systems — the child is gone, and it did not end the
 /// way a program that finished its work ends.
-fn expectKilled(term: Child.Term, signal: posix.SIG) !void {
+fn expectKilled(term: Child.Term, signal: KillSignal) !void {
     if (is_windows) {
         // An exit code and never a signal, because that notion does not exist
         // there -- and not zero, because the child did not get to finish.
@@ -313,6 +313,10 @@ fn expectKilled(term: Child.Term, signal: posix.SIG) !void {
     }
     return testing.expectEqual(Child.Term{ .signal = signal }, term);
 }
+
+/// The signal a POSIX child reports. Windows, whose `posix.SIG` has no KILL, is
+/// told what was sent and answers with an exit code either way.
+const KillSignal = if (is_windows) enum { TERM, KILL } else posix.SIG;
 
 //======================================================================
 // Pipes.
