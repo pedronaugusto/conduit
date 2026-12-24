@@ -139,7 +139,7 @@ to read while a wait or Reaper runs.
 | `child.processId()` | A numeric process id on either platform, or `null` after retirement. A snapshot; `kill` holds the identity through signalling. |
 | `child.stdinFile()`, `child.stdoutFile()`, `child.stderrFile()` | Lent `std.Io.File`s: the pipes, or for input and output the master of a child on a pair. The `Child` keeps owning its pipes, and the `Pty` its master. On Windows the output pipes are for overlapped reads, as std's are, and the files say so. |
 | `child.takeStdin()`, `child.takeStdout()`, `child.takeStderr()` | Transfer a created pipe to the caller as an `OwnedFile`, closed with `deinit(io)`; the `Child` no longer closes it. A pair has no pipe to transfer. |
-| `conduit.readAvailable(io, file, buffer)` | What a taken pipe holds now, without waiting for more; 0 once nothing is left at this moment. After the child ends, reading until 0 takes the rest of what it wrote, even while something it started still holds the pipe open. |
+| `conduit.readAvailable(io, file, buffer)` | What a taken pipe holds now, without waiting for more; 0 once nothing is left at this moment. After the child ends, reading until 0 takes the rest of what it wrote, even while something it started still holds the pipe open. On Windows a child's pipe is one it can read only if the child was spawned with `synchronous_reads`; any other is `error.Unsupported`. |
 | `child.closeStdin(io)` | Half-close: the child reading to end of file stops waiting on you. |
 | `child.inputWriter(gpa, io, options)` | Transfer stdin to an `InputWriter` on its own task. `options.max_backlog`, an `aegis.units.Bytes(usize)`, bounds queued and in-flight bytes together. |
 | `child.terminalMaster()` | The master, for a child spawned on a pair. Borrowed from the `Pty`. |
@@ -178,7 +178,15 @@ child itself exited with, including the system's control-exit status.
 
 `SpawnOptions`: `argv`, `cwd`, `environ` (a `*const std.process.Environ.Map`),
 `stdio`, `detach`, `stderr_to`, `path_search`, `credentials`,
-`resource_limits`, `extra_fds`, `channel`, `job_limits`, `parent_death_signal`, `descendants`.
+`resource_limits`, `extra_fds`, `channel`, `job_limits`, `parent_death_signal`, `synchronous_reads`, `descendants`.
+
+`synchronous_reads` names the output pipes, `.{ .stdout = true }` or `.stderr`,
+whose ends here are read with ordinary calls, which on Windows is decided when
+the pipe is made. A reading task of the program's own can then be cancelled
+without losing bytes, and `readAvailable` takes the rest. `output` and
+`exchange` wait on both streams from one task, and refuse a child that still
+holds such an end with `error.Unsupported`, on every system. POSIX pipes are
+read the same either way.
 
 `descendants = .survive` is the default on every platform. Once the child
 exits normally and is reaped, `deinit` leaves what it started alone. This
