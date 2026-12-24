@@ -19,15 +19,16 @@ const conduit = b.dependency("conduit", .{ .target = target, .optimize = optimiz
 exe.root_module.addImport("conduit", conduit.module("conduit"));
 ```
 
-One import. conduit builds with two packages of its family, both leaves that
-need only the standard library. [aegis](https://github.com/pedronaugusto/aegis)
-supplies the `units.Bytes(usize)` the options that count bytes take, so a build
-that sets them imports aegis too. [reactor](https://github.com/pedronaugusto/reactor)
-makes the waits on the system's own handle for a child's end, a held process, a
-descriptor and a Windows job. They work over any `std.Io` you pass. The module links
+One import. conduit builds with two packages. [aegis](https://github.com/pedronaugusto/aegis),
+which needs only the standard library, supplies the `units.Bytes(usize)` the
+options that count bytes take, so a build that sets them imports aegis too.
+[reactor](https://github.com/pedronaugusto/reactor), which is built on aegis and
+[shuttle](https://github.com/pedronaugusto/shuttle), makes the waits on the
+system's own handle for a child's end, a held process, a descriptor and a
+Windows job. They work over any `std.Io` you pass. The module links
 libc on POSIX and not on Windows, and decides that from the target: the POSIX
 pseudo-terminal interface is a libc interface everywhere, and Darwin has no
-stable ABI to reach past it. Every Windows call is a `kernel32` import.
+stable ABI to reach past it. Every Windows call is a `kernel32` or `ntdll` import.
 
 ## Stability
 
@@ -130,13 +131,15 @@ what was cut.
 
 A `Child` is a handle to its lifecycle: its fields are private, copies name
 the same child, and exactly one of them is deinited, never while
-another task uses it. `processId` and `result` are safe
-to read while a wait or Reaper runs.
+another task uses it. While a wait or a `Reaper` runs on another task,
+`processId` and `result` are safe to read, `kill`, `killWait`, `wait`,
+`waitTimeout` and `tryWait` to call, and `output` or `exchange` to collect with.
 
 | | |
 |---|---|
 | `Child.spawn(gpa, io, options)` | Start it. `gpa` owns the lifecycle until `deinit` and must outlive the child. |
 | `child.processId()` | A numeric process id on either platform, or `null` after retirement. A snapshot; `kill` holds the identity through signalling. |
+| `child.memory()` | What the child holds now and the most it has held, in bytes (`current`, `peak`), its descendants' not counted. `ProcessEnded` once it has ended, `Unsupported` for a simulated child and on the other BSDs. |
 | `child.stdinFile()`, `child.stdoutFile()`, `child.stderrFile()` | Lent `std.Io.File`s: the pipes, or for input and output the master of a child on a pair. The `Child` keeps owning its pipes, and the `Pty` its master. On Windows the output pipes are for overlapped reads, as std's are, and the files say so. |
 | `child.takeStdin()`, `child.takeStdout()`, `child.takeStderr()` | Transfer a created pipe to the caller as an `OwnedFile`, closed with `deinit(io)`; the `Child` no longer closes it. A pair has no pipe to transfer. |
 | `conduit.readAvailable(io, file, buffer)` | What a taken pipe holds now, without waiting for more; 0 once nothing is left at this moment. After the child ends, reading until 0 takes the rest of what it wrote, even while something it started still holds the pipe open. On Windows a child's pipe is one it can read only if the child was spawned with `synchronous_reads`; any other is `error.Unsupported`. |
@@ -153,7 +156,7 @@ to read while a wait or Reaper runs.
 | `child.tryWait(io)` | Never blocks. `null` while the child runs. |
 | `child.finish(io)` | Ends an unfinished contained scope and confirms it ended, reporting what the cleanup met. The child stays valid either way, so a failed call can be made again, and `deinit` is still owed. |
 | `child.record(buffer)` | The child written down as a `Record`, for a later run of the program to end it by. `buffer` is a `[conduit.Record.path_max]u8` that holds the cgroup's path and outlives the record. |
-| `child.holdReap()` | The right to reap the child, taken and held — `null` if another task has it — for a caller that waits for the end its own way and reaps afterwards, as `Reaper` does. `HeldReap.wait(io)` reaps; `release()` gives it back. |
+| `child.holdReap(io)` | The right to reap the child, taken and held — `null` if another task has it — for a caller that waits for the end its own way and reaps afterwards, as `Reaper` does. `HeldReap.wait(io)` reaps; `release(io)` gives it back. |
 | `child.waitTimeout(io, timeout)` | Reaps it if it ends in time; `null` if it does not, and it is still running. Waits on a handle the system makes ready the moment the child ends — a `pidfd`, a kqueue registration — and asks again on a growing interval where there is neither. |
 | `child.kill(io, signal)` | `.interrupt`, `.terminate` or `.kill`, aimed at what the child started and not only at the child: on POSIX the process group of a detached child and a walk of its descendants; on Windows a Ctrl-Break to a detached child's group for `.terminate`, and for `.kill` — or `.terminate` with no group — the job object. A Ctrl-Break needs a console the child shares with this process: where there is none, `.terminate` is `error.Unsupported`, and `killWait` sends the `.kill` at once. On Windows `.interrupt` is `error.Unsupported`, detached or not: a Ctrl-C sent to a process group is received by nobody in it, and one sent to no group goes to everything on this process's console. On POSIX any other signal goes the same way: `.hangup`, `.quit`, `.user1`, `.user2`, `.stop`, `.@"continue"`, `.window_change`, or `.{ .posix = .ALRM }` for one by number. Only the first three end the tree with the child; the rest leave it to `descendants`. Windows refuses each of the others with `error.Unsupported`, as POSIX does a number it does not define. `Child.Signal.valid` says whether this system has a signal, at compile time for one known there. |
 | `child.killWait(io, grace)` | `.terminate`, the grace, `.kill`, a reap. |
@@ -402,7 +405,7 @@ to `conduit.run` or `child.exchange`.
 | `input.close(io)` | Refuse further input with `InputClosed`, then close the pipe after everything already queued. Idempotent. |
 | `input.wait(io)` | Wait for pipe closure and return its delivery result. Canceling a waiter leaves delivery running. |
 | `input.cancel(io)` | Abandon pending bytes, interrupt a blocked write and join the task. Later calls return `Canceled`; an earlier failure or completed delivery stays final. |
-| `input.deinit(io)` | Cancel, join and free. Stop the other callers first. Idempotent. |
+| `input.deinit(io)` | Cancel, join and free, and leave the writer undefined. Stop the other callers first. |
 
 The writer owns the stdin pipe after successful construction; `child.stdinFile()`
 is then null. Startup failure leaves it with the child. Only a separate pipe
@@ -562,9 +565,9 @@ keeps the identity while a reused PID cannot provide a new audit token.
 `captured.signalDescendants(sig, in_group)` walks its descendants only while
 the captured root is still the same process, including after the walk.
 `captured.signalGroupSince(group, start, sig)` reaches a recorded Linux
-leader's group while that leader is still held. On Darwin it reaches a
-captured session leader's group through audit tokens: no process outside a
-new session can join it. For an ordinary group in an existing session it
+leader's group while that leader is still held. On Darwin and 64-bit FreeBSD
+it reaches a captured session leader's group, each member by its identity: no
+process outside a new session can join it. For an ordinary group in an existing session it
 returns `error.Unsupported`, since another process there can join the group.
 `captured.wait(io, timeout)` waits for its process to end without reaping
 it: `true` when it has, and `false` at the deadline.
@@ -574,7 +577,7 @@ it: `true` when it has, and `false` at the deadline.
 `spawnShell(gpa, io, options)` returns a `Shell`: a `Pty` and a `Child`,
 with a terminal emulator's defaults — `$SHELL` or `%COMSPEC%`, 24×80, `TERM`
 set, a controlling terminal on POSIX — absorbing the `closeSlave` timing
-difference below.
+difference (see [the design](docs/design.md)).
 
 `Reaper.init(&child, options)` and `start(io)` put the wait for a spawned child
 on a task of its own; `exit()` answers a `Child.WaitError!?Term` without blocking,
@@ -585,8 +588,8 @@ passed, and returns at once: the grace is spent on the `Reaper`'s task, so a
 caller holding a lock can kill a child. On POSIX its held reap ends the
 remaining owned group or cgroup before releasing the root identity, spending
 the remainder of that same grace. `stop(io)` and `deinit(io)` end the task; on POSIX
-the wait is on the child's `pidfd` or kqueue registration beside a pipe
-they write to, so it goes at once whether or not the `std.Io` can cancel
+the wait is on the child's `pidfd` or kqueue registration beside a wake
+they signal, so it goes at once whether or not the `std.Io` can cancel
 a system call. The `Child` must not be deinited while it runs, the `Reaper` must not move
 once started (safe builds assert it on each call), and a wait error is final
 and returned by every later `exit()`. Its fields are private.
@@ -596,13 +599,15 @@ its resources and may be retried before `stop`. Release every HeldReap
 exactly once, and join Reaper before destroying its Child.
 
 `Options.end_tree` ends what the child leaves running when it ends by itself,
-before it is reaped. On Linux, for a child in a cgroup of its own (below),
+before it is reaped. On Linux, for a child in a cgroup of its own,
 detached or not: what is still running in the cgroup is sent `SIGTERM`, given
 `tree_grace`, then ended with `cgroup.kill`, wherever its group and session
 went. On POSIX otherwise, for a detached child: what is left in its
 process group is sent `SIGTERM`, given `tree_grace`, then `SIGKILL` — while
 the ended child, not yet reaped, still holds the group's id, so the signal
-cannot reach a group that has been given the same number since. On Windows the
+cannot reach a group that has been given the same number since. A wait that was
+already in flight on another task as the `Reaper` started, and reaps the child,
+leaves nothing for this to end. On Windows the
 job is ended as soon as the child is reaped. The term published is the
 child's own.
 
@@ -627,7 +632,7 @@ program, before `stop`. `try stop(io)` restores the attribute after every
 direct child and adoptee has been reaped; failure retains ownership for
 another call, and `deinit()` follows success.
 Opt-in, and only for a program that starts every child through conduit
-(below). `error.Unsupported` elsewhere.
+(above). `error.Unsupported` elsewhere.
 
 `Proxy.run(io, .{ .master, .input, .output, .input_buffer, .output_buffer, .resize })`
 moves bytes both ways until the child's end of the terminal closes, and keeps
@@ -692,10 +697,10 @@ library; `conduit` itself imports it.
 
 | | Mechanism | Suite |
 |---|---|---|
-| Linux (glibc) | `posix_openpt`, `posix_spawn` or `fork` and `execve`; a cgroup v2 where writable and a private supervisor per contained child; opt-in process subreaper (`Orphans`, 5.4) | `ubuntu-latest`, and nightly as root the tests that need it, of cgroups and of a child of another user |
-| Linux (musl) | the same | `ubuntu-latest`, built for `x86_64-linux-musl` against Zig's own musl |
+| Linux (glibc) | `posix_openpt`, `posix_spawn` or `fork` and `execve`; a cgroup v2 where writable and a private supervisor per contained child; opt-in process subreaper (`Orphans`, 5.4) | `ubuntu-latest`, and nightly on `ubuntu-24.04-arm`, and as root the tests that need it, of cgroups and of a child of another user |
+| Linux (musl) | the same | `ubuntu-latest`, built for `x86_64-linux-musl` against Zig's own musl, and `riscv64-linux-musl` on its kernel under QEMU (nightly tier) |
 | macOS | the same | `macos-latest` |
-| Windows | `CreatePseudoConsole` and `CreateProcessW` | `windows-latest` |
+| Windows | `CreatePseudoConsole` and `CreateProcessW` | `windows-latest`, and nightly `windows-11-arm` |
 | FreeBSD (amd64) | as Linux, but the cgroup: a private reaper supervisor per contained child (`procctl`), and a process's start time, memory and children from `sysctl kern.proc` | `x86_64-freebsd` on its kernel under KVM (nightly tier) |
 | NetBSD | as Linux | cross-compiled only |
 
@@ -707,7 +712,7 @@ it keeps are its own defaults (a soft resource limit above the hard one is
 lowered, not refused; a host name may be empty; `/dev/fd` lists three
 descriptors without fdescfs).
 
-Windows runs nowhere but the `windows-latest` runner: there is no local
+Windows runs nowhere but on CI's runners: there is no local
 Windows or emulator run. What only Windows can answer — which directory on
 the search holds a program, a job ended when `Reaper.end_tree` reaps — is
 shown there alone. The order that search goes in, which `findProgram` and a
@@ -735,8 +740,8 @@ before `CreateProcessW`; otherwise Windows resolves it.
 - [Zig](https://ziglang.org) 0.17.1 and its standard library. Off Windows the
   `conduit` module links libc, whose pseudo-terminal calls are the system's
   interface; `conduit.tty` links it only where the C library is the system
-  interface, not on Linux. On Windows every call is a kernel32 import and
-  nothing is linked.
+  interface, not on Linux. On Windows every call is a kernel32 or ntdll
+  import and no C library is linked.
 - [aegis](https://github.com/pedronaugusto/aegis) holds the data beside its lock (`Guarded`, `BlockingGuarded`), the bounded backlog and its owners, and the byte count and duration conversions.
 - [reactor](https://github.com/pedronaugusto/reactor) makes the waits on a child's end, a held process, the pipes `output` reads and a Windows job's messages, native on its runtime and over any other `std.Io`.
 - [preflight](https://github.com/pedronaugusto/preflight) runs the source checks,
