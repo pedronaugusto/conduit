@@ -46,7 +46,7 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     defer child_handles.deinit();
     const given = child_handles.given;
     var extras: Extras = try .init(sys, arena, options.extra_fds);
-    defer extras.deinit(options.extra_fds);
+    defer extras.deinit();
 
     // A channel is the last of the extras (see `Child.spawn`), and the child
     // finds it by the value of the handle it inherits: the copy made here.
@@ -73,7 +73,7 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     defer if (attributes) |*list| list.deinit();
     try describeChild(sys, arena, options, given, extras.handles, &startup, &flags, &attributes);
 
-    const inherit_handles = inheritHandles(sys, options, given, extras.duplicates);
+    const inherit_handles = inheritHandles(options, given, extras.handles);
 
     // The child is started suspended and put in its job before it runs, so
     // there is no moment in which it exists outside one -- a child that got as
@@ -156,26 +156,17 @@ fn started(
     return state;
 }
 
-/// `extra_fds` as private inheritable copies, but for a console handle,
-/// which the child reaches through the console it shares and which no
-/// handle list may name.
+/// `extra_fds` as private inheritable copies, closed by `deinit`.
 const Extras = struct {
     sys: door.System,
     handles: []windows.HANDLE,
-    /// How many of `handles` are copies made here, to be closed by `deinit`.
-    duplicates: usize,
 
     fn init(sys: door.System, arena: Allocator, extra_fds: []const std.Io.File) SpawnError!Extras {
         const handles = try arena.alloc(windows.HANDLE, extra_fds.len);
-        var extras: Extras = .{ .sys = sys, .handles = handles[0..0], .duplicates = 0 };
-        errdefer extras.deinit(extra_fds);
+        var extras: Extras = .{ .sys = sys, .handles = handles[0..0] };
+        errdefer extras.deinit();
         for (extra_fds, handles) |extra, *slot| {
-            if (isConsole(sys, extra.handle)) {
-                slot.* = extra.handle;
-            } else {
-                slot.* = try inheritableCopy(sys, extra.handle);
-                extras.duplicates += 1;
-            }
+            slot.* = try inheritableCopy(sys, extra.handle);
             extras.handles = handles[0 .. extras.handles.len + 1];
         }
         aegis.assert.invariant(extras.handles.len == extra_fds.len, "extras.handles.len == extra_fds.len");
@@ -183,29 +174,22 @@ const Extras = struct {
     }
 
     /// Closes the copies; the caller's own handles stay open.
-    fn deinit(extras: *Extras, extra_fds: []const std.Io.File) void {
+    fn deinit(extras: *Extras) void {
         const sys = extras.sys;
-        aegis.assert.invariant(extras.handles.len <= extra_fds.len, "extras.handles.len <= extra_fds.len");
-        for (extra_fds[0..extras.handles.len], extras.handles) |extra, handle| {
-            if (handle != extra.handle) sys.call(windows.CloseHandle, .{handle});
-        }
+        for (extras.handles) |handle| sys.call(windows.CloseHandle, .{handle});
         extras.* = undefined;
     }
 };
 
-/// What `bInheritHandles` is for this child. A console handle is already
-/// meaningful to a child sharing this process's console and is not
-/// inherited through the handle table. Every other handle is named in the
-/// restrictive attribute list. With no such handle there is nothing to
-/// inherit, so passing FALSE is what keeps unrelated inheritable handles out
-/// of the child.
-fn inheritHandles(sys: door.System, options: SpawnOptions, given: [3]?windows.HANDLE, extra_duplicates: usize) windows.BOOL {
-    if (options.stdio == .pty) return if (extra_duplicates != 0) .TRUE else .FALSE;
-    for (given) |slot| {
-        const handle = slot orelse continue;
-        if (!isConsole(sys, handle)) return .TRUE;
-    }
-    return if (extra_duplicates != 0) .TRUE else .FALSE;
+/// What `bInheritHandles` is for this child: whether the attribute list names
+/// a handle. With none there is nothing to inherit and no list to say so, so
+/// passing FALSE is what keeps unrelated inheritable handles out of the child.
+fn inheritHandles(options: SpawnOptions, given: [3]?windows.HANDLE, extras: []const windows.HANDLE) windows.BOOL {
+    if (extras.len != 0) return .TRUE;
+    // A pseudoconsole's child is given no standard handles.
+    if (options.stdio == .pty) return .FALSE;
+    for (given) |slot| if (slot != null) return .TRUE;
+    return .FALSE;
 }
 
 /// Says what the child is attached to or handed, in the two records
@@ -230,7 +214,7 @@ fn describeChild(
     switch (options.stdio) {
         .pty => |pty| {
             const console = pty.slaveHandle().?;
-            const inheritable = try inheritList(sys, arena, .{ null, null, null }, extras);
+            const inheritable = try inheritList(arena, .{ null, null, null }, extras);
             var list = try AttributeList.init(sys, arena, if (inheritable != null) 2 else 1);
             try list.setPseudoConsole(console);
             // Beside the pseudoconsole, the handles the child inherits and
@@ -277,7 +261,7 @@ fn describeChild(
             // means the child, and anything the child starts, keeps those pipes
             // open for as long as it lives. A handle list says exactly which
             // three the child is being given.
-            if (try inheritList(sys, arena, given, extras)) |inheritable| {
+            if (try inheritList(arena, given, extras)) |inheritable| {
                 var list = try AttributeList.init(sys, arena, 1);
                 try list.setHandleList(inheritable);
                 attributes.* = list;
@@ -564,8 +548,10 @@ fn childHandles(plan: *const Plan) [3]?windows.HANDLE {
     return given;
 }
 
-/// Private inheritable copies of the ordinary handles one spawn gives its
-/// child. No flag on a caller-owned handle is ever changed, so concurrent
+/// Private inheritable copies of the handles one spawn gives its child, a
+/// console's among them: since Windows 8 those are handles like any other, in
+/// the table of the process that has them, and a child that shares the console
+/// still has only the ones it is given. No flag on a caller-owned handle is ever changed, so concurrent
 /// spawns cannot observe or restore one another's temporary state.
 const ChildHandles = struct {
     sys: door.System,
@@ -578,8 +564,6 @@ const ChildHandles = struct {
         errdefer result.deinit();
         for (originals, 0..) |slot, index| {
             const original = slot orelse continue;
-            if (isConsole(sys, original)) continue;
-
             var duplicate: ?windows.HANDLE = null;
             for (originals[0..index], 0..) |earlier, earlier_index| {
                 if (earlier == original) {
@@ -606,29 +590,22 @@ const ChildHandles = struct {
 };
 
 /// The handles the child is being given, deduplicated, for the attribute list
-/// that stops it from inheriting anything else — or `null` when there is no
-/// handle-table handle to inherit.
+/// that stops it from inheriting anything else — or `null` when there is
+/// nothing to inherit.
 ///
 /// A `null` slot is `Stream.close`: there is nothing to inherit, and it is
-/// simply left out. A console handle is different. A child sharing this
-/// process's console reaches it through the console rather than through the
-/// handle table, and naming one in a handle list is how `CreateProcessW` comes
-/// back with `ERROR_INVALID_PARAMETER`, so it too is left out. Any ordinary
-/// handles beside it are still listed, and an all-console or all-closed plan
-/// uses `bInheritHandles=FALSE`.
+/// simply left out.
 ///
 /// Every handle in the list is a private inheritable duplicate made for this
 /// spawn and closed once `CreateProcessW` returns.
-fn inheritList(sys: door.System, arena: Allocator, given: [3]?windows.HANDLE, extras: []const windows.HANDLE) Allocator.Error!?[]windows.HANDLE {
+fn inheritList(arena: Allocator, given: [3]?windows.HANDLE, extras: []const windows.HANDLE) Allocator.Error!?[]windows.HANDLE {
     var list: std.ArrayList(windows.HANDLE) = .empty;
     for (given) |slot| {
         const handle = slot orelse continue;
-        if (isConsole(sys, handle)) continue;
         if (std.mem.findScalar(windows.HANDLE, list.items, handle) != null) continue;
         try list.append(arena, handle);
     }
     for (extras) |handle| {
-        if (isConsole(sys, handle)) continue;
         if (std.mem.findScalar(windows.HANDLE, list.items, handle) != null) continue;
         try list.append(arena, handle);
     }
@@ -682,16 +659,6 @@ fn inheritableCopy(sys: door.System, original: windows.HANDLE) SpawnError!window
     if (sys.call(win32.DuplicateHandle, .{ process, original, process, &made, 0, .TRUE, win32.duplicate_same_access }) == .FALSE)
         return createError(sys);
     return made;
-}
-
-/// Whether a handle is one of this process's console handles.
-///
-/// The console is the one thing a child gets without the handle table: a
-/// process that shares this one's console has its console handles already, and
-/// naming one in a handle list makes `CreateProcessW` fail.
-fn isConsole(sys: door.System, handle: windows.HANDLE) bool {
-    var mode: windows.DWORD = undefined;
-    return sys.call(win32.GetConsoleMode, .{ handle, &mode }) != .FALSE;
 }
 
 /// This process's three standard handles, as a child inheriting them gets

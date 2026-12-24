@@ -1,4 +1,5 @@
-//! A child that checks its own terminal or writes a cursor shape into it.
+//! A child that checks its own terminal or streams, or writes a cursor shape
+//! into the terminal.
 const std = @import("std");
 const builtin = @import("builtin");
 const tty = @import("conduit.tty");
@@ -16,6 +17,16 @@ pub fn main(init: std.process.Init) !void {
             try out.writeStreamingAll(init.io, "\x1b[5 q");
             try init.io.sleep(.fromSeconds(30), .awake);
         }
+        // Ends with 0 when each standard stream named, by its number, is a
+        // console; otherwise with 10 and the number of the first that is not.
+        if (args.len > 1 and std.mem.eql(u8, args[1], "consoles")) {
+            for (args[2..]) |arg| {
+                const stream = try std.fmt.parseInt(u8, arg, 10);
+                var mode: std.os.windows.DWORD = undefined;
+                const handle = standard(stream) orelse std.process.exit(10 + stream);
+                if (win32.GetConsoleMode(handle, &mode) == .FALSE) std.process.exit(10 + stream);
+            }
+        }
         return;
     }
     // POSIX only: a console is waited on through its handle, not poll
@@ -29,4 +40,14 @@ pub fn main(init: std.process.Init) !void {
     _ = try std.posix.poll(&fds, 0);
     const said = if (fds[0].revents & std.posix.POLL.NVAL != 0) "terminal refused." else "terminal pollable.";
     try out.writeStreamingAll(init.io, said);
+}
+
+/// The standard handle this process was started with, 0 to 2.
+fn standard(stream: u8) ?std.os.windows.HANDLE {
+    const parameters = std.os.windows.peb().ProcessParameters;
+    return switch (stream) {
+        0 => parameters.hStdInput,
+        1 => parameters.hStdOutput,
+        else => parameters.hStdError,
+    };
 }

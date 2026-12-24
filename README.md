@@ -320,9 +320,7 @@ end waiting; so the child is told what it gets rather than what it does not —
 `POSIX_SPAWN_CLOEXEC_DEFAULT` on Darwin, `posix_spawn_file_actions_addclosefrom_np`
 with glibc 2.34 and later, and `close_range` in a fork child on Linux. On
 Windows a child is given the handles named in an attribute list and nothing
-else, which comes to the same. Console handles are supplied through the shared
-console rather than named in the list; ordinary handles beside them remain
-restricted to the ones the child was given.
+else, which comes to the same; a console handle it inherits is one of them.
 
 `extra_fds` gives the child more files than its standard three, in order:
 the first at descriptor 3, the next at 4 — a listening socket handed over

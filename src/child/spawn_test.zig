@@ -1604,6 +1604,51 @@ test "a Ctrl-Break this process has no console to send is refused, and killWait 
     try testing.expect(child.state.end_descendants);
 }
 
+/// Gives this process a console, and fails if it has one.
+extern "kernel32" fn AllocConsole() callconv(.winapi) windows.BOOL;
+
+test "a console stream is the child's own when it is inherited" {
+    // Windows only: a terminal is a descriptor like any other elsewhere.
+    if (!is_windows) return error.SkipZigTest;
+    // The streams of a program run from a console window are put in place for
+    // the length of each spawn: this test's own are pipes.
+    const parameters = windows.peb().ProcessParameters;
+    const own = .{ parameters.hStdInput, parameters.hStdOutput, parameters.hStdError };
+    const allocated = AllocConsole() != .FALSE;
+    // A new console takes the standard handles over.
+    parameters.hStdInput, parameters.hStdOutput, parameters.hStdError = own;
+    defer if (allocated) {
+        _ = FreeConsole();
+    };
+    const console = struct {
+        fn open(name: [*:0]const u16) !windows.HANDLE {
+            const handle = win32.CreateFileW(name, win32.generic_read | win32.generic_write, win32.file_share_read | win32.file_share_write, null, win32.open_existing, 0, null);
+            return if (handle == windows.INVALID_HANDLE_VALUE) error.TestNoConsole else handle;
+        }
+    };
+    const in = try console.open(std.unicode.wtf8ToWtf16LeStringLiteral("CONIN$"));
+    defer windows.CloseHandle(in);
+    const out = try console.open(std.unicode.wtf8ToWtf16LeStringLiteral("CONOUT$"));
+    defer windows.CloseHandle(out);
+
+    const cases = [_]struct { argv: []const []const u8, stdio: Child.Stdio }{
+        .{ .argv = &.{ test_options.tty_fixture, "consoles", "0", "1", "2" }, .stdio = .inherit },
+        .{ .argv = &.{ test_options.tty_fixture, "consoles", "0", "2" }, .stdio = .{ .streams = .{ .stdin = .inherit, .stdout = .pipe, .stderr = .inherit } } },
+        .{ .argv = &.{ test_options.tty_fixture, "consoles", "2" }, .stdio = .{ .streams = .{ .stdin = .close, .stdout = .ignore, .stderr = .inherit } } },
+    };
+    for (cases) |case| {
+        parameters.hStdInput = in;
+        parameters.hStdOutput = out;
+        parameters.hStdError = out;
+        const spawned = Child.spawn(gpa, io, .{ .argv = case.argv, .stdio = case.stdio });
+        parameters.hStdInput, parameters.hStdOutput, parameters.hStdError = own;
+        var child = try spawned;
+        defer child.deinit(io);
+        defer reap(&child, io);
+        try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(&child));
+    }
+}
+
 test "whether this system has a named signal is known at compile time" {
     inline for (.{ .terminate, .kill }) |signal| {
         try testing.expect(comptime Child.Signal.valid(signal));
