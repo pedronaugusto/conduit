@@ -43,6 +43,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On FreeBSD `Child.kill` with a request such as `.terminate` reaches every process that has left a contained child's tree and group: one past the first 64 processes of the tree was sent nothing, and was not reaped until the child had ended.
 - `conduit.foregroundGroup` returns `error.NotATerminal` for a pipe or a file, as it says, where it returned `error.NoForegroundGroup`.
 - `Expect.untilMatch` finds a match whatever arrives after it: a `Matcher` with a `window` was shown that many of the newest bytes alone, so a match with more than those after it was found or missed by how the child's output happened to be cut. `window` is now how much of a match can have arrived with nothing found, and the matcher is shown what is new and that many bytes before it.
+- On macOS a contained child whose descendant could not be watched, the system being short of memory, is waited for and ended, and reported with `error.Unexpected`: the wait, and `Child.deinit`, never returned.
 - What a gone child left in its process group is told of on every system: `Record.end` answers `.unproven` on macOS and FreeBSD too, where a requested group was refused.
 
 ## [0.12.0] - 2026-12-22
