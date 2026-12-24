@@ -369,7 +369,7 @@ test "Darwin token delivery refreshes after a concurrent exec and refuses a diff
     var reader = child.stdoutFile().?.reader(io, &buffer);
     try testing.expectEqualStrings("before", (try reader.interface.takeDelimiter('\n')).?);
     var process = DarwinProcess.capture(leave(), child.processId().?).?;
-    const version = access.current(&process).?.unique.id_version;
+    const version = access.ids(&process).?.id_version;
     const Exec = struct {
         var child_ptr: *Child = undefined;
         var reader_ptr: *std.Io.Reader = undefined;
@@ -389,7 +389,7 @@ test "Darwin token delivery refreshes after a concurrent exec and refuses a diff
     defer access.delivery(null);
     try testing.expect(process.signal(.CONT));
     try testing.expectEqual(@as(usize, 1), Exec.calls);
-    try testing.expect(access.current(&process).?.unique.id_version != version);
+    try testing.expect(access.ids(&process).?.id_version != version);
     try testing.expect(process.alive());
     var stranger = process;
     stranger.unique_id +%= 1;
@@ -398,6 +398,35 @@ test "Darwin token delivery refreshes after a concurrent exec and refuses a diff
     try testing.expect(process.alive());
     try testing.expect(process.signal(.KILL));
     try testing.expectEqual(Child.Term{ .signal = .KILL }, try child.wait(io));
+}
+
+/// A process of another user, past `launchd`, that this one may not signal.
+fn strangerPid() ?std.posix.pid_t {
+    var pid: std.posix.pid_t = 2;
+    while (pid < 100_000) : (pid += 1) {
+        if (c.kill(pid, @fromBackingInt(@intCast(0))) == -1 and std.posix.errno(-1) == .PERM) return pid;
+    }
+    return null;
+}
+
+test "Darwin: a process of another user is running, not gone" {
+    if (builtin.target.os.tag != .macos or c.geteuid() == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    // `launchd`, root's and the first process there is.
+    const first = DarwinProcess.capture(leave(), 1).?;
+    try testing.expect(first.alive());
+    try testing.expect((try startTime(testing.io, 1)) != null);
+    try testing.expectEqual(@as(?std.posix.pid_t, 0), access.parentOf(leave(), 1));
+
+    const pid = strangerPid() orelse return error.SkipZigTest;
+    const started = (try startTime(testing.io, pid)) orelse return error.SkipZigTest;
+    try testing.expect((try captureStarted(testing.io, pid, started + 1)) == null);
+    var held = (try captureStarted(testing.io, pid, started)) orelse return error.TestProcessGone;
+    defer held.deinit();
+    try testing.expect(held.alive());
+    // Held, and still not this process's to signal.
+    try testing.expect(!held.signal(.CONT));
+    try testing.expect(held.alive());
 }
 
 test "Darwin lineage proves the captured birth parent rather than its pid" {

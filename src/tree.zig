@@ -304,9 +304,8 @@ pub fn parentOf(sys: door.System, pid: posix.pid_t) ?posix.pid_t {
 fn parentNow(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?posix.pid_t {
     if (comptime builtin.target.os.tag == .linux) return ((try relationLinux(sys, pid)) orelse return null).ppid;
     if (comptime builtin.target.os.tag == .macos) {
-        var info: ProcBsdInfo = undefined;
-        if (sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo) }) != @sizeOf(ProcBsdInfo)) return null;
-        return @intCast(info.ppid);
+        const entry = (DarwinEntry.of(sys, pid) catch return null) orelse return null;
+        return entry.parent;
     }
     if (comptime freebsd.supported) return (freebsd.process(sys, pid) orelse return null).parent;
     return null;
@@ -596,7 +595,8 @@ pub fn adoptedAs(sys: door.System, pid: posix.pid_t) ?Adopted {
 ///
 /// The unit is the system's own and only equality means anything. **Linux**:
 /// field 22 of `/proc/<pid>/stat`, clock ticks after boot. **Darwin**:
-/// `proc_pidinfo`'s `PROC_PIDTBSDINFO`, microseconds since the epoch.
+/// `proc_pidinfo`'s `PROC_PIDTBSDINFO`, or `sysctl kern.proc` for a process
+/// of another user, microseconds since the epoch.
 /// **FreeBSD** (64-bit): `ki_start` of the process's `kinfo_proc`
 /// (`sysctl kern.proc`) less `kern.boottime`, microseconds after boot: the
 /// kernel adds that boot time to the start it keeps, and a step of the system
@@ -607,8 +607,9 @@ pub fn adoptedAs(sys: door.System, pid: posix.pid_t) ?Adopted {
 /// where there is no cheap way to ask.
 pub const StartTimeError = error{
     /// The system has no cheap way to ask: everywhere but Linux, Darwin and
-    /// 64-bit FreeBSD, or the `Io` is `conduit.testing`'s, a
-    /// simulation, whose processes are none of the system's.
+    /// 64-bit FreeBSD, on Darwin a sandbox that hides the process, or the
+    /// `Io` is `conduit.testing`'s, a simulation, whose processes are none
+    /// of the system's.
     Unsupported,
     /// This process or the system has no descriptor left to ask with, which
     /// says nothing of the process.
@@ -644,11 +645,8 @@ pub fn startOf(sys: door.System, pid: posix.pid_t) StartTimeError!?Start {
             return .{ .time = relation.start orelse return null, .ended = relation.state == 'Z' or relation.state == 'X' };
         },
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
-            var info: ProcBsdInfo = undefined;
-            // The one says a process that has ended is asked for too.
-            const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 1, &info, @sizeOf(ProcBsdInfo) });
-            if (written != @sizeOf(ProcBsdInfo)) return null;
-            return .{ .time = darwinStart(info.start_tvsec, info.start_tvusec) orelse return null, .ended = info.status == proc_status_zombie };
+            const entry = (try DarwinEntry.of(sys, pid)) orelse return null;
+            return .{ .time = entry.start orelse return null, .ended = entry.ended };
         },
         .freebsd => {
             if (!freebsd.supported) return error.Unsupported;
@@ -1010,6 +1008,79 @@ const proc_pidtbsdinfo = 3;
 /// `SZOMB` from `<sys/proc.h>`.
 const proc_status_zombie = 5;
 
+/// A process as Darwin's own tables have it, one that has ended and waits to
+/// be reaped included.
+const DarwinEntry = struct {
+    parent: posix.pid_t,
+    group: posix.pid_t,
+    /// Microseconds since the epoch; null for a time no process started at.
+    start: ?u64,
+    ended: bool,
+
+    /// The entry at `pid`, or null where no process has the number.
+    ///
+    /// `proc_pidinfo` answers for this user's processes, and for all of them
+    /// to root; it refuses the rest, which is not a process that has gone.
+    /// Those are read from the process table, which tells anybody the same.
+    fn of(sys: door.System, pid: posix.pid_t) error{Unsupported}!?DarwinEntry {
+        var info: ProcBsdInfo = undefined;
+        // The one says a process that has ended is asked for too.
+        if (sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 1, &info, @sizeOf(ProcBsdInfo) }) == @sizeOf(ProcBsdInfo)) return .{
+            .parent = @intCast(info.ppid),
+            .group = @intCast(info.pgid),
+            .start = darwinStart(info.start_tvsec, info.start_tvusec),
+            .ended = info.status == proc_status_zombie,
+        };
+        if (door.cErrno(@as(c_int, -1)) != .PERM) return null;
+        return inTable(sys, pid);
+    }
+
+    /// `sysctl kern.proc.pid`. A sandbox can refuse this one too.
+    fn inTable(sys: door.System, pid: posix.pid_t) error{Unsupported}!?DarwinEntry {
+        if (comptime @sizeOf(usize) != 8) return error.Unsupported;
+        const name = [_]c_int{ ctl_kern, kern_proc, kern_proc_pid, pid };
+        var bytes: [kinfo_size]u8 = undefined;
+        var len: usize = bytes.len;
+        if (sys.call(c.sysctl, .{ &name, name.len, &bytes, &len, null, 0 }) != 0) return error.Unsupported;
+        // No such process: the kernel answers nothing.
+        if (len != bytes.len) return null;
+        const endian = builtin.target.cpu.arch.endian();
+        const seconds = std.mem.readInt(i64, bytes[start_seconds_at..][0..8], endian);
+        const microseconds = std.mem.readInt(i32, bytes[start_microseconds_at..][0..4], endian);
+        return .{
+            .parent = std.mem.readInt(posix.pid_t, bytes[parent_at..][0..4], endian),
+            .group = std.mem.readInt(posix.pid_t, bytes[group_at..][0..4], endian),
+            .start = if (seconds < 0 or microseconds < 0) null else darwinStart(@intCast(seconds), @intCast(microseconds)),
+            .ended = bytes[status_at] == proc_status_zombie,
+        };
+    }
+
+    const ctl_kern = 1;
+    const kern_proc = 14;
+    const kern_proc_pid = 1;
+
+    // `struct kinfo_proc` from `<sys/sysctl.h>` on a 64-bit system: its size,
+    // and where `p_starttime`, `p_stat`, `e_ppid` and `e_pgid` are in it.
+    const kinfo_size = 648;
+    const start_seconds_at = 0;
+    const start_microseconds_at = 8;
+    const status_at = 36;
+    const parent_at = 560;
+    const group_at = 564;
+};
+
+test "Darwin's process table says of a process what its own entry does" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const sys = door.of(std.testing.io).?;
+    const own = sys.call(c.getpid, .{});
+    const entry = (try DarwinEntry.of(sys, own)).?;
+    try std.testing.expectEqualDeep(entry, (try DarwinEntry.inTable(sys, own)).?);
+    try std.testing.expect(entry.start != null and !entry.ended);
+    try std.testing.expectEqual(sys.call(c.getppid, .{}), entry.parent);
+    // A number past any the system gives.
+    try std.testing.expectEqual(@as(?DarwinEntry, null), try DarwinEntry.inTable(sys, std.math.maxInt(posix.pid_t)));
+}
+
 fn captureChildren(
     sys: door.System,
     gpa: std.mem.Allocator,
@@ -1130,10 +1201,17 @@ pub const DarwinProcess = struct {
 
     /// The process at `pid` if it started at `since`, from one lookup that
     /// answers the start time and stable unique process id together.
-    fn captureStarted(sys: door.System, pid: posix.pid_t, since: u64) ?DarwinProcess {
+    fn captureStarted(sys: door.System, pid: posix.pid_t, since: u64) error{Unsupported}!?DarwinProcess {
         var info: BsdInfoWithUniqueId = undefined;
         const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pidt_bsdinfowithuniqid, 0, &info, @sizeOf(BsdInfoWithUniqueId) });
-        if (written != @sizeOf(BsdInfoWithUniqueId)) return null;
+        if (written != @sizeOf(BsdInfoWithUniqueId)) {
+            if (door.cErrno(@as(c_int, -1)) != .PERM) return null;
+            // Another user's: its id first, then its start, then that the
+            // number is still that process's.
+            const process = capture(sys, pid) orelse return null;
+            const entry = (try DarwinEntry.of(sys, pid)) orelse return null;
+            return if (entry.start == since and process.alive()) process else null;
+        }
         if (info.bsd.status == proc_status_zombie) return null;
         if (darwinStart(info.bsd.start_tvsec, info.bsd.start_tvusec) != since) return null;
         return .{ .pid = pid, .sys = sys, .unique_id = info.unique.unique_id.raw() };
@@ -1158,14 +1236,14 @@ pub const DarwinProcess = struct {
         // changed version, with a bound for a process that keeps execing.
         var previous: ?i32 = null;
         for (0..3) |_| {
-            const info = process.current() orelse return false;
-            if (previous == info.unique.id_version) return false;
+            const now = process.ids() orelse return false;
+            if (previous == now.id_version) return false;
             var token: AuditToken = .{ .val = @splat(0) };
             token.val[5] = @bitCast(process.pid);
-            token.val[7] = @bitCast(info.unique.id_version);
+            token.val[7] = @bitCast(now.id_version);
             if (builtin.is_test) if (before_token_delivery.load(.acquire)) |exec| exec();
             if (sys.call(libc.proc_signal_with_audittoken, .{ &token.val, @intCast(@backingInt(sig)) }) == 0) return true;
-            previous = info.unique.id_version;
+            previous = now.id_version;
         }
         return false;
     }
@@ -1208,10 +1286,9 @@ pub const DarwinProcess = struct {
         for (pids.items) |pid| {
             if (pid <= 1 or pid == process.pid or pid == sys.call(c.getpid, .{})) continue;
             const member = DarwinProcess.capture(sys, pid) orelse continue;
-            var info: ProcBsdInfo = undefined;
-            if (sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo) }) != @sizeOf(ProcBsdInfo)) continue;
-            const started = darwinStart(info.start_tvsec, info.start_tvusec) orelse continue;
-            if (info.pgid != @as(u32, @intCast(group)) or started < since or
+            const entry = (DarwinEntry.of(sys, pid) catch return error.Unsupported) orelse continue;
+            const started = entry.start orelse continue;
+            if (entry.group != group or started < since or
                 sys.call(libc.getsid, .{pid}) != process.pid or !member.alive()) continue;
             try held.append(gpa, member);
         }
@@ -1230,19 +1307,26 @@ pub const DarwinProcess = struct {
         return waitCaptured(io, process, .of(io, timeout));
     }
 
-    /// Look up the current executable only while the stable process identity
-    /// still matches. A reused pid can never supply a new delivery token.
-    fn current(process: *const DarwinProcess) ?BsdInfoWithUniqueId {
+    /// The process's ids now, its current executable's version among them,
+    /// only while it runs and the stable process identity still matches. A
+    /// reused pid can never supply a new delivery token.
+    fn ids(process: *const DarwinProcess) ?ProcUniqueInfo {
         const sys = process.sys;
         var info: BsdInfoWithUniqueId = undefined;
         const written = sys.call(libc.proc_pidinfo, .{ process.pid, proc_pidt_bsdinfowithuniqid, 0, &info, @sizeOf(BsdInfoWithUniqueId) });
-        if (written != @sizeOf(BsdInfoWithUniqueId) or
-            !info.unique.unique_id.eql(.fromRaw(process.unique_id)) or info.bsd.status == proc_status_zombie) return null;
-        return info;
+        if (written != @sizeOf(BsdInfoWithUniqueId)) {
+            if (door.cErrno(@as(c_int, -1)) != .PERM) return null;
+            // One that now runs as another user, `sudo` among them, has not
+            // ended: the kernel keeps its entry to itself and still tells
+            // its ids. Whether it may be signalled is for the kernel to say.
+            if (DarwinEntry.of(sys, process.pid) catch null) |entry| if (entry.ended) return null;
+            if (sys.call(libc.proc_pidinfo, .{ process.pid, proc_pid_unique_info, 0, &info.unique, @sizeOf(ProcUniqueInfo) }) != @sizeOf(ProcUniqueInfo)) return null;
+        } else if (info.bsd.status == proc_status_zombie) return null;
+        return if (info.unique.unique_id.eql(.fromRaw(process.unique_id))) info.unique else null;
     }
 
     pub fn alive(process: *const DarwinProcess) bool {
-        return process.current() != null;
+        return process.ids() != null;
     }
 
     pub fn deinit(process: *DarwinProcess) void {
@@ -1965,7 +2049,7 @@ test "a captured Darwin session leader proves its group's member" {
 }
 
 pub const test_access = if (builtin.is_test) struct {
-    pub const current = DarwinProcess.current;
+    pub const ids = DarwinProcess.ids;
     pub const capture = FixtureProcess.capture;
     pub const Deadline = FixtureDeadline;
     pub const signalDescendantsGuarded = fixtureSignalDescendantsGuarded;
