@@ -221,7 +221,10 @@ on something it holds before it signals. The boot is looked at first: another
 boot's record is `.gone` without a look at any process. Then the supervisor is
 asked to end its scope and waited for, never killed, since it alone still has
 the tree's orphans; the cgroup is opened by its path and its directory's inode
-and ended whole; the child is held and its descendants proved through it. The
+and ended whole; the child is held and its descendants proved through it. A
+program may answer `SIGTERM` by starting something, so what outlives the grace
+is stopped and looked at again, until nothing new shows, before any of it is
+killed: once a parent is dead nothing proves whose its children were. The
 group it led is only looked at. Its members may have joined since, so one that
 nothing else proved makes the answer `.unproven` rather than a signal to a
 guess. The start time on FreeBSD is counted from the boot: the kernel keeps it

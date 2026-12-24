@@ -82,7 +82,7 @@ test "the descendants of this process include a child it just started" {
         for (found.items) |*process| process.deinit();
         found.deinit(allocator);
     }
-    try collect(leave(), allocator, c.getpid(), null, &found);
+    try collect(leave(), allocator, c.getpid(), .{}, &found);
     for (found.items) |process| {
         if (process.pid == child.state.spawned.pid()) return;
     }

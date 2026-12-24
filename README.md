@@ -197,7 +197,7 @@ including `output` and `Reaper`, follows the same policy.
 | --- | --- |
 | Linux with a writable cgroup | A private supervisor ends the cgroup and reaps its root and adoptees before completion. It also contains descendants that leave the cgroup. |
 | Linux without a writable cgroup | A private supervisor is the subreaper of this child alone. Normal exit, force and loss of the caller end and reap its tree, including detached orphans. |
-| macOS | Observation of lineage, without kernel enforcement. Ends the private group and observed descendants before reaping. The measured fork/registration window can let a fork followed by parent exit escape: 0/100 escapes with no added delay and 100/100 with a 20 ms observer delay in one run; counts depend on scheduling. |
+| macOS | Observation of lineage, without kernel enforcement. Ends the private group and observed descendants before reaping. The measured fork/registration window can let a fork followed by parent exit escape: 0/100 escapes with no added delay and 100/100 with a 20 ms observer delay in one run; counts depend on scheduling. A descendant that runs as another user, such as a `sudo`, cannot be ended and is waited for. |
 | Windows | The Job Object retains descendants across separate consoles and intermediate exits; every contained wait ends its members and confirms zero active processes and the Job termination notification before returning the root status. |
 | FreeBSD (64-bit) | A private supervisor is the reaper of this child's tree (`procctl(PROC_REAP_ACQUIRE)`): every descendant stays in that tree however it is reparented, and the kernel ends the whole of it at once (`PROC_REAP_KILL`) before the root's status is returned. |
 | Other POSIX systems | Ends the private group before reaping; descendants that leave it can escape. |
@@ -515,7 +515,7 @@ switch (try kept.end(io, .{})) {
 | Platform | What `end` reaches |
 | --- | --- |
 | Linux, `.contain` | The supervisor ends its scope when its owner dies, and `end` waits for it to finish. A cgroup, where there is one, is then ended whole and removed. Without one, and with the supervisor killed as well, a descendant that left both the tree and the group is out of reach. |
-| Linux, `.survive` | With a cgroup of its own, every member: `SIGTERM`, the grace, `cgroup.kill`, and the cgroup is removed. Without one, the child by its pidfd and start time and each descendant while the child still runs. |
+| Linux, `.survive` | With a cgroup of its own, every member: `SIGTERM`, the grace, `cgroup.kill`, and the cgroup is removed. Without one, the child by its pidfd and start time and each descendant while the child still runs, those it starts in the grace among them. |
 | macOS | The child by its unique process id, and each descendant while the child still runs. |
 | FreeBSD (64-bit) | `.contain`: the supervisor and all of its tree. Otherwise as macOS. |
 | Windows | The job ends the tree with the program that owned it, so the answer is `.gone`. A child that still runs as itself, by pid and creation time, is ended at once, without a grace. |

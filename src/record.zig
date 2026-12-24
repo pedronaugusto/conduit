@@ -154,7 +154,8 @@ pub const Record = struct {
     ///   `grace`, `cgroup.kill`, and the directory is removed.
     /// - **The child**, held by its number and start, with each descendant
     ///   whose parent links lead to it while it runs: `SIGTERM`, `grace`,
-    ///   `SIGKILL`.
+    ///   `SIGKILL`. What they start in the grace is found before the
+    ///   `SIGKILL`, with all of them stopped, and ended too.
     /// - **The group** it led is looked at last and never signalled: a member
     ///   left there has no proof, and makes the answer `.unproven`.
     ///

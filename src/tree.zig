@@ -174,7 +174,7 @@ fn signalDescendantsGuarded(sys: door.System, root: posix.pid_t, guard: ?*const 
         for (found.items) |*process| process.deinit();
         found.deinit(gpa);
     }
-    try collect(sys, gpa, root, in_group, &found);
+    try collect(sys, gpa, root, .{ .group = in_group }, &found);
     if (builtin.is_test) switch (snapshot_witness.load(.acquire)) {
         .none => {},
         else => |witness| {
@@ -311,30 +311,38 @@ fn parentNow(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?posix.
     return null;
 }
 
-/// Fills `into` with the descendants of `root`, each after its parent, which
-/// makes walking it backwards the deepest-first order `signalDescendants`
-/// sends in.
+/// The descendants a walk goes through and does not hold.
+const Except = struct {
+    /// Those in this process group, which its own signal reaches.
+    group: ?posix.pid_t = null,
+    /// Those held already.
+    held: []const Process = &.{},
+};
+
+/// Fills `into` with the descendants of `root` but those of `except`, each
+/// after its parent, which makes walking it backwards the deepest-first order
+/// `signalDescendants` sends in.
 fn collect(
     sys: door.System,
     gpa: std.mem.Allocator,
     root: posix.pid_t,
-    in_group: ?posix.pid_t,
+    except: Except,
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
     if (comptime builtin.target.os.tag == .linux) {
-        return collectLinux(sys, gpa, root, in_group, into);
+        return collectLinux(sys, gpa, root, except, into);
     }
     if (comptime freebsd.supported) {
-        return collectFreeBsd(sys, gpa, root, in_group, into);
+        return collectFreeBsd(sys, gpa, root, except, into);
     }
 
     var descendants: std.ArrayList(posix.pid_t) = .empty;
     defer descendants.deinit(gpa);
 
-    try captureChildren(sys, gpa, root, in_group, &descendants, into);
+    try captureChildren(sys, gpa, root, except, &descendants, into);
     var expanded: usize = 0;
     while (expanded < descendants.items.len) : (expanded += 1) {
-        try captureChildren(sys, gpa, descendants.items[expanded], in_group, &descendants, into);
+        try captureChildren(sys, gpa, descendants.items[expanded], except, &descendants, into);
     }
 }
 
@@ -346,7 +354,7 @@ fn collectFreeBsd(
     sys: door.System,
     gpa: std.mem.Allocator,
     root: posix.pid_t,
-    in_group: ?posix.pid_t,
+    except: Except,
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
     var table: std.ArrayList(freebsd.Process) = .empty;
@@ -366,7 +374,8 @@ fn collectFreeBsd(
             if (entry.parent != parent or entry.pid == parent or entry.pid <= 1 or entry.zombie) continue;
             try parents.append(gpa, entry.pid);
             // The group signal already reaches a member; only an escapee is held.
-            if (in_group) |pgid| if (entry.group == pgid) continue;
+            if (except.group) |pgid| if (entry.group == pgid) continue;
+            if (holds(except.held, entry.pid)) continue;
             try into.append(gpa, FreeBsdProcess.held(sys, entry) orelse continue);
         }
     }
@@ -377,7 +386,7 @@ fn collectLinux(
     sys: door.System,
     gpa: std.mem.Allocator,
     root: posix.pid_t,
-    in_group: ?posix.pid_t,
+    except: Except,
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
     var table = (try ProcTable.open(sys)) orelse return;
@@ -386,7 +395,8 @@ fn collectLinux(
     defer below.deinit(gpa);
     try treeFromTable(ProcTable, gpa, &table, root, &below);
     for (below.items) |record| {
-        if (in_group) |pgid| if (record.pgrp == pgid) continue;
+        if (except.group) |pgid| if (record.pgrp == pgid) continue;
+        if (holds(except.held, record.pid)) continue;
         var process = (try holdProcess(sys, record.pid)) orelse continue;
         into.append(gpa, process) catch |err| {
             process.deinit();
@@ -807,8 +817,9 @@ pub const after_kill: Duration = .literal("1s");
 /// Ends the process that started at `since` under the number `pid`, and every
 /// descendant still provably below it: each is captured while the process
 /// runs, asked with TERM, given `grace` and sent KILL through the identity it
-/// is held by, deepest first. A process whose parent links do not prove it
-/// one of them is not signalled.
+/// is held by, deepest first. What they start in the grace is looked for
+/// before the KILL and sent it too. A process whose parent links do not prove
+/// it one of them is not signalled.
 pub fn endStarted(io: std.Io, sys: door.System, pid: posix.pid_t, since: u64, grace: Duration) EndStartedError!EndedStarted {
     var root = (captureStartedProcess(sys, pid, since) catch |err| switch (err) {
         error.Unsupported => return .unproven,
@@ -821,56 +832,144 @@ pub fn endStarted(io: std.Io, sys: door.System, pid: posix.pid_t, since: u64, gr
         };
         return if (pid > 1 and there == since) error.UnableToEnd else .gone;
     };
-    defer root.deinit();
-    if (builtin.is_test and testing_hook.walk.load(.monotonic) == .full) return error.OutOfMemory;
     var storage: [64 * 1024]u8 = undefined;
     var scratch = std.heap.FixedBufferAllocator.init(&storage);
-    const gpa = scratch.allocator();
-    var found: std.ArrayList(Process) = .empty;
-    defer {
-        for (found.items) |*process| process.deinit();
-        found.deinit(gpa);
-    }
-    try collect(sys, gpa, root.pid, null, &found);
-
-    var unproven = false;
-    var proven: std.ArrayList(bool) = .empty;
-    defer proven.deinit(gpa);
-    const own = sys.call(c.getpid, .{});
-    for (found.items) |*process| {
-        const below = process.pid > 1 and process.pid != own and try provenBelow(sys, gpa, &root, process);
-        try proven.append(gpa, below);
-        if (!below and process.alive()) unproven = true;
-    }
+    var held: HeldTree = .{ .sys = sys, .gpa = scratch.allocator() };
+    defer held.deinit();
+    held.processes.append(held.gpa, root) catch |err| {
+        root.deinit();
+        return err;
+    };
+    _ = try held.look();
     // Every link above was proven against a root that was still there.
-    if (!root.alive()) return .unproven;
+    if (!held.processes.items[0].alive()) return .unproven;
 
-    var i = found.items.len;
-    while (i > 0) {
-        i -= 1;
-        if (proven.items[i]) _ = found.items[i].signal(.TERM);
+    held.signal(.TERM);
+    if (!try held.wait(io, grace)) {
+        held.settle();
+        errdefer held.signal(.CONT);
+        try held.kill();
     }
-    _ = root.signal(.TERM);
+    if (!try held.wait(io, after_kill)) return error.UnableToEnd;
+    return if (held.unproven) .unproven else .ended;
+}
 
-    const asked: Deadline = .after(io, grace);
-    for (found.items, proven.items) |*process, below| {
-        if (below) _ = try process.wait(io, asked.toTimeout());
-    }
-    _ = try root.wait(io, asked.toTimeout());
+/// A process and what is proven to be below it, each held by its identity.
+const HeldTree = struct {
+    sys: door.System,
+    gpa: std.mem.Allocator,
+    /// The root, then each process after the one it was found below, so that
+    /// walking it backwards is deepest first.
+    processes: std.ArrayList(Process) = .empty,
+    /// Something was met that runs and could not be proven to be of the tree,
+    /// or the tree could not be looked at to its end.
+    unproven: bool = false,
 
-    i = found.items.len;
-    while (i > 0) {
-        i -= 1;
-        if (proven.items[i]) try killHeld(Process, &found.items[i]);
+    fn deinit(tree: *HeldTree) void {
+        for (tree.processes.items) |*process| process.deinit();
+        tree.processes.deinit(tree.gpa);
+        tree.* = undefined;
     }
-    try killHeld(Process, &root);
 
-    const made: Deadline = .after(io, after_kill);
-    for (found.items, proven.items) |*process, below| {
-        if (below and !try process.wait(io, made.toTimeout())) return error.UnableToEnd;
+    /// Looks below everything held that still runs, and holds what is new and
+    /// proven there. Returns how many that was.
+    ///
+    /// The root is not the only place to look from: once a parent has ended,
+    /// what it left is below no other, and what that starts next is proven
+    /// only against it.
+    fn look(tree: *HeldTree) std.mem.Allocator.Error!usize {
+        if (builtin.is_test and testing_hook.walk.load(.monotonic) == .full) return error.OutOfMemory;
+        const known = tree.processes.items.len;
+        for (0..known) |i| {
+            const from = tree.processes.items[i];
+            // One below another held process is walked through from there.
+            if (!from.alive() or try tree.holdsParentOf(&from)) continue;
+            try tree.lookBelow(&from);
+        }
+        return tree.processes.items.len - known;
     }
-    if (!try root.wait(io, made.toTimeout())) return error.UnableToEnd;
-    return if (unproven) .unproven else .ended;
+
+    fn holdsParentOf(tree: *const HeldTree, process: *const Process) std.mem.Allocator.Error!bool {
+        const parent = (try parentNow(tree.sys, process.pid)) orelse return false;
+        return holds(tree.processes.items, parent);
+    }
+
+    fn lookBelow(tree: *HeldTree, from: *const Process) std.mem.Allocator.Error!void {
+        const sys = tree.sys;
+        var storage: [64 * 1024]u8 = undefined;
+        var scratch = std.heap.FixedBufferAllocator.init(&storage);
+        const gpa = scratch.allocator();
+        var found: std.ArrayList(Process) = .empty;
+        // Those before it are the tree's own, or let go of.
+        var next: usize = 0;
+        defer {
+            for (found.items[next..]) |*process| process.deinit();
+            found.deinit(gpa);
+        }
+        try collect(sys, gpa, from.pid, .{ .held = tree.processes.items }, &found);
+
+        const own = sys.call(c.getpid, .{});
+        while (next < found.items.len) : (next += 1) {
+            const process = &found.items[next];
+            if (process.pid > 1 and process.pid != own and try provenBelow(sys, gpa, from, process)) {
+                try tree.processes.append(tree.gpa, process.*);
+            } else {
+                if (process.alive()) tree.unproven = true;
+                process.deinit();
+            }
+        }
+    }
+
+    /// Finds what the tree started while it was given time to end. Everything
+    /// held is stopped first, since a stopped process starts nothing more. A
+    /// process being made as its parent is stopped shows a moment later, so
+    /// the tree is settled once two looks in a row have found nothing.
+    fn settle(tree: *HeldTree) void {
+        var quiet: u8 = 0;
+        for (0..looks_max) |_| {
+            for (tree.processes.items) |*process| _ = process.signal(.STOP);
+            quiet = if ((tree.look() catch break) == 0) quiet + 1 else 0;
+            if (quiet == 2) return;
+        }
+        tree.unproven = true;
+    }
+
+    /// For a tree that is made faster than it is found.
+    const looks_max = 16;
+
+    /// Deepest first: a parent that ends first leaves those below it to
+    /// `init`, where nothing proves them.
+    fn signal(tree: *const HeldTree, sig: posix.SIG) void {
+        var i = tree.processes.items.len;
+        while (i > 0) {
+            i -= 1;
+            _ = tree.processes.items[i].signal(sig);
+        }
+    }
+
+    fn kill(tree: *const HeldTree) error{UnableToEnd}!void {
+        var i = tree.processes.items.len;
+        while (i > 0) {
+            i -= 1;
+            try killHeld(Process, &tree.processes.items[i]);
+        }
+    }
+
+    /// Whether all of it has ended within `span`.
+    fn wait(tree: *const HeldTree, io: std.Io, span: Duration) std.Io.Cancelable!bool {
+        const deadline: Deadline = .after(io, span);
+        var ended = true;
+        for (tree.processes.items) |*process| {
+            if (!try process.wait(io, deadline.toTimeout())) ended = false;
+        }
+        return ended;
+    }
+};
+
+/// Whether `processes` has the one that runs at `pid` now.
+fn holds(processes: []const Process, pid: posix.pid_t) bool {
+    for (processes) |*process| if (process.pid == pid and process.alive()) return true;
+    return false;
 }
 
 /// Whether this process runs below the one that started at `since` under the
@@ -1085,7 +1184,7 @@ fn captureChildren(
     sys: door.System,
     gpa: std.mem.Allocator,
     parent: posix.pid_t,
-    in_group: ?posix.pid_t,
+    except: Except,
     descendants: *std.ArrayList(posix.pid_t),
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
@@ -1094,7 +1193,8 @@ fn captureChildren(
     for (descendants.items[first..]) |pid| {
         // The group signal is already a stable address for this process. Only
         // an escapee needs a separate identity retained for the later signal.
-        if (in_group) |pgid| if (sys.call(libc.getpgid, .{pid}) == pgid) continue;
+        if (except.group) |pgid| if (sys.call(libc.getpgid, .{pid}) == pgid) continue;
+        if (holds(except.held, pid)) continue;
         var process = Process.capture(sys, pid) orelse continue;
         into.append(gpa, process) catch |err| {
             process.deinit();

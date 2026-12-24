@@ -400,6 +400,31 @@ test "a tree too large to hold is not signalled by its record" {
     try expectRunning(&fixture);
 }
 
+test "what a child starts as it is asked to end is ended with it" {
+    if (windows) return error.SkipZigTest;
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    var child = try Child.spawn(gpa, io, .{
+        // `wait` is left at once for a trap, as a program in the foreground is not.
+        .argv = &.{ "/bin/sh", "-c", "trap 'sleep 30 >/dev/null 2>&1 & echo $!' TERM; sleep 30 >/dev/null 2>&1 & echo ready; while :; do wait; done" },
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    var buffer: [64]u8 = undefined;
+    var reader = child.stdoutReader(io, &buffer).?;
+    try testing.expectEqualStrings("ready", (try reader.interface.takeDelimiter('\n')).?);
+    var path: [Record.path_max]u8 = undefined;
+    const record = try recordOf(&child, &path);
+
+    try testing.expectEqual(Record.Outcome.ended, try record.end(io, .{ .grace = .fromSeconds(1) }));
+
+    // The pipe has what the child wrote before it ended.
+    const started = try std.fmt.parseInt(std.posix.pid_t, (try reader.interface.takeDelimiter('\n')).?, 10);
+    errdefer _ = c.kill(started, .KILL);
+    try testing.expectEqual(@as(?u64, null), try tree.startTime(io, started));
+}
+
 /// Leaves this process `free` descriptors to open, until `restore`.
 const Descriptors = struct {
     saved: std.posix.rlimit,
