@@ -773,7 +773,9 @@ fn captureStartedProcess(sys: door.System, pid: posix.pid_t, since: u64) Capture
                 process.deinit();
                 return err;
             };
-            if (started != since or !process.signal(@fromBackingInt(@intCast(0)))) {
+            // Asked of the pidfd, and not with signal 0, which is refused for
+            // another user's process however well it runs.
+            if (started != since or !process.alive()) {
                 process.deinit();
                 return null;
             }
@@ -825,7 +827,7 @@ pub fn endStarted(io: std.Io, sys: door.System, pid: posix.pid_t, since: u64, gr
         error.Unsupported => return .unproven,
         error.SystemResources => return error.OutOfMemory,
     }) orelse {
-        // Not held, and yet still there: one this process may not signal.
+        // Not held, and yet still there: the system gave nothing to hold it by.
         const there = startTimeOf(sys, pid) catch |err| switch (err) {
             error.Unsupported => return .unproven,
             error.SystemResources => return error.OutOfMemory,

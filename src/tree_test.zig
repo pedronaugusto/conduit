@@ -400,28 +400,41 @@ test "Darwin token delivery refreshes after a concurrent exec and refuses a diff
     try testing.expectEqual(Child.Term{ .signal = .KILL }, try child.wait(io));
 }
 
-/// A process of another user, past `launchd`, that this one may not signal.
-fn strangerPid() ?std.posix.pid_t {
-    var pid: std.posix.pid_t = 2;
+const Stranger = struct { pid: posix.pid_t, started: u64 };
+
+/// A process of another user, past the first there is, that this one may not
+/// signal. Not one as old as the boot itself, as Linux's `kthreadd` is: its
+/// start is zero, which names no process.
+fn anotherUsers() !?Stranger {
+    var pid: posix.pid_t = 2;
     while (pid < 100_000) : (pid += 1) {
-        if (c.kill(pid, @fromBackingInt(@intCast(0))) == -1 and std.posix.errno(-1) == .PERM) return pid;
+        if (c.kill(pid, @fromBackingInt(@intCast(0))) != -1 or posix.errno(-1) != .PERM) continue;
+        const started = (try startTime(std.testing.io, pid)) orelse continue;
+        if (started != 0) return .{ .pid = pid, .started = started };
     }
     return null;
 }
 
-test "Darwin: a process of another user is running, not gone" {
+test "Darwin: the first process there is, another user's, is running" {
     if (builtin.target.os.tag != .macos or c.geteuid() == 0) return error.SkipZigTest;
     const testing = std.testing;
-    // `launchd`, root's and the first process there is.
     const first = DarwinProcess.capture(leave(), 1).?;
     try testing.expect(first.alive());
     try testing.expect((try startTime(testing.io, 1)) != null);
-    try testing.expectEqual(@as(?std.posix.pid_t, 0), access.parentOf(leave(), 1));
+    try testing.expectEqual(@as(?posix.pid_t, 0), access.parentOf(leave(), 1));
+}
 
-    const pid = strangerPid() orelse return error.SkipZigTest;
-    const started = (try startTime(testing.io, pid)) orelse return error.SkipZigTest;
-    try testing.expect((try captureStarted(testing.io, pid, started + 1)) == null);
-    var held = (try captureStarted(testing.io, pid, started)) orelse return error.TestProcessGone;
+test "a process of another user is held as running, not taken for gone" {
+    switch (builtin.target.os.tag) {
+        .linux, .macos => {},
+        else => return error.SkipZigTest,
+    }
+    // Root may signal every process.
+    if (c.geteuid() == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const other = (try anotherUsers()) orelse return error.SkipZigTest;
+    try testing.expect((try captureStarted(testing.io, other.pid, other.started + 1)) == null);
+    var held = (try captureStarted(testing.io, other.pid, other.started)) orelse return error.TestProcessGone;
     defer held.deinit();
     try testing.expect(held.alive());
     // Held, and still not this process's to signal.

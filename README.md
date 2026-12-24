@@ -546,8 +546,9 @@ are there on their own, POSIX only but for `processExists` and `hostName`:
   not move it.
 - `conduit.captureStarted(io, pid, start)` holds that process: by a pidfd on
   Linux, a stable unique process id on macOS, its start on 64-bit FreeBSD. The
-  signal it sends reaches that process or nothing. It is `null` for a start
-  time that does not match.
+  signal it sends reaches that process or nothing. It is `null` where nothing
+  runs at the pid, or what does started at another time. A process this one may
+  not signal is held too: it runs, and `signal` answers `false`.
 - `conduit.processExists(io, pid)` says whether any process has an id now. One
   that has ended but is not yet reaped still has it, and a reused id is told
   apart only by the start time written down beside it.
