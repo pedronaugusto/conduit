@@ -49,18 +49,9 @@ process_id: Child.Id,
 ///
 /// On POSIX this stays meaningful after the child is reaped only as a label:
 /// the operating system may have handed the number to an unrelated process by
-/// then. On Windows it is a handle, and it is closed once the child is reaped
-/// — see `handles_open`.
+/// then. On Windows it is the process handle, open until `deinit` as the exit
+/// watch is on POSIX: a task may be waiting on it when another reaps.
 spawned: Spawned,
-/// Windows only: the handle to the child's initial thread, which
-/// `CreateProcessW` hands back and nothing else here uses. It is closed
-/// alongside `spawned`.
-thread: if (is_windows) windows.HANDLE else void,
-/// Windows only: whether `spawned` and `thread` are still open handles.
-///
-/// Reaping a child closes them, and a closed handle must not be closed again.
-/// POSIX has no such thing: a process id is a number.
-handles_open: if (is_windows) bool else void,
 /// Windows only: the job object holding the child and everything it starts.
 ///
 /// This is what makes `kill` and `killWait` reach the whole tree there, the

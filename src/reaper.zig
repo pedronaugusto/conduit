@@ -40,7 +40,8 @@
 //! The owner may go on calling `Child.kill`, `Child.killWait`, `Child.wait`
 //! and `Child.tryWait` while this runs, which is the sequence the whole thing
 //! exists for: ask `exit`, get `null`, and decide the child has had long
-//! enough. Only one of them is inside the operating system's wait at a time,
+//! enough. `Child.output` and `Child.exchange` may collect the child's output
+//! meanwhile, and answer with the term this task reaped. Only one of them is inside the operating system's wait at a time,
 //! and the one that is publishes the term to the rest — so `tryWait` answers
 //! `null` while this holds the wait, and `killWait` returns the term this
 //! task reaped rather than asking for a second one. `Child.result` documents

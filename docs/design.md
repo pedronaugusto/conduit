@@ -332,7 +332,7 @@ is reaped once however many tasks ask: the right to be inside the
 system's wait is taken with an atomic, and whoever has it publishes the term to
 the rest — so `killWait` is legal while a `Reaper` runs, which is the sequence
 the `Reaper` exists for. A separate identity claim covers the whole descendant
-walk and signal delivery, and the final reap and Windows handle closure. A
+walk and signal delivery, and the final reap. A
 wait observes the exit without holding that claim, so it can still be stopped;
 once reaped, its process or group id is never used for signalling again.
 Darwin waits retain exit notes on the fork watcher registered before the child runs, avoiding a sleeping retry when a later registration would be refused.

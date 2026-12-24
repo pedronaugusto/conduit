@@ -84,8 +84,6 @@ pub fn spawn(io: std.Io, options: contract.SpawnOptions, state: *State) contract
         .descendants = options.descendants,
         .process_id = if (is_windows) @truncate(@intFromPtr(id)) else id, // safe: a simulated process's handle is a number the simulation chose, never dereferenced
         .spawned = if (is_windows) id else .of(id),
-        .thread = if (is_windows) child.thread_handle else {},
-        .handles_open = if (is_windows) false else {},
         .job = if (is_windows) null else {},
         .job_events = if (is_windows) null else {},
         .tree_ended = if (is_windows) false else {},

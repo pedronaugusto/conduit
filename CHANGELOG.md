@@ -29,6 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- On Windows `Child.output`, `Child.exchange` and `Child.exchangeInto` return the whole output of a child that a `Reaper` or `Child.holdReap` on another task reaped meanwhile: the reap closed the process handle they wait on, and the call failed with `error.ReadFailed`. The handle now stays open until `Child.deinit`.
 - What a gone child left in its process group is told of on every system: `Record.end` answers `.unproven` on macOS and FreeBSD too, where a requested group was refused.
 
 ## [0.12.0] - 2026-12-22

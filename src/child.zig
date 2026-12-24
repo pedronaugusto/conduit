@@ -266,7 +266,7 @@ pub const Child = struct {
     /// On success the caller owns the returned `Child` and must eventually reap it
     /// (`wait`, `tryWait`, `killWait`, `output` or a `Reaper`) and call `deinit`.
     /// A `Child` that is dropped without being reaped leaves a zombie on POSIX and
-    /// an orphan plus two leaked handles on Windows.
+    /// an orphan plus a leaked process handle and job on Windows.
     ///
     /// If the program cannot be executed, this returns the error the child would
     /// have reported rather than a `Child` that exits 127: on POSIX the fork child
@@ -348,7 +348,9 @@ pub const Child = struct {
         if (state.simulated != null) {
             // The simulation holds nothing of this process's for it.
         } else if (is_windows) {
-            if (state.handles_open) child.closeHandles();
+            // Not at the reap: a task collecting the output may be waiting on
+            // it, or about to, when another task reaps.
+            state.sys.?.call(windows.CloseHandle, .{state.spawned});
             child.closeJob(io);
         } else {
             if (comptime State.supervised) if (state.supervisor) |owner| owner.close();
@@ -518,8 +520,7 @@ pub const Child = struct {
     fn waitClaimed(child: *Child, io: std.Io) WaitError!Term {
         // One implementation owns final reaping for bounded and unbounded waits.
         // A wait with no deadline still asks again whenever the system wait
-        // under it returns. Exit observation keeps the zombie (or Windows
-        // handles) intact until tryWaitClaimed takes identity.
+        // under it returns. Exit observation keeps the zombie intact until tryWaitClaimed takes identity.
         while (true) {
             const term = try child.reapWithin(io, .never);
             if (term) |ended| return ended;
@@ -979,7 +980,7 @@ pub const Child = struct {
     /// on its own leaves descendants to the chosen lifecycle policy.
     ///
     /// This does not wait for the child to exit. It shares an identity claim with
-    /// final reaping: no wait can release the pid or close the Windows handles
+    /// final reaping: no wait can release the pid or retire the Windows handle
     /// during the descendant walk or signal delivery. The child still needs
     /// reaping when this returns, unless another task has already done it.
     ///
@@ -2443,13 +2444,6 @@ pub const Child = struct {
     // Windows.
     //======================================================================
 
-    fn closeHandles(child: *Child) void {
-        const sys = child.state.sys;
-        sys.?.call(windows.CloseHandle, .{child.state.spawned});
-        sys.?.call(windows.CloseHandle, .{child.state.thread});
-        child.state.handles_open = false;
-    }
-
     /// Closes the job under the selected lifecycle policy. Idempotent.
     fn closeJob(child: *Child, io: std.Io) void {
         const sys = child.state.sys;
@@ -2483,7 +2477,6 @@ pub const Child = struct {
         if (completed == null) return null;
         if (child.state.descendants == .contain or child.state.end_descendants)
             child.state.scope_complete = true;
-        child.closeHandles();
         child.publish(term);
         return term;
     }
@@ -3011,7 +3004,7 @@ pub const Child = struct {
     }
 
     test "Child lifecycle cannot be read or rewritten through public fields" {
-        inline for (.{ "id", "thread", "handles_open", "job", "job_events", "tree_ended", "pgid", "forks", "cgroup", "term", "reaped", "reaping", "identity", "identity_retired" }) |name| {
+        inline for (.{ "id", "spawned", "job", "job_events", "tree_ended", "pgid", "forks", "cgroup", "term", "reaped", "reaping", "identity", "identity_retired" }) |name| {
             try std.testing.expect(!@hasField(Child, name));
         }
     }

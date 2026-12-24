@@ -515,8 +515,6 @@ fn started(
         .descendants = options.descendants,
         .process_id = pid,
         .spawned = .of(pid),
-        .thread = {},
-        .handles_open = {},
         .job = {},
         .job_events = {},
         .tree_ended = {},

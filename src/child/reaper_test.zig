@@ -2,13 +2,12 @@ const builtin = @import("builtin");
 const std = @import("std");
 const reap = @import("../testing/support.zig").reap;
 const Deadline = @import("../deadline.zig").Deadline;
-const windows = std.os.windows;
 const c = std.c;
 const is_windows = builtin.target.os.tag == .windows;
 const Child = @import("../child.zig").Child;
-const win32 = @import("win32");
 const access = @import("../child.zig").test_access;
 const Reaper = @import("../reaper.zig").Reaper;
+const shakedown = @import("shakedown");
 const Observer = struct {
     reaper: *Reaper,
     retired: bool = false,
@@ -21,10 +20,8 @@ const Observer = struct {
         // paused. With a held identity it must leave the status and handles
         // alone until delivery resumes.
         _ = probe.reaper.waitTimeout(std.testing.io, Deadline.within(.fromMilliseconds(20))) catch {};
-        probe.retired = child.state.reaped.load(.acquire) == .reaped or if (is_windows) retired: {
-            var code: windows.DWORD = undefined;
-            break :retired win32.GetExitCodeProcess(child.state.spawned, &code) == .FALSE;
-        } else c.kill(child.state.spawned.pid(), @fromBackingInt(@intCast(0))) != 0 and c.errno(@as(c_int, -1)) == .SRCH;
+        probe.retired = child.state.reaped.load(.acquire) == .reaped or
+            if (is_windows) false else c.kill(child.state.spawned.pid(), @fromBackingInt(@intCast(0))) != 0 and c.errno(@as(c_int, -1)) == .SRCH;
     }
 };
 test "a Reaper cannot retire the identity while kill is delivering a signal" {
@@ -110,4 +107,76 @@ test "output leaves the reap to the task that holds it" {
     const result = try output.result.?;
     try testing.expectEqual(term, result.term());
     try testing.expectEqualStrings("done\n", result.stdout());
+}
+
+/// Holds the first write to a sink until it is let go on.
+const SinkGate = struct {
+    taking: std.Io.Event = .unset,
+    go: std.Io.Event = .unset,
+    hook: shakedown.Hook = .{ .run = hold },
+
+    fn hold(hook: *shakedown.Hook, base: std.Io) void {
+        const gate: *SinkGate = @fieldParentPtr("hook", hook);
+        gate.taking.set(base);
+        gate.go.waitUncancelable(base);
+    }
+};
+
+const StoppedRun = struct {
+    child: *Child,
+    sinks: Child.Sinks,
+    result: ?(Child.ExchangeIntoError!Child.Ended) = null,
+
+    fn run(stopped: *StoppedRun) std.Io.Cancelable!void {
+        stopped.result = stopped.child.exchangeInto(std.testing.io, "", stopped.sinks, .{ .timeout = Deadline.within(.fromMilliseconds(10_000)) });
+    }
+};
+
+test "a child reaped by another task while a sink is busy keeps its output and its term" {
+    const testing = std.testing;
+    const io = testing.io;
+
+    var child = try Child.spawn(testing.allocator, io, .{
+        .argv = if (is_windows) &.{ "cmd.exe", "/c", "echo done" } else &.{ "/bin/sh", "-c", "echo done" },
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    const held = child.holdReap(io).?;
+    var released = false;
+    defer if (!released) held.release(io);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "said", .{});
+    defer file.close(io);
+    var gate: SinkGate = .{};
+    const gated = try shakedown.FaultIo.init(testing.allocator, io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .file_write_streaming, .n = 1 } },
+        .fault = .{ .call = .{ .hook = &gate.hook } },
+    }} });
+    defer gated.deinit();
+    // With no buffer, so each read is written as it lands.
+    var sink = file.writerStreaming(gated.io(), &.{});
+    var dropped: std.Io.Writer.Discarding = .init(&.{});
+    var stopped: StoppedRun = .{ .child = &child, .sinks = .{ .stdout = &sink.interface, .stderr = &dropped.writer } };
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    defer gate.go.set(io);
+    try group.concurrent(io, StoppedRun.run, .{&stopped});
+    try gate.taking.wait(io);
+
+    // The run is in its sink, not in its wait: the child ends and is reaped
+    // here, and the run looks for its end only afterwards.
+    const term = try held.wait(io);
+    held.release(io);
+    released = true;
+    gate.go.set(io);
+    try group.await(io);
+
+    const ended = try stopped.result.?;
+    try testing.expectEqual(term, ended.term);
+    try testing.expect(!ended.timed_out);
+    var said: [32]u8 = undefined;
+    try testing.expectEqualStrings(if (is_windows) "done\r\n" else "done\n", try tmp.dir.readFile(io, "said", &said));
 }

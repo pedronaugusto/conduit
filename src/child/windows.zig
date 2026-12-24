@@ -112,6 +112,9 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     if (sys.call(win32.ResumeThread, .{information.hThread}) == std.math.maxInt(windows.DWORD)) {
         return createError(sys);
     }
+    // The child runs and nothing fails from here; its first thread is not
+    // spoken of again.
+    sys.call(windows.CloseHandle, .{information.hThread});
 
     plan.closeChildSide(io);
     return started(sys, state, options, information, job, &plan);
@@ -132,11 +135,9 @@ fn started(
         .descendants = options.descendants,
         .process_id = information.dwProcessId,
         .spawned = information.hProcess,
-        .thread = information.hThread,
         .job = job.handle,
         .job_events = job.events,
         .tree_ended = false,
-        .handles_open = true,
         // `CREATE_NEW_PROCESS_GROUP` makes a group whose id is the process id,
         // which is what `GenerateConsoleCtrlEvent` is addressed to.
         .pgid = if (options.detach) information.dwProcessId else null,
