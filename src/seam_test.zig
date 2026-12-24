@@ -148,6 +148,7 @@ fn everyEntry(io: Io) !void {
         var records: [1]conduit.console.InputRecord = undefined;
         try testing.expectError(error.Unsupported, conduit.console.peekInput(io, handle, &records));
         try testing.expectError(error.Unsupported, conduit.console.readInput(io, handle, &records));
+        try testing.expectError(error.Unsupported, conduit.console.waitInput(io, handle, .{ .duration = .{ .raw = .zero, .clock = .awake } }));
     }
 }
 

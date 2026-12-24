@@ -65,7 +65,9 @@ pub const WaitInputError = error{
     Unexpected,
     /// The task was cancelled.
     Canceled,
-    /// The system is not Windows, which alone has a console.
+    /// The system is not Windows, which alone has a console; or the `Io` is
+    /// a simulation, `conduit.testing`'s or reactor's, whose console is none
+    /// of the system's.
     Unsupported,
 };
 
@@ -89,10 +91,12 @@ pub fn readInput(io: std.Io, handle: windows.HANDLE, buffer: []InputRecord) Inpu
 }
 
 fn waitWindows(io: std.Io, handle: windows.HANDLE, timeout: std.Io.Timeout) WaitInputError!WaitResult {
+    // The wait is reactor's, which knows its own simulation and not conduit's.
+    _ = door.of(io) orelse return error.Unsupported;
     reactor.wait(io, .{ .object = handle }, timeout) catch |err| return switch (err) {
         error.Timeout => .timed_out,
         error.Canceled => error.Canceled,
-        error.Unsupported => unreachable, // unreachable: reactor waits on a Windows object on every `Io`
+        error.Unsupported => error.Unsupported,
         error.Unexpected => error.Unexpected,
     };
     return .ready;

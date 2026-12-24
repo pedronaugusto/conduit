@@ -46,6 +46,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On macOS a contained child whose descendant could not be watched, the system being short of memory, is waited for and ended, and reported with `error.Unexpected`: the wait, and `Child.deinit`, never returned.
 - On Linux `Child.memory` answers for a running child whose user is in many hundreds of groups, where it returned `error.ProcessEnded`: the status is read whole, not its first 8 KiB.
 - On Linux with glibc 2.34 or later `Child.spawn` of a detached child on a pair that is another session's controlling terminal is `error.ControllingTerminalFailed`, as with musl and on every other system. It started the child with no controlling terminal, so that a Ctrl-C written to the master never reached it.
+- On Windows `conduit.console.waitInput` under `conduit.testing`'s `Io` is `error.Unsupported`, as `peekInput` and `readInput` are: it waited on the machine's own console.
 - What a gone child left in its process group is told of on every system: `Record.end` answers `.unproven` on macOS and FreeBSD too, where a requested group was refused.
 
 ## [0.12.0] - 2026-12-22
