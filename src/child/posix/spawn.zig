@@ -225,8 +225,7 @@ pub fn spawn(
         // The kernel gives a terminal to the session that opens it only while
         // no other has it, and says nothing where one has: the fork child
         // asks for it, and is told.
-        const master = options.stdio.pty.readHandle() orelse return null;
-        if (sys.call(libc.tcgetsid, .{master}) >= 0) return null;
+        if (sys.call(libc.tcgetsid, .{options.stdio.pty.readHandle().?}) >= 0) return null;
         // ttyname_r(3) writes the terminal's name, NUL-terminated, where it answers 0
         if (sys.call(libc.ttyname_r, .{ slave, &terminal_name, terminal_name.len }) != 0) return null;
     }

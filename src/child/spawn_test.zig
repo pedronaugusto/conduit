@@ -3833,6 +3833,16 @@ test "a pair whose terminal end is closed starts no child" {
     }));
 }
 
+test "a pair whose master is closed starts no child" {
+    var pty = try Pty.open(gpa, io, .{ .rows = 24, .cols = 80 });
+    defer pty.close(io);
+    pty.closeMaster(io);
+    try testing.expectError(error.ControllingTerminalFailed, Child.spawn(gpa, io, .{
+        .argv = &script.sleep_forever,
+        .stdio = .{ .pty = &pty },
+    }));
+}
+
 test "a working directory that is not there is an error" {
     const missing = if (is_windows)
         "C:\\conduit-no-such-directory\\at-all"

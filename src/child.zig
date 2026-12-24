@@ -289,6 +289,11 @@ pub const Child = struct {
         // of its own on Windows.
         if (options.cwd) |dir| if (std.mem.findScalar(u8, dir, 0) != null) return error.BadWorkingDirectory;
         if (options.environ) |map| for (map.values()) |value| if (std.mem.findScalar(u8, value, 0) != null) return error.Unsupported;
+        // The child's `pty` is the pair's master, so there has to be one.
+        switch (options.stdio) {
+            .pty => |pty| if (pty.readHandle() == null) return error.ControllingTerminalFailed,
+            else => {},
+        }
         if (options.parent_death_signal != null and builtin.target.os.tag != .linux) return error.Unsupported;
         var configured = options;
         // A channel's end is one more extra file, after the caller's: the
