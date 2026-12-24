@@ -437,8 +437,9 @@ test "a process of another user is held as running, not taken for gone" {
     var held = (try captureStarted(testing.io, other.pid, other.started)) orelse return error.TestProcessGone;
     defer held.deinit();
     try testing.expect(held.alive());
-    // Held, and still not this process's to signal.
-    try testing.expect(!held.signal(.CONT));
+    // Held, and still not this process's to signal. Not asked with `CONT`,
+    // which any process may send to one of its own session.
+    try testing.expect(!held.signal(.WINCH));
     try testing.expect(held.alive());
 }
 
