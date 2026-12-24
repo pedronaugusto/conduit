@@ -322,9 +322,11 @@ workspace the kill section describes. A `Record` and its text take no
 allocation, and a cgroup opened by one is held in fixed storage. `Orphans` keeps its
 lists with the allocator it is given until `deinit`, from spawns on any
 thread, so that one must be thread-safe. Every other heap allocation made by
-the package uses an allocator the caller passed, with one exception that runs
-on a task of its own: the Darwin lineage observer of a contained spawn, which
-uses `std.heap.page_allocator`. `Pty.open` retains its allocator
+the package uses an allocator the caller passed, but for three that use
+`std.heap.page_allocator`: the Darwin lineage observer of a contained spawn,
+which runs on a task of its own, the process table a walk reads on FreeBSD, and
+the list a FreeBSD supervisor keeps of a tree of more than 64 processes, in its
+own process. `Pty.open` retains its allocator
 for Windows geometry until every end of the pair closes; POSIX uses no
 allocation. `spawnShell` forwards its allocator, which must outlive the
 Shell on Windows. Other operations use

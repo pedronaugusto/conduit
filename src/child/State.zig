@@ -125,7 +125,7 @@ reaping: aegis.BlockingGuarded(bool) = .init(false),
 reap_returned: aegis.Condition = .init(),
 /// The right to use or retire the OS identity. Signalling holds it for the
 /// whole tree walk and delivery; reaping holds it only for the final,
-/// nonblocking wait, handle closure and publication. Waiting for an exit
+/// nonblocking wait and publication. Waiting for an exit
 /// never holds it, so a child being waited for can still be killed.
 ///
 /// Not an `aegis.Guarded`, but a `spin.Lock` on an aegis cell (an OS

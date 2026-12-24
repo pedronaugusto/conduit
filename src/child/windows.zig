@@ -561,8 +561,9 @@ fn childHandles(sys: door.System, plan: *const Plan) [3]?windows.HANDLE {
 /// Private inheritable copies of the handles one spawn gives its child, a
 /// console's among them: since Windows 8 those are handles like any other, in
 /// the table of the process that has them, and a child that shares the console
-/// still has only the ones it is given. No flag on a caller-owned handle is ever changed, so concurrent
-/// spawns cannot observe or restore one another's temporary state.
+/// still has only the ones it is given. No flag on a caller-owned handle is
+/// ever changed, so concurrent spawns cannot observe or restore one another's
+/// temporary state.
 const ChildHandles = struct {
     sys: door.System,
     given: [3]?windows.HANDLE,

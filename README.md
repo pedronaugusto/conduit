@@ -230,8 +230,9 @@ tree; `PROC_REAP_KILL` signals that tree in one call, nothing it forks
 meanwhile escaping; `PROC_REAP_STATUS` counts what is left. FreeBSD has no
 signalfd, so one kqueue wakes it for the command socket and for every
 catchable signal, which it blocks.
-All cleanup descriptors are reserved before the root runs; cleanup allocates
-nothing. Startup failure refuses the spawn. Lost supervisor status is
+All cleanup descriptors are reserved before the root runs. Cleanup allocates
+nothing on Linux; on FreeBSD the supervisor maps pages of its own for the list
+of a tree of more than 64 processes. Startup failure refuses the spawn. Lost supervisor status is
 `Unexpected`, never an invented root exit.
 
 A force ends the cgroup first where one is writable, then the adoption scope.
