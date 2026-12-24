@@ -183,13 +183,6 @@
         "P007"
       ],
       "reason": "waiting for a child: the system's wait calls"
-    },
-    {
-      "file": "src/trace.zig",
-      "rules": [
-        "P007"
-      ],
-      "reason": "the diagnostic trace's switch, read from the process environment"
     }
   ],
   "test_inputs": [
