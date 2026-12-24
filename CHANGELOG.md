@@ -30,6 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- On macOS and FreeBSD a process waited for by its record, by `Record.end` or a captured identity, has ended when the wait returns: kqueue tells of an exit a moment before the process is out of the table, so what looked next could still find it running.
 - On Windows `Child.output`, `Child.exchange` and `Child.exchangeInto` return the whole output of a child that a `Reaper` or `Child.holdReap` on another task reaped meanwhile: the reap closed the process handle they wait on, and the call failed with `error.ReadFailed`. The handle now stays open until `Child.deinit`.
 - A contained child on Linux and 64-bit FreeBSD whose tree holds a process the caller may not signal, such as an orphaned `sudo`, completes once that process has ended: `Child.wait`, `Child.killWait` and `Child.deinit` never returned, the processes listed after it were neither ended nor reaped, and a `.terminate` it refused ended the whole scope. A supervisor whose caller has gone no longer spins while it waits for one. A child that is such a process itself gives its own term, where the wait for it was `error.Unexpected`.
 - On Linux `Child.kill`, `Record.end`, `CapturedPid.signalDescendants` and `CapturedPid.signalGroupSince` return `error.OutOfMemory` when there is no descriptor left to hold a process of the tree by. They passed over it as one that had ended and reported success while it ran on; `Record.end` signals nothing then, and can be called again.

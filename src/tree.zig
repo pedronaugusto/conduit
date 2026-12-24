@@ -249,7 +249,10 @@ fn waitCaptured(io: std.Io, process: *const Process, deadline: Deadline) std.Io.
         error.Unsupported => unreachable, // unreachable: reactor waits on a process and a descriptor's readability everywhere
         error.Unexpected => return lookCaptured(io, process, deadline),
     };
-    return true;
+    if (builtin.target.os.tag == .linux) return true;
+    // kqueue tells of an exit while the process is still in it: what asks
+    // next would find it running. Nothing stops it any more.
+    return lookCaptured(io, process, .after(io, after_kill));
 }
 
 /// `waitCaptured` with nothing to wait on: no descriptor announces the end
