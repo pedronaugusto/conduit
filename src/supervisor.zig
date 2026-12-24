@@ -168,12 +168,15 @@ pub fn run(sys: door.System, root: posix.pid_t, commands: posix.fd_t, detached: 
     var ending = false;
     var root_ended = false;
     var failed = false;
+    // Until the caller's end has closed. A closed end is always ready, so a
+    // poll that went on watching it would never pause.
+    var listening = true;
     var empty_looks: u8 = 0;
     while (true) {
         var command: ?posix.SIG = null;
         var cgroup_signalled = false;
         var pollfds = [_]linux.pollfd{
-            .{ .fd = commands, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = if (listening) commands else -1, .events = linux.POLL.IN, .revents = 0 },
             .{ .fd = prepared.signals, .events = linux.POLL.IN, .revents = 0 },
         };
         const ready = sys.call(linux.poll, .{ &pollfds, pollfds.len, if (ending) 5 else -1 });
@@ -187,10 +190,13 @@ pub fn run(sys: door.System, root: posix.pid_t, commands: posix.fd_t, detached: 
         if (door.linuxErrno(ready) == .SUCCESS and pollfds[0].revents & (linux.POLL.IN | linux.POLL.HUP) != 0) {
             var byte: u8 = 0;
             const n = sys.call(c.read, .{ commands, std.mem.asBytes(&byte).ptr, 1 });
-            if (n == 0) ending = true else if (n == 1) {
+            if (n == 1) {
                 command = @fromBackingInt(@intCast(byte & 127));
                 cgroup_signalled = byte & 128 != 0;
                 if (command.? == .KILL) ending = true;
+            } else if (n == 0 or door.cErrno(@as(c_int, -1)) != .INTR) {
+                listening = false;
+                ending = true;
             }
         }
         var info = std.mem.zeroes(linux.siginfo_t);
@@ -316,10 +322,16 @@ pub fn runFreeBsd(sys: door.System, root: posix.pid_t, commands: posix.fd_t, det
             } else if (event.filter == c.EVFILT.READ) {
                 var byte: u8 = 0;
                 const n = sys.call(c.read, .{ commands, std.mem.asBytes(&byte).ptr, 1 });
-                if (n == 0) ending = true else if (n == 1) {
+                if (n == 1) {
                     command = @fromBackingInt(@intCast(byte & 127));
                     cgroup_signalled = byte & 128 != 0;
                     if (command.? == .KILL) ending = true;
+                } else if (n == 0 or door.cErrno(@as(c_int, -1)) != .INTR) {
+                    // The caller's end has closed, and stays ready: a queue
+                    // that went on watching it would never pause.
+                    ending = true;
+                    const unwatch = [_]c.Kevent{.{ .ident = @intCast(commands), .filter = c.EVFILT.READ, .flags = c.EV.DELETE, .fflags = 0, .data = 0, .udata = 0 }};
+                    _ = sys.call(c.kevent, .{ queue, &unwatch, unwatch.len, &none, 0, null });
                 }
             }
         }
@@ -404,9 +416,18 @@ fn visitChildren(sys: door.System, fd: posix.fd_t, root: posix.pid_t, signal: ?p
     return left;
 }
 
+/// One direct child: signalled, unless the group's signal reached it, and
+/// reaped once it has ended. Answers 1 while it is there.
+///
+/// A signal the kernel refuses is not a failure of the scope. A set-user-ID
+/// program may be refused to an unprivileged supervisor, running or as a
+/// zombie, and still ends in its own time: it is left in the count until it
+/// has, and the ones listed after it are visited all the same.
 fn visit(sys: door.System, pid: posix.pid_t, signal: ?posix.SIG, signalled_group: ?posix.pid_t) error{Unexpected}!usize {
     const already_signalled = if (signalled_group) |group| sys.call(libc.getpgid, .{pid}) == group else false;
-    if (signal) |sig| if (!already_signalled and sys.call(c.kill, .{ pid, sig }) < 0 and door.cErrno(@as(c_int, -1)) != .SRCH) return error.Unexpected;
+    if (signal) |sig| if (!already_signalled) {
+        _ = sys.call(c.kill, .{ pid, sig });
+    };
     var status: c_int = 0;
     while (true) {
         const rc = sys.call(c.waitpid, .{ pid, &status, c.W.NOHANG });

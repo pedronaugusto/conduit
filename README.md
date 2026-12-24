@@ -211,6 +211,9 @@ cannot stop it; a catchable stop sent directly to it ends its scope. The
 supervisor holds the root unreaped while ending and reaping
 all adoptees, including each new generation adopted during cleanup. It uses
 signalfd and the caller's command socket while idle, without a polling timer.
+A process the supervisor may not signal, such as a `sudo` the root left
+running, is not ended by it: the scope is complete once that process has ended
+by itself, and the others do not wait for it.
 
 On 64-bit FreeBSD the supervisor is the same process with the kernel's reaper
 for its scope: `procctl(PROC_REAP_ACQUIRE)` before the root starts, so a

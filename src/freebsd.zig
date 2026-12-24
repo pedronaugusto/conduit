@@ -299,13 +299,17 @@ pub fn reaperPids(sys: door.System, into: []ReaperPid) ?[]ReaperPid {
 
 /// Sends `sig` to every process of this reaper's tree, at once, in the
 /// kernel: nothing the tree forks meanwhile escapes it. True when the tree
-/// was reached or was already empty.
+/// was reached, but for a process this one may not signal, or was already
+/// empty.
 pub fn reaperKill(sys: door.System, sig: posix.SIG) bool {
     comptime std.debug.assert(supported);
     var request = std.mem.zeroes(ReaperKill);
     request.sig = @intCast(@backingInt(sig));
     if (sys.call(libc.procctl, .{ p_pid, sys.call(c.getpid, .{}), proc_reap_kill, &request }) == 0) return true;
-    return door.cErrno(@as(c_int, -1)) == .SRCH;
+    return switch (door.cErrno(@as(c_int, -1))) {
+        .SRCH, .PERM => true,
+        else => false,
+    };
 }
 
 /// `kern.boot_id` as a UUID's text: sixteen random bytes the kernel draws
