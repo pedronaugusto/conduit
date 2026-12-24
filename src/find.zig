@@ -223,3 +223,18 @@ test "a Windows program path refuses directories and batch files" {
         if (is_windows) try testing.expect(try findProgram(testing.allocator, io, &.init(testing.allocator), path) == null);
     }
 }
+
+test "a system out of resources ends the search, on every system, and is not a program that is not there" {
+    const testing = std.testing;
+    const FaultIo = @import("shakedown").FaultIo;
+    var environ: std.process.Environ.Map = .init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("PATH", if (is_windows) "C:\\Windows" else "/usr/bin:/bin");
+    const faults = try FaultIo.init(testing.allocator, testing.io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirStatFile, .n = 1 } },
+        .fault = .{ .fail = error.SystemResources },
+    }} });
+    defer faults.deinit();
+    const name = if (is_windows) "cmd" else "sh";
+    try testing.expectError(error.SystemResources, findProgram(testing.allocator, faults.io(), &environ, name));
+}

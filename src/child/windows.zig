@@ -332,6 +332,7 @@ fn applicationName(
         defer _ = io.swapCancelProtection(protection);
         break :found findBare(arena, io, program, environment) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.SystemResources => return error.SystemResources,
             error.Canceled => aegis.assert.never("the search runs with cancelation blocked"),
         };
     } orelse return error.FileNotFound;
@@ -341,19 +342,22 @@ fn applicationName(
 /// Where a bare program name resolves for a child given `environment`: the
 /// directory of this executable, the current directory, the system
 /// directories, then that environment's `PATH`, with `.exe` supplied when the
-/// name has no extension. `findProgram` asks the same question.
+/// name has no extension. `findProgram` asks the same question. A system out
+/// of memory or handles says nothing about where the program is, so that ends
+/// the search with `error.SystemResources` rather than passing a place over.
 pub fn findBare(
     arena: Allocator,
     io: std.Io,
     program: []const u8,
     environment: *const std.process.Environ.Map,
-) (Allocator.Error || std.Io.Cancelable)!?[]const u8 {
+) (Allocator.Error || std.Io.Cancelable || error{SystemResources})!?[]const u8 {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // A directory that cannot be had is left out of the search; a cancel is returned.
     const executable_dir: ?[]const u8 = if (std.process.executableDirPath(io, &path_buffer)) |len|
         try arena.dupe(u8, path_buffer[0..len])
     else |err| switch (err) {
         error.Canceled => return error.Canceled,
+        error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.SystemResources,
         else => null,
     };
     const current_dir: ?[]const u8 = if (std.process.currentPath(io, &path_buffer)) |len|
@@ -379,6 +383,7 @@ pub fn findBare(
     for (list) |candidate| {
         const stat = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
+            error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.SystemResources,
             else => continue,
         };
         if (stat.kind == .directory) continue;
