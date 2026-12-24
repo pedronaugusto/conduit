@@ -40,6 +40,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux `Child.kill` asks a child in a cgroup to end when the cgroup has more members than it can hold: it returned `error.OutOfMemory` with nothing sent, so `Child.killWait` and `Reaper.kill` waited out the grace of a child that had been asked nothing.
 - On Linux `Child.waitTree` keeps to a timeout given as a duration while the state of the child's cgroup changes: each change began the duration again.
 - On Linux a spawn short of descriptors or memory no longer leaves every later child of the process without a cgroup, and `Child.waitTree` with `error.Unsupported` for each: only a refusal that will last is remembered.
+- On FreeBSD `Child.kill` with a request such as `.terminate` reaches every process that has left a contained child's tree and group: one past the first 64 processes of the tree was sent nothing, and was not reaped until the child had ended.
 - What a gone child left in its process group is told of on every system: `Record.end` answers `.unproven` on macOS and FreeBSD too, where a requested group was refused.
 
 ## [0.12.0] - 2026-12-22

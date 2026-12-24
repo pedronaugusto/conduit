@@ -306,6 +306,7 @@ pub fn runFreeBsd(sys: door.System, root: posix.pid_t, commands: posix.fd_t, det
     if (failed) ending = true;
     var root_ended = false;
     var empty_looks: u8 = 0;
+    var tree: ReaperTree = .{};
     const brief = aegis.units.Duration(.millisecond, u32).fromRaw(5).toTimespec(c.timespec);
     while (true) {
         var command: ?posix.SIG = null;
@@ -349,7 +350,7 @@ pub fn runFreeBsd(sys: door.System, root: posix.pid_t, commands: posix.fd_t, det
         };
         if (ending and !freebsd.reaperKill(sys, .KILL)) failed = true;
         const adopted_signal = if (ending) null else if (cgroup_signalled) null else command;
-        const left = visitTree(sys, root, adopted_signal, if (detached and !root_ended and !ending) root else null) catch {
+        const left = visitTree(sys, &tree, ending, root, adopted_signal, if (detached and !root_ended and !ending) root else null) catch {
             failed = true;
             ending = true;
             continue;
@@ -370,15 +371,40 @@ pub fn runFreeBsd(sys: door.System, root: posix.pid_t, commands: posix.fd_t, det
     sys.call(c._exit, .{0});
 }
 
+/// The processes of the supervisor's reaper tree, as the kernel lists them:
+/// every one, its children's children too, the newest first, as many as there
+/// is room for. A list cut short would leave the oldest adoptees out of every
+/// pass, unasked by a request and unreaped, so the room is made larger until
+/// the whole list fits.
+const ReaperTree = struct {
+    first: [64]freebsd.ReaperPid = undefined,
+    /// Pages of this process's own, once `first` has been too small. They go
+    /// with the process.
+    more: []freebsd.ReaperPid = &.{},
+
+    /// The list now. One that is `ending` is given no more room: its tree has
+    /// been sent the kill, and what has been listed is reaped and makes way.
+    fn list(tree: *ReaperTree, sys: door.System, ending: bool) error{Unexpected}![]const freebsd.ReaperPid {
+        while (true) {
+            const room: []freebsd.ReaperPid = if (tree.more.len != 0) tree.more else &tree.first;
+            const entries = freebsd.reaperPids(sys, room) orelse return error.Unexpected;
+            const cut = entries[entries.len - 1].flags & freebsd.ReaperPid.valid != 0;
+            if (!cut or ending) return entries;
+            // One system call and no lock: this process is a fork's child.
+            const pages = std.heap.page_allocator;
+            const larger = pages.alloc(freebsd.ReaperPid, room.len * 4) catch return entries;
+            if (tree.more.len != 0) pages.free(tree.more);
+            tree.more = larger;
+        }
+    }
+};
+
 /// One pass over the reaper's own children but the root: each is signalled
 /// (unless the group signal reached it) and reaped once it has ended. Answers
 /// how many processes are left in the tree besides the root, which stays
-/// unreaped until the end. The kernel copies up to 64 children a pass;
-/// a larger tree is visited over the passes that follow.
-fn visitTree(sys: door.System, root: posix.pid_t, signal: ?posix.SIG, signalled_group: ?posix.pid_t) error{Unexpected}!usize {
-    var entries: [64]freebsd.ReaperPid = undefined;
-    const pids = freebsd.reaperPids(sys, &entries) orelse return error.Unexpected;
-    for (pids) |entry| {
+/// unreaped until the end.
+fn visitTree(sys: door.System, tree: *ReaperTree, ending: bool, root: posix.pid_t, signal: ?posix.SIG, signalled_group: ?posix.pid_t) error{Unexpected}!usize {
+    for (try tree.list(sys, ending)) |entry| {
         if (entry.flags & freebsd.ReaperPid.valid == 0 or entry.flags & freebsd.ReaperPid.child == 0) continue;
         if (entry.pid == root or entry.pid <= 1) continue;
         _ = try visit(sys, entry.pid, signal, signalled_group);

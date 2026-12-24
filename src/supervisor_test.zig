@@ -147,3 +147,80 @@ test "a scope ends once a process its supervisor may not signal has ended, and t
     try t.expectEqual(@as(u32, 0), answer.failed);
     try t.expectEqual(@as(u32, @backingInt(posix.SIG.KILL)), answer.status & 0x7f);
 }
+
+test "a request reaches the oldest adoptee of a tree of many processes" {
+    if (comptime !supervisor.supported or on_linux) return error.SkipZigTest;
+    const ends = try supervisor.channel(leave());
+    defer _ = c.close(ends[0]);
+    defer _ = c.close(ends[1]);
+    const Scope = extern struct { root: posix.pid_t, adoptee: posix.pid_t };
+    const owner_pid = c.fork();
+    if (owner_pid < 0) return error.SystemResources;
+    if (owner_pid == 0) {
+        _ = c.close(ends[0]);
+        const prepared = switch (supervisor.prepareFreeBsd(leave())) {
+            .ready => |value| value,
+            .failed => c._exit(1),
+        };
+        const root = c.fork();
+        if (root < 0) c._exit(2);
+        if (root == 0) manyBelow(ends[1]);
+        supervisor.runFreeBsd(leave(), root, ends[1], false, prepared);
+    }
+    var owner = try hold(owner_pid);
+    defer owner.deinit();
+    defer {
+        // The scope's own end first, so that nothing of it is left behind.
+        _ = c.write(ends[0], &[1]u8{@intCast(@backingInt(posix.SIG.KILL))}, 1);
+        _ = owner.wait(t.io, Deadline.within(.fromSeconds(5))) catch false;
+        _ = owner.signal(.KILL);
+        var status: c_int = 0;
+        while (c.waitpid(owner_pid, &status, 0) < 0 and c.errno(@as(c_int, -1)) == .INTR) {}
+    }
+    var scope: Scope = undefined;
+    try t.expectEqual(@as(isize, @sizeOf(Scope)), c.read(ends[0], std.mem.asBytes(&scope).ptr, @sizeOf(Scope)));
+    var root = try hold(scope.root);
+    defer root.deinit();
+    var adoptee = try hold(scope.adoptee);
+    defer adoptee.deinit();
+
+    try t.expectEqual(@as(isize, 1), c.write(ends[0], &[1]u8{@intCast(@backingInt(posix.SIG.TERM))}, 1));
+    try t.expect(try adoptee.wait(t.io, Deadline.within(.fromSeconds(5))));
+    try t.expect(root.alive());
+}
+
+/// The root of a scope with an orphan that ends at `SIGTERM`, then more
+/// processes than the kernel's list has room for at first, which the kernel
+/// lists before it and which ignore the signal as the root does.
+fn manyBelow(report: posix.fd_t) noreturn {
+    var named: [2]c_int = undefined;
+    if (c.pipe(&named) != 0) c._exit(2);
+    const middle = c.fork();
+    if (middle < 0) c._exit(2);
+    if (middle == 0) {
+        const adoptee = c.fork();
+        if (adoptee < 0) c._exit(2);
+        if (adoptee == 0) {
+            _ = c.setsid();
+            var none = posix.sigemptyset();
+            _ = c.sigprocmask(c.SIG.SETMASK, &none, null);
+            while (true) _ = pause();
+        }
+        _ = c.write(named[1], std.mem.asBytes(&adoptee).ptr, @sizeOf(posix.pid_t));
+        c._exit(0);
+    }
+    var pids: [2]posix.pid_t = .{ c.getpid(), 0 };
+    if (c.read(named[0], std.mem.asBytes(&pids[1]).ptr, @sizeOf(posix.pid_t)) != @sizeOf(posix.pid_t)) c._exit(2);
+    var status: c_int = 0;
+    while (c.waitpid(middle, &status, 0) < 0 and c.errno(@as(c_int, -1)) == .INTR) {}
+    for (0..80) |_| {
+        const pid = c.fork();
+        if (pid < 0) c._exit(2);
+        // `SIGTERM` stays blocked here, as in the root.
+        if (pid == 0) while (true) {
+            _ = pause();
+        };
+    }
+    _ = c.write(report, std.mem.asBytes(&pids).ptr, @sizeOf(@TypeOf(pids)));
+    while (true) _ = pause();
+}
