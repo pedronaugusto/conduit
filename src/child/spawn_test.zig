@@ -3845,6 +3845,23 @@ test "a working directory that is not there is an error" {
     }));
 }
 
+test "a working directory or a variable with a NUL in it is refused, not cut short" {
+    const cut = if (is_windows) "C:\\\x00missing" else "/tmp\x00/missing";
+    try testing.expectError(error.BadWorkingDirectory, Child.spawn(gpa, io, .{
+        .argv = &script.sleep_forever,
+        .cwd = cut,
+        .stdio = .ignore,
+    }));
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    try environ.put("CONDUIT_TEST_VALUE", "one\x00TWO=2");
+    try testing.expectError(error.Unsupported, Child.spawn(gpa, io, .{
+        .argv = &script.sleep_forever,
+        .environ = &environ,
+        .stdio = .ignore,
+    }));
+}
+
 test "a program at a path that is not there is an error" {
     // Windows resolves the program from the command line, and a path with no
     // such file is `ERROR_FILE_NOT_FOUND` all the same; the POSIX side goes

@@ -49,6 +49,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows `conduit.console.waitInput` under `conduit.testing`'s `Io` is `error.Unsupported`, as `peekInput` and `readInput` are: it waited on the machine's own console.
 - On Windows a bare name looked for while the system is out of memory or handles is `error.SystemResources`, from `conduit.findProgram` and from `Child.spawn` with an `environ`, where it was a program not found.
 - `Child.spawn` on a pair whose terminal end is closed is `error.ControllingTerminalFailed` on Windows and under `conduit.testing` too. On Windows it was a panic, or undefined behaviour in a build without safety, and in a simulation `error.Unsupported`.
+- `Child.spawn` refuses a `cwd` with a NUL in it with `error.BadWorkingDirectory`, and an `environ` with one in a value with `error.Unsupported`. Each was cut short there: the child ran in the directory named before the NUL, and had the start of the value, on Windows with a variable made of the rest.
 - What a gone child left in its process group is told of on every system: `Record.end` answers `.unproven` on macOS and FreeBSD too, where a requested group was refused.
 
 ## [0.12.0] - 2026-12-22

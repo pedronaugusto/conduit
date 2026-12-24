@@ -575,12 +575,14 @@ pub const SpawnError = error{
     /// privilege to raise it. Not `ResourceLimitReached`, which is this
     /// process running out of room to start a child at all.
     ResourceLimitsFailed,
-    /// `cwd` does not exist or is not a directory.
+    /// `cwd` does not exist or is not a directory, or holds a NUL, which
+    /// would end it early.
     BadWorkingDirectory,
     /// The combination asked for has no meaning on this system: `.stdout`
     /// for standard input or output, `stderr_to` together with `.pty` on
     /// Windows, a `channel` whose variable no
-    /// environment can hold, a `path_search` other than
+    /// environment can hold, an `environ` with a NUL in a value, which none
+    /// can hold either, a `path_search` other than
     /// `.child_environ` there, `credentials` or `resource_limits` anywhere on
     /// Windows, `job_limits` anywhere else, or `parent_death_signal` anywhere
     /// but Linux. The option that cannot be honoured says so.

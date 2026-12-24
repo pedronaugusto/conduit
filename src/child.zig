@@ -284,6 +284,11 @@ pub const Child = struct {
         // would receive less of it than was given, and on Windows none of the
         // arguments after it.
         for (options.argv) |argument| if (std.mem.findScalar(u8, argument, 0) != null) return error.InvalidArgv;
+        // So are these two: the child would run in another directory, or be
+        // told less of a value than was given, with the rest of it a variable
+        // of its own on Windows.
+        if (options.cwd) |dir| if (std.mem.findScalar(u8, dir, 0) != null) return error.BadWorkingDirectory;
+        if (options.environ) |map| for (map.values()) |value| if (std.mem.findScalar(u8, value, 0) != null) return error.Unsupported;
         if (options.parent_death_signal != null and builtin.target.os.tag != .linux) return error.Unsupported;
         var configured = options;
         // A channel's end is one more extra file, after the caller's: the
