@@ -259,7 +259,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     if (require_root) {
         const root_tests = b.addTest(.{
             .name = "conduit-root-tests",
-            .filters = &.{ "cgroup", "another user's credentials", "whose owner was killed" },
+            .filters = &.{ "cgroup", "another user's credentials", "whose owner was killed", "its supervisor may not signal" },
             .root_module = test_module,
         });
         check_unit.dependOn(&root_tests.step);

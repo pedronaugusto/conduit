@@ -213,7 +213,7 @@ pub fn run(sys: door.System, root: posix.pid_t, commands: posix.fd_t, detached: 
         // The unreaped root reserves both its pid and group through the last
         // signal. Only this process reaps it, after every adoptee has gone.
         if (!root_ended) if (if (ending) @as(?posix.SIG, .KILL) else command) |sig| {
-            if (sys.call(c.kill, .{ if (detached) -root else root, sig }) < 0 and door.cErrno(@as(c_int, -1)) != .SRCH) failed = true;
+            if (!signalRoot(sys, root, detached, sig)) failed = true;
         };
         if (ending) if (scope_kill) |fd| {
             _ = sys.call(c.write, .{ fd, "1", 1 });
@@ -346,7 +346,7 @@ pub fn runFreeBsd(sys: door.System, root: posix.pid_t, commands: posix.fd_t, det
             }
         }
         if (!root_ended) if (if (ending) @as(?posix.SIG, .KILL) else command) |sig| {
-            if (sys.call(c.kill, .{ if (detached) -root else root, sig }) < 0 and door.cErrno(@as(c_int, -1)) != .SRCH) failed = true;
+            if (!signalRoot(sys, root, detached, sig)) failed = true;
         };
         if (ending and !freebsd.reaperKill(sys, .KILL)) failed = true;
         const adopted_signal = if (ending) null else if (cgroup_signalled) null else command;
@@ -440,6 +440,18 @@ fn visitChildren(sys: door.System, fd: posix.fd_t, root: posix.pid_t, signal: ?p
     }
     if (number != 0 and number != root) left += try visit(sys, number, signal, signalled_group);
     return left;
+}
+
+/// Sends `sig` to the unreaped root, or to its group where it has one. False
+/// when the system failed; a root that may not be signalled is no failure of
+/// the scope, as in `visit`: it ends in its own time, and its end is the
+/// scope's answer.
+fn signalRoot(sys: door.System, root: posix.pid_t, detached: bool, sig: posix.SIG) bool {
+    if (sys.call(c.kill, .{ if (detached) -root else root, sig }) == 0) return true;
+    return switch (door.cErrno(@as(c_int, -1))) {
+        .SRCH, .PERM => true,
+        else => false,
+    };
 }
 
 /// One direct child: signalled, unless the group's signal reached it, and

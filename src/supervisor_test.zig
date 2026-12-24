@@ -148,6 +148,47 @@ test "a scope ends once a process its supervisor may not signal has ended, and t
     try t.expectEqual(@as(u32, @backingInt(posix.SIG.KILL)), answer.status & 0x7f);
 }
 
+test "a scope whose root its supervisor may not signal answers with the root's own end" {
+    // Only root may leave a process behind that the supervisor may not signal.
+    if (builtin.target.os.tag != .linux or c.getuid() != 0) return if (test_options.require_root) error.TestNotRoot else error.SkipZigTest;
+    const ends = try supervisor.channel(leave());
+    defer _ = c.close(ends[0]);
+    defer _ = c.close(ends[1]);
+    const owner_pid = c.fork();
+    if (owner_pid < 0) return error.SystemResources;
+    if (owner_pid == 0) {
+        _ = c.close(ends[0]);
+        const prepared = switch (supervisor.prepare(leave())) {
+            .ready => |value| value,
+            .failed => c._exit(1),
+        };
+        const root = c.fork();
+        if (root < 0) c._exit(2);
+        if (root == 0) {
+            const second: c.timespec = .{ .sec = 1, .nsec = 0 };
+            _ = c.nanosleep(&second, null);
+            c._exit(7);
+        }
+        becomeNobody();
+        supervisor.run(leave(), root, ends[1], false, prepared, null);
+    }
+    var owner = try hold(owner_pid);
+    defer owner.deinit();
+    defer {
+        _ = owner.signal(.KILL);
+        var status: c_int = 0;
+        while (c.waitpid(owner_pid, &status, 0) < 0 and c.errno(@as(c_int, -1)) == .INTR) {}
+    }
+
+    const stop: u8 = @intCast(@backingInt(posix.SIG.KILL));
+    try t.expectEqual(@as(isize, 1), c.write(ends[0], std.mem.asBytes(&stop).ptr, 1));
+    try t.expect(try owner.wait(t.io, Deadline.within(.fromMilliseconds(5000))));
+    var answer: supervisor.Result = undefined;
+    try t.expectEqual(@as(isize, @sizeOf(supervisor.Result)), c.read(ends[0], std.mem.asBytes(&answer).ptr, @sizeOf(supervisor.Result)));
+    try t.expectEqual(@as(u32, 0), answer.failed);
+    try t.expectEqual(@as(u32, 7 << 8), answer.status);
+}
+
 test "a request reaches the oldest adoptee of a tree of many processes" {
     if (comptime !supervisor.supported or on_linux) return error.SkipZigTest;
     const ends = try supervisor.channel(leave());
