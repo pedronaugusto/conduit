@@ -6,7 +6,8 @@
 //!     expect-match [--smoke]
 //!
 //! - literal: `until` for the closing word, searched incrementally;
-//! - windowed: a caller's matcher for a run of digits, shown a 16-byte tail;
+//! - windowed: a caller's matcher for a run of digits, shown what is new and
+//!   16 bytes before it;
 //! - unwindowed: the same matcher shown everything pending at each arrival,
 //!   the cost a matcher with no window pays.
 //!

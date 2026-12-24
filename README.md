@@ -427,7 +427,7 @@ start; a start after `stop` is `AlreadyStarted`, even if no reader ran.
 | `expect.start(io)`, `expect.stop(io)`, `expect.deinit(io)` | The one reading task, which runs between calls. `stop` ends it for good and can be called again; `deinit` stops and leaves the value undefined. A second `start` is `error.AlreadyStarted`. |
 | `expect.until(io, pattern, timeout)` | Waits for a literal byte pattern and consumes through it: `Match.before` and `Match.found`. |
 | `expect.untilAny(io, patterns, timeout)` | Waits for any of several. The earliest match wins, whatever order they were listed in; `Match.index` says which, and the ones that lost stay pending. |
-| `expect.untilMatch(io, matcher, timeout)` | Waits for a caller's `Matcher` (a regex, a glob, a prompt with a counter in it) to find its match, and consumes through it: the wait `until` and `untilAny` run on. The matcher is asked for the earliest match each time more arrives, told when the stream has ended, and with a `window` shown only that much of the tail. |
+| `expect.untilMatch(io, matcher, timeout)` | Waits for a caller's `Matcher` (a regex, a glob, a prompt with a counter in it) to find its match, and consumes through it: the wait `until` and `untilAny` run on. The matcher is asked for the earliest match each time more arrives, told when the stream has ended, and with a `window` shown only what is new and that many bytes before it. |
 | `expect.bytes(io, count, timeout)` | Waits for a count of bytes and consumes them. |
 | `expect.send(io, reply)` | Writes the reply, as if it had been typed at the child's terminal. |
 | `expect.pending(io)`, `expect.discard(io)` | What has arrived and no pattern has matched; and forgetting it. |

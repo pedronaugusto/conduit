@@ -354,9 +354,12 @@ one wait: `until` and `untilAny` are `untilMatch` over a literal matcher.
   which pattern and where. `ended` says nothing more will arrive, so a matcher can take what is
   left at the end (pexpect's `EOF`, expectrl's `Eof`). A `Found` outside `said` is the caller's
   bug, asserted in safe builds.
-- `window` is how far back from the newest byte a match can begin (pexpect's `searchwindowsize`).
-  With it the matcher is shown only that tail; with none it is shown everything pending on each
-  arrival, which costs the length of what the child said, squared, for a match that never comes.
+- `window` is how much of a match can have arrived with nothing yet found. With it the matcher is
+  shown what is new since it was last asked and that many bytes before it, which costs the length
+  of what the child said. It is not counted from the newest byte, as pexpect's `searchwindowsize`
+  is: how much arrives at once is the scheduler's doing, and a match with more than the window
+  after it would be missed or found by chance. With none it is shown everything pending on each
+  arrival, which costs that length squared for a match that never comes.
 - The literal matcher keeps its incremental search: each arrival searches only the tail the
   longest pattern could straddle. The one cost a matcher adds per arrival is an indirect call.
   `bench/expect_match.zig` (`expect-match`) times a 1 MiB stream with the match at its end through

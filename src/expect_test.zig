@@ -575,8 +575,10 @@ test "Expect discard and consumption wake a full reader at the wait boundary" {
 /// digit follows it or the stream has ended: the shape a prompt with a
 /// counter in it has, which no literal pattern can say.
 const Digits = struct {
-    /// The most bytes it was shown at once.
-    widest: usize = 0,
+    /// How many bytes it was shown when it was last asked.
+    shown: usize = 0,
+    /// Set once it has been asked.
+    asked: std.Io.Event = .unset,
 
     fn matcher(d: *Digits, window: ?usize) Expect.Matcher {
         return .{ .context = d, .findFn = find, .window = window };
@@ -584,7 +586,8 @@ const Digits = struct {
 
     fn find(context: ?*anyopaque, said: []const u8, ended: bool) ?Expect.Found {
         const d: *Digits = @ptrCast(@alignCast(context.?)); // safe: `matcher` gives its own `*Digits`
-        d.widest = @max(d.widest, said.len);
+        d.shown = said.len;
+        d.asked.set(testing.io);
         const at = for (said, 0..) |c, i| {
             if (std.ascii.isDigit(c)) break i;
         } else return null;
@@ -628,10 +631,17 @@ test "untilMatch takes a caller's matcher: the earliest match, what came before,
     try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(io, &child));
 }
 
-test "a matcher's window is all it is shown, and its match is placed in the whole" {
+test "a matcher with a window is shown what is new and that much before it, and its match is placed in the whole" {
     const io = testing.io;
     const gpa = testing.allocator;
-    var child = try spawnSaying(gpa, io, "abcdefghijklmnopqrstuvwxyz 99");
+    const letters = "abcdefghijklmnopqrstuvwxyz";
+    var child = try Child.spawn(gpa, io, .{
+        .argv = if (is_windows)
+            &.{ "cmd.exe", "/c", "echo " ++ letters ++ "& set /p go=& echo 99" }
+        else
+            &.{ "/bin/sh", "-c", "echo " ++ letters ++ "; read go; echo 99" },
+        .stdio = .{ .pipes = .{ .stderr = false } },
+    });
     defer child.deinit(io);
     errdefer reap(&child, io);
 
@@ -639,12 +649,67 @@ test "a matcher's window is all it is shown, and its match is placed in the whol
     var expect = child.expect(&buffer).?;
     try expect.start(io);
     defer expect.deinit(io);
+    try waitPending(&expect, io, letters);
+
+    const Wait = struct {
+        expect: *Expect,
+        digits: Digits = .{},
+        match: ?(Expect.WaitError!Expect.Match) = null,
+
+        fn run(w: *@This()) std.Io.Cancelable!void {
+            w.match = w.expect.untilMatch(testing.io, w.digits.matcher(6), within_budget);
+        }
+    };
+    var wait: Wait = .{ .expect = &expect };
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, Wait.run, .{&wait});
+    // It has been shown the letters, and found nothing, when more is said.
+    try wait.digits.asked.wait(io);
+    try child.stdinFile().?.writeStreamingAll(io, "\n");
+    try group.await(io);
+
+    const match = try wait.match.?;
+    try testing.expectEqualStrings("99", match.found);
+    try testing.expect(std.mem.startsWith(u8, match.before, letters));
+    // The window, the end of the first line and the second at the most.
+    try testing.expect(wait.digits.shown <= 6 + "\r\n99\r\n".len);
+
+    child.closeStdin(io);
+    try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(io, &child));
+}
+
+/// Waits until what is pending has `text` in it.
+fn waitPending(expect: *Expect, io: std.Io, text: []const u8) !void {
+    const deadline: Deadline = .of(io, within_budget);
+    while (std.mem.find(u8, expect.pending(io), text) == null) {
+        if (deadline.remainingMs(io) == 0) return error.TestChildSaidNothing;
+        try std.Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+}
+
+test "a match with more than the window after it is found, however much arrived at once" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const after = "and then a good deal more than sixteen bytes, twice 42 over";
+    var child = try spawnSaying(gpa, io, "ticket 4711 " ++ after);
+    defer child.deinit(io);
+    errdefer reap(&child, io);
+
+    var buffer: [256]u8 = undefined;
+    var expect = child.expect(&buffer).?;
+    try expect.start(io);
+    defer expect.deinit(io);
+    // All of it, before the matcher is first asked.
+    try waitPending(&expect, io, after);
 
     var digits: Digits = .{};
-    const match = try expect.untilMatch(io, digits.matcher(6), within_budget);
-    try testing.expectEqualStrings("99", match.found);
-    try testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz ", match.before);
-    try testing.expect(digits.widest <= 6);
+    const match = try expect.untilMatch(io, digits.matcher(16), within_budget);
+    try testing.expectEqualStrings("4711", match.found);
+    try testing.expectEqualStrings("ticket ", match.before);
+    // Nor does one call leave the next too far from its match.
+    const next = try expect.untilMatch(io, digits.matcher(2), within_budget);
+    try testing.expectEqualStrings("42", next.found);
 
     child.closeStdin(io);
     try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(io, &child));

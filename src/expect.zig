@@ -145,11 +145,14 @@ pub const Expect = struct {
         /// true when nothing more will arrive, so a matcher can take what is
         /// left at the end of the stream. The match must lie inside `said`.
         findFn: *const fn (context: ?*anyopaque, said: []const u8, ended: bool) ?Found,
-        /// How far back from the newest byte a match can begin, when the
-        /// matcher knows: it is then shown only that much of what is pending.
-        /// With none it is shown everything pending on every arrival, so a
-        /// wait for a match that never comes costs the length of what the
-        /// child said, squared.
+        /// How much of a match can have arrived with nothing yet found, when
+        /// the matcher knows: the longest match, for one that finds each as it
+        /// is whole. It is then shown what has arrived since it was last asked
+        /// and that many bytes before it, so what it finds does not depend on
+        /// how the child's bytes are cut into arrivals. The first time a call
+        /// asks it is shown everything pending. With none it is shown that
+        /// every time, so a wait for a match that never comes costs the
+        /// length of what the child said, squared.
         window: ?usize = null,
     };
 
@@ -324,6 +327,9 @@ pub const Expect = struct {
         expect.compact(io);
 
         const deadline = Deadline.of(io, timeout);
+        // How much of the buffer this call's matcher has been shown. Nothing
+        // moves in the buffer until the next call.
+        var searched: usize = 0;
         while (true) {
             const seen = expect.arrived.current();
             // Read before the buffer: a reader seen finished here has appended
@@ -339,7 +345,7 @@ pub const Expect = struct {
                 defer held.deinit(io);
                 const intake = held.value();
 
-                const shown = if (matcher.window) |w| intake.filled -| w else 0;
+                const shown = if (matcher.window) |w| searched -| w else 0;
                 const said = expect.buffer[shown..intake.filled];
                 if (matcher.findFn(matcher.context, said, intake.ended or intake.failed or finished)) |found| {
                     aegis.assert.invariant(found.at + found.len <= said.len, "found.at + found.len <= said.len");
@@ -351,6 +357,7 @@ pub const Expect = struct {
                     };
                     intake.consumed = at + found.len;
                 } else {
+                    searched = intake.filled;
                     full = intake.filled == expect.buffer.len;
                     ended = intake.ended;
                     failed = intake.failed;
