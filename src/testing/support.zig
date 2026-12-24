@@ -85,3 +85,30 @@ pub fn unreadableStdout(child: *Child, io: std.Io) void {
 pub fn dropUnreadableStdout(child: *Child) void {
     _ = child.takeStdout();
 }
+
+/// Leaves this process `free` descriptors to open, fewer than 32, until
+/// `restore`. POSIX only.
+pub const Descriptors = struct {
+    saved: std.posix.rlimit,
+
+    pub fn leave(free: usize) !Descriptors {
+        const saved = try std.posix.getrlimit(.NOFILE);
+        var taken: [32]c_int = undefined;
+        var count: usize = 0;
+        defer for (taken[0..count]) |fd| {
+            _ = std.c.close(fd);
+        };
+        // The lowest free numbers, one past what is left: a limit at the last
+        // leaves the ones before it.
+        while (count <= free) : (count += 1) {
+            taken[count] = std.c.dup(2);
+            if (taken[count] < 0) return error.SkipZigTest;
+        }
+        try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(taken[free]), .max = saved.max });
+        return .{ .saved = saved };
+    }
+
+    pub fn restore(descriptors: Descriptors) void {
+        std.posix.setrlimit(.NOFILE, descriptors.saved) catch |err| std.debug.panic("the descriptor limit stays lowered: {t}", .{err});
+    }
+};

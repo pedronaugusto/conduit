@@ -39,6 +39,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a standard handle of this process that names none, such as the `INVALID_HANDLE_VALUE` a launcher left there, is a stream it does not have, and `.inherit` gives the child none: that value was duplicated into a handle to this process with every right on it, and any other failed the spawn. In a `.file` or in `extra_fds` it is `error.Unexpected`.
 - On Linux `Child.kill` asks a child in a cgroup to end when the cgroup has more members than it can hold: it returned `error.OutOfMemory` with nothing sent, so `Child.killWait` and `Reaper.kill` waited out the grace of a child that had been asked nothing.
 - On Linux `Child.waitTree` keeps to a timeout given as a duration while the state of the child's cgroup changes: each change began the duration again.
+- On Linux a spawn short of descriptors or memory no longer leaves every later child of the process without a cgroup, and `Child.waitTree` with `error.Unsupported` for each: only a refusal that will last is remembered.
 - What a gone child left in its process group is told of on every system: `Record.end` answers `.unproven` on macOS and FreeBSD too, where a requested group was refused.
 
 ## [0.12.0] - 2026-12-22

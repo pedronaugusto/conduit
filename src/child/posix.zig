@@ -164,7 +164,7 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
         return record.toError();
     }
 
-    const kept: cgroup.Cgroup = if (contained) |*pending| pending.started(outcome.joined) else .none;
+    const kept: cgroup.Cgroup = if (contained) |*pending| pending.started(outcome.unjoined) else .none;
     contained = null;
     const child = started(sys, state, pid, watched.forks, watched.exit_watch, kept, &plan, options);
     state.lineage = watched.tracker;
@@ -373,7 +373,7 @@ fn spawnWithoutFork(
     adoption.finish(io);
     plan.closeChildSide(io);
     // Born in its cgroup, which is the child's to keep from here.
-    const kept: cgroup.Cgroup = if (contained) |pending| pending.started(true) else .none;
+    const kept: cgroup.Cgroup = if (contained) |pending| pending.started(null) else .none;
     return started(sys, state, child.pid, child.forks, child.exit_watch, kept, plan, options);
 }
 
@@ -453,8 +453,8 @@ const Report = struct {
     /// The process the caller is given: the forked child, or the root its
     /// supervisor forked.
     root_pid: posix.pid_t,
-    /// Whether the child joined the cgroup made for it.
-    joined: bool,
+    /// Why the child did not join the cgroup made for it; null if it did.
+    unjoined: ?posix.E,
 };
 
 /// Every report up to the end of file. A short read cannot happen: a writer
@@ -467,7 +467,7 @@ fn readReport(sys: door.System, fd: posix.fd_t, pid: posix.pid_t) Report {
     // One record is one `write`, which a pipe keeps whole below `PIPE_BUF`,
     // whose floor is 512.
     comptime aegis.assert.invariant(@sizeOf(Failure) == 8, "@sizeOf(Failure) == 8");
-    var outcome: Report = .{ .failure = null, .root_pid = pid, .joined = true };
+    var outcome: Report = .{ .failure = null, .root_pid = pid, .unjoined = null };
     // Every record up to the end of file, in whatever order they came: the
     // supervisor writes the root's pid after its `fork` while the root is
     // already running, so the root's own records can arrive first. The end
@@ -481,7 +481,7 @@ fn readReport(sys: door.System, fd: posix.fd_t, pid: posix.pid_t) Report {
         switch (record.stage) {
             .supervisor_root => outcome.root_pid = @intCast(record.errno),
             // A child that could not join its cgroup says so and carries on.
-            .containment => outcome.joined = false,
+            .containment => outcome.unjoined = @fromBackingInt(@intCast(record.errno)),
             else => if (outcome.failure == null) {
                 outcome.failure = record;
             },
@@ -1083,12 +1083,12 @@ test "the supervisor's root record is read in whatever order it arrives" {
     const root: Failure = .{ .stage = .supervisor_root, .errno = 4321 };
     const unjoined: Failure = .{ .stage = .containment, .errno = @backingInt(posix.E.ACCES) };
     const failed: Failure = .{ .stage = .exec, .errno = @backingInt(posix.E.NOENT) };
-    const cases = [_]struct { records: Order, joined: bool, failure: ?Failure.Stage }{
-        .{ .records = &.{ root, unjoined }, .joined = false, .failure = null },
-        .{ .records = &.{ unjoined, root }, .joined = false, .failure = null },
-        .{ .records = &.{ unjoined, failed, root }, .joined = false, .failure = .exec },
-        .{ .records = &.{ failed, root }, .joined = true, .failure = .exec },
-        .{ .records = &.{root}, .joined = true, .failure = null },
+    const cases = [_]struct { records: Order, unjoined: ?posix.E, failure: ?Failure.Stage }{
+        .{ .records = &.{ root, unjoined }, .unjoined = .ACCES, .failure = null },
+        .{ .records = &.{ unjoined, root }, .unjoined = .ACCES, .failure = null },
+        .{ .records = &.{ unjoined, failed, root }, .unjoined = .ACCES, .failure = .exec },
+        .{ .records = &.{ failed, root }, .unjoined = null, .failure = .exec },
+        .{ .records = &.{root}, .unjoined = null, .failure = null },
     };
     for (cases) |case| {
         var ends: [2]posix.fd_t = undefined;
@@ -1100,7 +1100,7 @@ test "the supervisor's root record is read in whatever order it arrives" {
         _ = sys.call(c.close, .{ends[1]});
         const outcome = readReport(sys, ends[0], 99);
         try std.testing.expectEqual(@as(posix.pid_t, 4321), outcome.root_pid);
-        try std.testing.expectEqual(case.joined, outcome.joined);
+        try std.testing.expectEqual(case.unjoined, outcome.unjoined);
         try std.testing.expectEqual(case.failure, if (outcome.failure) |record| record.stage else null);
     }
 }

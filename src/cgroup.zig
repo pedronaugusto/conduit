@@ -224,24 +224,33 @@ const Place = struct {
     }
 
     /// Where a new cgroup may be made, or `null`: found on the first call,
-    /// which another task waits for on `io`.
+    /// which another task waits for on `io`. A call with no descriptor to
+    /// look with finds nothing, and the next one looks again.
     fn usable(io: std.Io, sys: door.System) ?[:0]const u8 {
         if (refused.load(.monotonic) == .refused) return null;
-        _ = found.getOrInit(io, sys, fill);
+        _ = found.getOrInit(io, sys, fill) catch |err| switch (err) {
+            error.SystemResources => return null,
+        };
         return path();
     }
 
-    fn refuse() void {
-        refused.store(.refused, .monotonic);
+    /// Remembers that no cgroup can be made or joined here, unless `err` says
+    /// only that this one could not be just now: the next child's may.
+    fn refuse(err: posix.E) void {
+        if (door.isShortage(err)) return;
+        switch (err) {
+            .INTR, .AGAIN => {},
+            else => refused.store(.refused, .monotonic),
+        }
     }
 
-    fn fill(sys: door.System, place: *Found) void {
+    fn fill(sys: door.System, place: *Found) error{SystemResources}!void {
         place.* = .{};
-        place.here = find(sys, place);
+        place.here = try find(sys, place);
     }
 
-    fn find(sys: door.System, place: *Found) bool {
-        const joined = (ownDirectory(sys, &place.buffer) orelse return false).path;
+    fn find(sys: door.System, place: *Found) error{SystemResources}!bool {
+        const joined = ((try ownDirectory(sys, &place.buffer)) orelse return false).path;
         place.len = joined.len;
 
         // A kernel with no `cgroup.kill` (before 5.14) has no way to end a
@@ -262,13 +271,14 @@ const Directory = struct {
 
 /// The directory of the cgroup this process is in now, written into
 /// `buffer`. Null where there is no cgroup v2 hierarchy, or where the one
-/// mounted here does not show this process's cgroup.
-fn ownDirectory(sys: door.System, buffer: *[std.Io.Dir.max_path_bytes:0]u8) ?Directory {
+/// mounted here does not show this process's cgroup, and an error where there
+/// was no descriptor to look with.
+fn ownDirectory(sys: door.System, buffer: *[std.Io.Dir.max_path_bytes:0]u8) error{SystemResources}!?Directory {
     var own_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const own = ownCgroup(sys, &own_buffer) orelse return null;
+    const own = (try ownCgroup(sys, &own_buffer)) orelse return null;
     var mount_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const mount = cgroup2Mount(sys, &mount_buffer, &root_buffer) orelse return null;
+    const mount = (try cgroup2Mount(sys, &mount_buffer, &root_buffer)) orelse return null;
 
     // The hierarchy may be mounted from below its root (a bind mount of a
     // subtree), in which case this process's path starts with it.
@@ -289,9 +299,9 @@ fn ownDirectory(sys: door.System, buffer: *[std.Io.Dir.max_path_bytes:0]u8) ?Dir
 /// This process's path in the cgroup v2 hierarchy, from the `0::` line of
 /// `/proc/self/cgroup`. `null` on a system with no such line (cgroup v1
 /// only), or for a cgroup that has been removed.
-fn ownCgroup(sys: door.System, buffer: []u8) ?[]const u8 {
+fn ownCgroup(sys: door.System, buffer: []u8) error{SystemResources}!?[]const u8 {
     const fd = sys.callVariadic(c.open, .{ "/proc/self/cgroup", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
-    if (fd < 0) return null;
+    if (fd < 0) return if (door.isShortage(door.cErrno(@as(c_int, -1)))) error.SystemResources else null;
     defer _ = sys.call(c.close, .{fd});
     var filled: usize = 0;
     while (filled < buffer.len) {
@@ -331,9 +341,9 @@ const Mount = struct { point: []const u8, root: []const u8 };
 /// Where the cgroup v2 hierarchy is mounted, and from which of its
 /// directories: the first `cgroup2` line of `/proc/self/mountinfo`. Read a
 /// line at a time, since the file has no bound.
-fn cgroup2Mount(sys: door.System, point_buffer: []u8, root_buffer: []u8) ?Mount {
+fn cgroup2Mount(sys: door.System, point_buffer: []u8, root_buffer: []u8) error{SystemResources}!?Mount {
     const fd = sys.callVariadic(c.open, .{ "/proc/self/mountinfo", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
-    if (fd < 0) return null;
+    if (fd < 0) return if (door.isShortage(door.cErrno(@as(c_int, -1)))) error.SystemResources else null;
     defer _ = sys.call(c.close, .{fd});
     return cgroup2MountIn(sys, fd, point_buffer, root_buffer);
 }
@@ -770,8 +780,8 @@ const LinuxCgroup = struct {
                 // Left by an earlier process that had this pid.
                 .EXIST => continue,
                 // Read-only, not this process's to write, or gone: not here.
-                .ACCES, .PERM, .ROFS, .NOENT, .NOTDIR => {
-                    Place.refuse();
+                .ACCES, .PERM, .ROFS, .NOENT, .NOTDIR => |err| {
+                    Place.refuse(err);
                     return null;
                 },
                 // `NOSPC` is `cgroup.max.descendants` reached, which frees up
@@ -789,9 +799,9 @@ const LinuxCgroup = struct {
         }
         const procs = sys.callVariadic(c.openat, .{ dir, "cgroup.procs", std.c.O{ .ACCMODE = .WRONLY, .CLOEXEC = true } });
         if (procs < 0) {
+            Place.refuse(door.cErrno(@as(c_int, -1)));
             _ = sys.call(c.close, .{dir});
             _ = name.remove(sys);
-            Place.refuse();
             return null;
         }
         return Pending.init(sys, init(sys, dir, name), procs);
@@ -948,7 +958,7 @@ const LinuxRecorded = struct {
     pub fn holdsSelf(recorded: *const LinuxRecorded) bool {
         const sys = recorded.sys;
         var buffer: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
-        const own = ownDirectory(sys, &buffer) orelse return true;
+        const own = (ownDirectory(sys, &buffer) catch return true) orelse return true;
         var end = own.path.len;
         while (end > 0 and end >= own.mount) {
             buffer[end] = 0;
@@ -1245,16 +1255,17 @@ pub const Pending = struct {
         return pending.cgroup.dir;
     }
 
-    /// The child is running, having joined or not. The cgroup to keep, or
-    /// none if it did not join, and then no more cgroups for this process.
+    /// The child is running, having joined, or not for the reason in
+    /// `unjoined`. The cgroup to keep, or none if it did not join, and then no
+    /// more cgroups for this process where that reason will last.
     /// Consumes the handoff; later calls own neither descriptor nor cgroup.
-    pub fn started(pending: *Pending, joined: bool) Cgroup {
+    pub fn started(pending: *Pending, unjoined: ?posix.E) Cgroup {
         const had_join = pending.closeProcs();
         var kept = pending.cgroup;
         pending.cgroup = .none;
-        if (!joined) {
+        if (unjoined) |err| {
             kept.close();
-            if (supported and had_join) Place.refuse();
+            if (supported and had_join) Place.refuse(err);
         }
         return kept;
     }
@@ -1397,12 +1408,22 @@ const NoRecorded = struct {
     }
 };
 
+test "a look for this process's cgroup that had no descriptor is an error, not an answer to keep" {
+    if (comptime !supported) return error.SkipZigTest;
+    const sys = door.of(std.testing.io).?;
+    var buffer: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+    const descriptors: @import("testing/support.zig").Descriptors = try .leave(0);
+    const looked = ownDirectory(sys, &buffer);
+    descriptors.restore();
+    try std.testing.expectError(error.SystemResources, looked);
+}
+
 test "a recorded cgroup says whether this process is in it or below it" {
     if (comptime !supported) return error.SkipZigTest;
     const io = std.testing.io;
     const sys = door.of(io).?;
     var buffer: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
-    const own = ownDirectory(sys, &buffer) orelse return error.SkipZigTest;
+    const own = (try ownDirectory(sys, &buffer)) orelse return error.SkipZigTest;
     const id = inodeAt(sys, c.AT.FDCWD, own.path, 0) orelse return error.SkipZigTest;
     // The hierarchy's root is no cgroup a record can name. Closing it leaves
     // it: it is not empty.
@@ -1476,7 +1497,7 @@ test "a consumed cgroup handoff cannot close a recycled join descriptor" {
     defer _ = sys.call(c.close, .{ends[0]});
     var pending = Pending.init(sys, .none, ends[1]);
     errdefer pending.abandon();
-    var kept = pending.started(true);
+    var kept = pending.started(null);
     defer kept.close();
 
     // Force the just-closed descriptor to name a different, live pipe end.
@@ -1484,6 +1505,6 @@ test "a consumed cgroup handoff cannot close a recycled join descriptor" {
     try std.testing.expectEqual(ends[1], sys.call(c.dup2, .{ ends[0], ends[1] }));
     defer _ = sys.call(c.close, .{ends[1]});
     pending.abandon();
-    _ = pending.started(true);
+    _ = pending.started(null);
     try std.testing.expect(sys.callVariadic(c.fcntl, .{ ends[1], c.F.GETFD, @as(c_int, 0) }) >= 0);
 }

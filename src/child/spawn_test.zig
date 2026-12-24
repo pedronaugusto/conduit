@@ -37,6 +37,7 @@ const tree = @import("../tree.zig");
 const cgroup = @import("../cgroup.zig");
 const log = std.log.scoped(.conduit);
 const Watchdog = @import("../testing/support.zig").Watchdog;
+const Descriptors = @import("../testing/support.zig").Descriptors;
 const FaultIo = @import("shakedown").FaultIo;
 
 const io = std.testing.io;
@@ -1860,6 +1861,21 @@ test "a recorded cgroup waits on population changes" {
     try testing.expect(!try recorded.waitEmpty(io, Deadline.within(.fromMilliseconds(20))));
     _ = try child.killWait(io, .zero);
     try testing.expect(try recorded.waitEmpty(io, .none));
+}
+
+test "a spawn short of descriptors does not take the cgroups of later ones away" {
+    if (is_windows or !try cgroupsHere()) return error.SkipZigTest;
+    // Short at each open of the spawn in its turn, that of the cgroup among
+    // them. Whether such a child starts at all is not the question.
+    for (0..16) |free| {
+        const descriptors: Descriptors = try .leave(free);
+        const spawned = Child.spawn(gpa, io, .{ .argv = &.{"/bin/true"}, .stdio = .ignore });
+        descriptors.restore();
+        var child = spawned catch continue;
+        defer child.deinit(io);
+        reap(&child, io);
+    }
+    try testing.expect(try madeOne());
 }
 
 /// Freezes and thaws a cgroup, each a change of its `cgroup.events`, until

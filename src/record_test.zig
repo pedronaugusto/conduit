@@ -7,6 +7,7 @@ const win32 = @import("win32");
 const shakedown = @import("shakedown");
 const test_options = @import("conduit_test_options");
 const daemon = @import("testing/daemon.zig");
+const Descriptors = @import("testing/support.zig").Descriptors;
 const reap = @import("testing/support.zig").reap;
 const Child = @import("child.zig").Child;
 const Record = @import("record.zig").Record;
@@ -424,32 +425,6 @@ test "what a child starts as it is asked to end is ended with it" {
     errdefer _ = c.kill(started, .KILL);
     try testing.expectEqual(@as(?u64, null), try tree.startTime(io, started));
 }
-
-/// Leaves this process `free` descriptors to open, until `restore`.
-const Descriptors = struct {
-    saved: std.posix.rlimit,
-
-    fn leave(free: usize) !Descriptors {
-        const saved = try std.posix.getrlimit(.NOFILE);
-        var taken: [8]c_int = undefined;
-        var count: usize = 0;
-        defer for (taken[0..count]) |fd| {
-            _ = c.close(fd);
-        };
-        // The lowest free numbers, one past what is left: a limit at the last
-        // leaves the ones before it.
-        while (count <= free) : (count += 1) {
-            taken[count] = c.dup(2);
-            if (taken[count] < 0) return error.SkipZigTest;
-        }
-        try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(taken[free]), .max = saved.max });
-        return .{ .saved = saved };
-    }
-
-    fn restore(descriptors: Descriptors) void {
-        std.posix.setrlimit(.NOFILE, descriptors.saved) catch |err| std.debug.panic("the descriptor limit stays lowered: {t}", .{err});
-    }
-};
 
 test "a tree there are no descriptors to hold is told, never passed over as gone" {
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
