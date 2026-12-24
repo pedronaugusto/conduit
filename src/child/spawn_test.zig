@@ -1943,7 +1943,8 @@ const Toggler = struct {
 };
 
 test "a wait for the tree keeps to its timeout while the cgroup's events change" {
-    if (is_windows or !try cgroupsHere()) return error.SkipZigTest;
+    // `waitTree` is a compile error where there is neither a cgroup nor a job.
+    if (builtin.target.os.tag != .linux or !try cgroupsHere()) return error.SkipZigTest;
     var child = try Child.spawn(gpa, io, .{ .argv = &script.sleep_forever, .stdio = .ignore });
     defer child.deinit(io);
     defer reap(&child, io);
