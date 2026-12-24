@@ -153,6 +153,10 @@ pub const Reaped = enum(u8) { running, reaped };
 
 /// The handles of the job's members, as many as it holds.
 pub const Members = struct {
+    /// Held while a member is looked for and added: a kill adds them with the
+    /// child's identity, a wait for the tree with the reap, and the two run
+    /// beside each other.
+    adding: spin.Lock = .{},
     handles: [capacity]windows.HANDLE = undefined,
     len: usize = 0,
 
@@ -160,7 +164,11 @@ pub const Members = struct {
     /// accounting alone.
     pub const capacity = 64;
 
-    pub fn slice(m: *const Members) []const windows.HANDLE {
+    /// The members held now. One that is held stays where it is until the
+    /// job is closed, so the slice is good while others are added.
+    pub fn slice(m: *Members) []const windows.HANDLE {
+        m.adding.lock();
+        defer m.adding.unlock();
         return m.handles[0..m.len];
     }
 };

@@ -2517,7 +2517,9 @@ pub const Child = struct {
         const sys = child.state.sys;
         const job = child.state.job orelse return;
         const members = &child.state.members;
-        for (members.slice()) |member| if (sys.?.call(win32.GetProcessId, .{member}) == id) return;
+        members.adding.lock();
+        defer members.adding.unlock();
+        for (members.handles[0..members.len]) |member| if (sys.?.call(win32.GetProcessId, .{member}) == id) return;
         if (members.len == State.Members.capacity) return;
         const handle = sys.?.call(win32.OpenProcess, .{ win32.synchronize | win32.process_query_limited_information, .FALSE, id }) orelse return;
         var in_job: windows.BOOL = .FALSE;
@@ -2527,6 +2529,44 @@ pub const Child = struct {
         }
         members.handles[members.len] = handle;
         members.len += 1;
+    }
+
+    test "members held from two tasks at once are held once each" {
+        if (!is_windows) return error.SkipZigTest;
+        const io = std.testing.io;
+        var child = try Child.spawn(std.testing.allocator, io, .{
+            .argv = &.{ "cmd.exe", "/c", "ping.exe -n 101 127.0.0.1" },
+            .stdio = .ignore,
+        });
+        defer child.deinit(io);
+        const Holder = struct {
+            child: *Child,
+            failure: ?std.Io.UnexpectedError = null,
+
+            fn hold(holder: *@This()) void {
+                holder.child.holdMembers() catch |err| {
+                    holder.failure = err;
+                };
+            }
+        };
+        const members = &child.state.members;
+        for (0..200) |_| {
+            var both = [2]Holder{ .{ .child = &child }, .{ .child = &child } };
+            const other = try std.Thread.spawn(.{}, Holder.hold, .{&both[1]});
+            both[0].hold();
+            other.join();
+            for (both) |holder| if (holder.failure) |err| return err;
+            const held = members.slice();
+            try std.testing.expect(held.len > 0);
+            for (held, 0..) |member, i| {
+                for (held[0..i]) |other_member| try std.testing.expect(win32.GetProcessId(other_member) != win32.GetProcessId(member));
+            }
+            // Nobody waits on them here, so the next round starts with none.
+            for (held) |member| windows.CloseHandle(member);
+            members.len = 0;
+        }
+        try child.kill(io, .kill);
+        _ = try child.wait(io);
     }
 
     /// A held member whose handle is not yet signaled: one that has not ended.
