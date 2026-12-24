@@ -30,7 +30,7 @@ pub fn spawn(io: std.Io, options: contract.SpawnOptions, state: *State) contract
     switch (options.stdio) {
         .pty => |pty| {
             // A simulated child is on a simulated pair or on none.
-            const slave = pty.simulatedSlave() orelse return error.Unsupported;
+            const slave = pty.simulatedSlave() orelse return if (pty.simulated) error.ControllingTerminalFailed else error.Unsupported;
             streams = @splat(.{ .file = slave });
         },
         else => for (options.stdio.perStream(), 0..) |stream, i| {

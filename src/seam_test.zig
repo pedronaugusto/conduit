@@ -103,6 +103,11 @@ fn everyEntry(io: Io) !void {
     try testing.expectError(error.Unsupported, conduit.restore(io, master, undefined));
     try testing.expectError(error.Unsupported, tty.openControlling(io));
     pty.closeSlave(io);
+    // Closed, the pair takes no child, as one of the system's does not.
+    try testing.expectError(error.ControllingTerminalFailed, Child.spawn(gpa, io, .{
+        .argv = &.{"echo"},
+        .stdio = .{ .pty = &pty },
+    }));
 
     // A shell on a simulated pair: the system's default shell by name.
     var shell = try conduit.spawnShell(gpa, io, .{});

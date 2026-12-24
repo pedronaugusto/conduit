@@ -30,6 +30,11 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     const arena = arena_state.allocator();
 
     try refuseWhatWindowsCannotDo(options);
+    switch (options.stdio) {
+        // Closed, which ends the pseudoconsole: `describeChild` has one.
+        .pty => |pty| if (pty.slaveHandle() == null) return error.ControllingTerminalFailed,
+        else => {},
+    }
 
     // `CreateProcessW` writes to the command line it is given, so it must be a
     // mutable buffer. A custom child environment needs its program resolved

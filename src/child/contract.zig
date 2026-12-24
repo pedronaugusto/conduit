@@ -561,9 +561,10 @@ pub const SpawnError = error{
     /// here is a job that forbids it — and rather than start a child whose
     /// tree it cannot end, `spawn` ends the child it just made and says so.
     JobAssignmentFailed,
-    /// POSIX: the pseudo-terminal could not be made the child's controlling
-    /// terminal, usually because it is already the controlling terminal of
-    /// another session.
+    /// The pseudo-terminal could not be made the child's: its terminal end is
+    /// closed (`Pty.closeSlave`), or, on POSIX, it could not be made the
+    /// child's controlling terminal, usually because it is already the
+    /// controlling terminal of another session.
     ControllingTerminalFailed,
     /// POSIX: `credentials` could not be applied. Almost always because this
     /// process is not privileged enough to become that user or group; the
