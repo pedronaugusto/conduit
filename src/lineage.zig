@@ -19,6 +19,10 @@ const tree = @import("tree.zig");
 const reactor = @import("reactor");
 const Deadline = @import("deadline.zig").Deadline;
 
+/// The tracker's own allocator, not the spawn's: its task allocates while the
+/// caller goes on with the one it gave, which need not be safe to share.
+const gpa = std.heap.page_allocator;
+
 /// Test-only observer delay exposes the window without changing the fixture.
 pub const testing_hook = struct {
     pub var enumeration: aegis.Atomic(Enumeration) = .init(.normal);
@@ -40,7 +44,7 @@ pub const Tracker = if (supported) Darwin else NoTracker;
 
 /// Where there is no fork note to observe: no tracker ever starts.
 const NoTracker = struct {
-    pub fn start(_: std.mem.Allocator, _: std.Io, _: door.System, _: posix.pid_t) error{SystemResources}!*NoTracker {
+    pub fn start(_: std.Io, _: door.System, _: posix.pid_t) error{SystemResources}!*NoTracker {
         return error.SystemResources;
     }
     pub fn finish(_: *NoTracker) bool {
@@ -58,7 +62,6 @@ const NoTracker = struct {
 };
 
 const Darwin = struct {
-    gpa: std.mem.Allocator,
     /// The leave of the spawn whose tree this watches.
     sys: door.System,
     queue: posix.fd_t,
@@ -81,7 +84,7 @@ const Darwin = struct {
         watched: bool,
     };
 
-    pub fn start(gpa: std.mem.Allocator, io: std.Io, sys: door.System, root: posix.pid_t) error{ OutOfMemory, SystemResources }!*Darwin {
+    pub fn start(io: std.Io, sys: door.System, root: posix.pid_t) error{ OutOfMemory, SystemResources }!*Darwin {
         const tracker = try gpa.create(Darwin);
         errdefer gpa.destroy(tracker);
         const queue = sys.call(c.kqueue, .{});
@@ -91,7 +94,7 @@ const Darwin = struct {
         errdefer end.deinit(io);
         var finished = reactor.Wake.init(io) catch return error.SystemResources;
         errdefer finished.deinit(io);
-        tracker.* = .{ .gpa = gpa, .sys = sys, .queue = queue, .end = end, .finished = finished };
+        tracker.* = .{ .sys = sys, .queue = queue, .end = end, .finished = finished };
         errdefer tracker.known.deinit(gpa);
         const first = tree.DarwinProcess.capture(sys, root) orelse return error.SystemResources;
         try tracker.known.append(gpa, .{ .process = first, .watched = true });
@@ -145,8 +148,8 @@ const Darwin = struct {
             }
         }
         var children: std.ArrayList(posix.pid_t) = .empty;
-        defer children.deinit(tracker.gpa);
-        try tree.observedChildrenOfDarwin(tracker.sys, tracker.gpa, parent.pid, &children);
+        defer children.deinit(gpa);
+        try tree.observedChildrenOfDarwin(tracker.sys, gpa, parent.pid, &children);
         var missed = false;
         for (children.items) |pid| {
             const child = tree.DarwinProcess.capture(tracker.sys, pid) orelse continue;
@@ -157,7 +160,7 @@ const Darwin = struct {
                 break;
             };
             if (found) continue;
-            try tracker.known.ensureUnusedCapacity(tracker.gpa, 1);
+            try tracker.known.ensureUnusedCapacity(gpa, 1);
             // If registration loses to exit, still expand its current children.
             // No delay between discovering an edge and watching the next fork.
             const watching = tracker.watch(child);
@@ -264,7 +267,6 @@ const Darwin = struct {
         tracker.finished.deinit(io);
         tracker.end.deinit(io);
         _ = tracker.sys.call(c.close, .{tracker.queue});
-        const gpa = tracker.gpa;
         tracker.known.deinit(gpa);
         gpa.destroy(tracker);
     }

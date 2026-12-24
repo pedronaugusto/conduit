@@ -253,7 +253,8 @@ pub const Child = struct {
     /// Starts `options.argv` as a child process.
     ///
     /// `gpa` builds the arguments and environment and owns the lifecycle
-    /// state until `deinit`. It must outlive the Child. `io` closes every handle
+    /// state until `deinit`. It must outlive the Child, and is used in this call
+    /// and `deinit` alone, never by a task of conduit's. `io` closes every handle
     /// the parent opened here and does not keep. On Windows, on a reactor
     /// runtime, it also attaches the job's reports to the runtime for as long as
     /// the child lives: each live child holds one of the runtime's `max_jobs`,

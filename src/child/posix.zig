@@ -145,7 +145,7 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     held.close(io, report[1]);
     plan.closeChildSide(io);
 
-    var watched = watchStarted(sys, gpa, io, options, pid, go, supervised) catch |err| {
+    var watched = watchStarted(sys, io, options, pid, go, supervised) catch |err| {
         discard(sys, pid);
         closePipes(io, report[0..1], go);
         return err;
@@ -264,7 +264,6 @@ const Watched = struct {
 /// the child and closes the pipes.
 fn watchStarted(
     sys: door.System,
-    gpa: std.mem.Allocator,
     io: std.Io,
     options: SpawnOptions,
     pid: posix.pid_t,
@@ -274,7 +273,7 @@ fn watchStarted(
     aegis.assert.invariant(pid > 0, "pid > 0");
     var tracker: ?*lineage.Tracker = null;
     if (comptime lineage.supported) if (options.descendants == .contain) {
-        tracker = try lineage.Tracker.start(gpa, io, sys, pid);
+        tracker = try lineage.Tracker.start(io, sys, pid);
     };
     errdefer if (tracker) |owned| owned.destroy(io);
     const identity: ?supervisor.Identity = if (supervised) supervisorIdentity(sys, pid) orelse return error.Unexpected else null;
