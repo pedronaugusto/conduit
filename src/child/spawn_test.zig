@@ -1862,6 +1862,31 @@ test "a recorded cgroup waits on population changes" {
     try testing.expect(try recorded.waitEmpty(io, .none));
 }
 
+test "a child whose cgroup has more members than can be held is asked to end all the same" {
+    if (is_windows or !try cgroupsHere()) return error.SkipZigTest;
+    for ([_]Child.Descendants{ .survive, .contain }) |policy| {
+        var child = try Child.spawn(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "trap 'echo asked; exit 0' TERM; echo ready; while :; do sleep 1; done" },
+            .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .ignore } },
+            .detach = true,
+            .descendants = policy,
+        });
+        defer child.deinit(io);
+        defer reap(&child, io);
+        try testing.expect(child.state.cgroup.active());
+        var buffer: [64]u8 = undefined;
+        var reader = child.stdoutReader(io, &buffer).?;
+        try testing.expectEqualStrings("ready", (try reader.interface.takeDelimiter('\n')).?);
+        {
+            cgroup.testing_hook.members.store(.full, .monotonic);
+            defer cgroup.testing_hook.members.store(.normal, .monotonic);
+            try testing.expectError(error.OutOfMemory, child.kill(io, .terminate));
+        }
+        try testing.expectEqualStrings("asked", (try reader.interface.takeDelimiter('\n')).?);
+        try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(&child));
+    }
+}
+
 test "a grandchild that double-forks and setsid()s away is still ended with the tree, in the child's cgroup" {
     // A system where this process may not make one: the walk, which does
     // not reach this grandchild, and nothing here to show.

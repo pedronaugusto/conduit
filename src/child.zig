@@ -1015,10 +1015,16 @@ pub const Child = struct {
 
         if (comptime State.supervised) if (child.state.supervisor) |owner| {
             if (sig == .KILL and child.state.cgroup.active()) _ = child.state.cgroup.kill();
-            var cgroup_signalled = false;
-            if (sig != .KILL and child.state.cgroup.active())
-                cgroup_signalled = (try child.state.cgroup.signalMembers(sig, child.state.process_id, child.state.pgid)) != null;
-            return owner.request(sig, cgroup_signalled);
+            const members: std.mem.Allocator.Error!?usize = if (sig != .KILL and child.state.cgroup.active())
+                child.state.cgroup.signalMembers(sig, child.state.process_id, child.state.pgid)
+            else
+                null;
+            // Members that could not all be held were sent nothing: the root
+            // and what the supervisor adopted are asked all the same, and the
+            // rest is told after.
+            try owner.request(sig, if (members) |reached| reached != null else |_| false);
+            _ = try members;
+            return;
         };
         if (sig == .KILL) child.state.force_tree = true;
         const target: posix.pid_t = if (child.state.pgid) |pgid| -pgid else child.state.spawned.pid();
@@ -1033,7 +1039,14 @@ pub const Child = struct {
             if (sig == .KILL) {
                 if (!child.state.cgroup.kill()) break :contained;
             } else {
-                _ = (try child.state.cgroup.signalMembers(sig, child.state.spawned.pid(), child.state.pgid)) orelse break :contained;
+                const members = child.state.cgroup.signalMembers(sig, child.state.spawned.pid(), child.state.pgid);
+                const unread = if (members) |reached| reached == null else |_| false;
+                if (unread) break :contained;
+                // Members that could not all be held were sent nothing; the
+                // child is asked all the same, and the rest is told after.
+                try child.signalTarget(target, sig);
+                _ = try members;
+                return;
             }
             return child.signalTarget(target, sig);
         }

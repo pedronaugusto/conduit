@@ -37,6 +37,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Record.end` ends what the child starts in the grace, such as a helper its `SIGTERM` handler runs: on macOS, FreeBSD and Linux without a cgroup it was left running and the answer was `.ended`. The tree is looked at again before the `SIGKILL`, with all of it stopped so that nothing more is started; what cannot be followed to its end makes the answer `.unproven`.
 - On Windows a child that inherits a console stream has it: `.inherit`, the default, from a program in a console window gave the child the number of a handle it did not have, so reading the console or writing to its standard error failed. A console handle in `extra_fds` reaches the child too.
 - On Windows a standard handle of this process that names none, such as the `INVALID_HANDLE_VALUE` a launcher left there, is a stream it does not have, and `.inherit` gives the child none: that value was duplicated into a handle to this process with every right on it, and any other failed the spawn. In a `.file` or in `extra_fds` it is `error.Unexpected`.
+- On Linux `Child.kill` asks a child in a cgroup to end when the cgroup has more members than it can hold: it returned `error.OutOfMemory` with nothing sent, so `Child.killWait` and `Reaper.kill` waited out the grace of a child that had been asked nothing.
 - What a gone child left in its process group is told of on every system: `Record.end` answers `.unproven` on macOS and FreeBSD too, where a requested group was refused.
 
 ## [0.12.0] - 2026-12-22

@@ -187,6 +187,9 @@ pub const testing_hook = struct {
     /// `prepare` answers `null` while this is `.off`.
     pub var cgroups: aegis.Atomic(Cgroups) = .init(.on);
     pub const Cgroups = enum(u8) { on, off };
+    /// `.full` makes every member list fail as one too large to hold would.
+    pub var members: aegis.Atomic(Members) = .init(.normal);
+    pub const Members = enum(u8) { normal, full };
 };
 
 /// Whether anything but the leader's zombie is left: `tree.Members` in all
@@ -1038,6 +1041,7 @@ const MemberOps = struct {
         in_group: ?posix.pid_t,
     ) std.mem.Allocator.Error!?usize {
         const sys = cgroup.sys orelse return null;
+        if (builtin.is_test and testing_hook.members.load(.monotonic) == .full) return error.OutOfMemory;
         var storage: [64 * 1024]u8 = undefined;
         var scratch = std.heap.FixedBufferAllocator.init(&storage);
         const gpa = scratch.allocator();
