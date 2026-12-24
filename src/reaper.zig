@@ -148,12 +148,12 @@ pub const Reaper = struct {
         /// the group's id, so the signal cannot reach a group that has since been
         /// given the same number. A descendant that left the group before the
         /// child ended is related to nothing any more and is not reached, which is
-        /// the limit `Child.kill` states too; Linux and Darwin are asked whether
-        /// the group is empty, and elsewhere what is left is sent `SIGKILL` at
-        /// once. A child that was not detached has no group of its own, and
-        /// nothing is signalled for it. The wait needs a handle on the child's
-        /// end (`waitTimeout` says which), and without one the child is reaped
-        /// as it would have been and nothing is signalled.
+        /// the limit `Child.kill` states too; Linux, Darwin and 64-bit FreeBSD
+        /// are asked whether the group is empty, and elsewhere what is left is
+        /// sent `SIGKILL` at once. A child that was not detached has no group of
+        /// its own, and nothing is signalled for it. A wait for the child's end
+        /// that fails is the answer: nothing is signalled then, and the child is
+        /// still to be reaped.
         ///
         /// **Windows**: the job the child was put in is ended as soon as the
         /// child is reaped. There is no request there a process outside the

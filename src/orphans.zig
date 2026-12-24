@@ -368,13 +368,19 @@ pub const Orphans = struct {
         return out[0..n];
     }
 
+    pub const StopError = LookError || error{
+        /// A child conduit started, or one this process had at `start`, has
+        /// not been reaped.
+        DirectChildrenRemain,
+        /// An adopted process still runs: `killAll` ends them.
+        OrphansRemain,
+    };
+
     /// Restores the process attribute and releases the scope after all direct
     /// children and adoptees have been reaped. A failure keeps ownership and
     /// every remaining identity intact, so the owner can end them and call
     /// this again. Once it has succeeded another call does nothing. No child
     /// may be spawned during it.
-    pub const StopError = LookError || error{ DirectChildrenRemain, OrphansRemain };
-
     pub fn stop(orphans: *Orphans, io: std.Io) StopError!void {
         orphans.pin.check(orphans);
         if (!supported or !orphans.running) return;
@@ -461,7 +467,8 @@ pub const Orphans = struct {
         orphans.lock.lock();
         defer orphans.lock.unlock();
         // An event has no caller to tell, and what this look missed the next
-        // one, or `count` or `killAll`, finds and reports: the trace says so.
+        // one, or `count` or `killAll`, finds and reports. It goes to the
+        // program's log, at debug.
         orphans.look(io) catch |err| log.debug("orphans: a look after an event failed ({t}); the next one looks again", .{err});
         orphans.reapEnded(orphans.sys.?);
     }

@@ -54,9 +54,9 @@
 //! Some declarations exist only on POSIX, because what they name exists only
 //! there: `setWinSize` (a console's window belongs to its host), `ttyName` (a
 //! console has no pathname), `foregroundGroup` (it has no foreground group),
-//! `Pty.slaveFile` (a pseudoconsole is not a stream), `pipe`, and `startTime`
-//! and `captureStarted` (a process named past its number). Using one on Windows
-//! is a compile error that says so.
+//! `Pty.slaveFile` (a pseudoconsole is not a stream), `pipe`, and `startTime`,
+//! `captureStarted` and `CapturedPid` (a process named past its number). Using
+//! one on Windows is a compile error that says so.
 //!
 //! `Child.SpawnOptions.detach` and `Child.Signal` are the two places where the
 //! same call means less on Windows than on POSIX, and both say exactly how

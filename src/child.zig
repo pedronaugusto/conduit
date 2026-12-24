@@ -638,8 +638,8 @@ pub const Child = struct {
     /// the child ends, which reactor waits on: a `pidfd` on Linux, a kqueue
     /// registration on Darwin and the BSDs, and the process handle itself on
     /// Windows. So a child that ends is noticed then and not at the end of an
-    /// interval. Where no such handle can be had, the wait asks again on a
-    /// growing interval. Either way it is a cancelation point.
+    /// interval. Where no such handle can be had, the system is asked again
+    /// every few milliseconds. Either way it is a cancelation point.
     ///
     /// `null` while another task holds the wait for this child -- a `Reaper` --
     /// and it has not published a term by the deadline: the child is not this

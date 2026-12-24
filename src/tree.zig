@@ -707,6 +707,9 @@ pub const CapturedPid = struct {
         return captured.process.alive();
     }
 
+    /// Sends `sig` to the process, and says whether it was delivered: false
+    /// for one that has ended, and for one this process may not signal, which
+    /// `alive` tells apart.
     pub fn signal(captured: *const CapturedPid, sig: posix.SIG) bool {
         return captured.process.signal(sig);
     }
@@ -745,7 +748,8 @@ pub const CaptureError = error{
 /// (a `startTime` answer written down earlier), so that a program sweeping
 /// up after a crashed run of itself can signal what it recorded with no
 /// window in which the number could be given to someone else. `null` when
-/// nothing runs at `pid` or what does started at another time.
+/// nothing runs at `pid` or what does started at another time. One that runs
+/// and that this process may not signal is held as any other.
 ///
 /// **Linux**: the pidfd is opened first and the start time read after it;
 /// the pidfd is then asked whether its process is still there, so a start
