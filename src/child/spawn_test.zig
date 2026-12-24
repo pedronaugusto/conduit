@@ -3792,8 +3792,10 @@ test "both spawn paths start the same child" {
         spawn_path.testing_hook.fork.store(fork, .monotonic);
         defer spawn_path.testing_hook.fork.store(false, .monotonic);
         var child = try Child.spawn(gpa, io, .{
-            .argv = &.{ "/bin/sh", "-c", "printf 'out'; printf 'err' 1>&2; exit 3" },
-            .stdio = .{ .pipes = .{ .stdin = false } },
+            // It waits for a line, so it is still running when its group is read:
+            // macOS has no group to report for a child that ended.
+            .argv = &.{ "/bin/sh", "-c", "read go; printf 'out'; printf 'err' 1>&2; exit 3" },
+            .stdio = .{ .pipes = .{} },
             .detach = true,
         });
         defer child.deinit(io);
@@ -3803,7 +3805,7 @@ test "both spawn paths start the same child" {
         try testing.expectEqual(child.state.spawned.pid(), child.state.pgid.?);
         try testing.expectEqual(child.state.spawned.pid(), getpgid(child.state.spawned.pid()));
 
-        var result = try child.output(gpa, io, .{ .timeout = within_budget });
+        var result = try child.exchange(gpa, io, "go\n", .{ .timeout = within_budget });
         defer result.deinit();
         try testing.expectEqualStrings("out", result.stdout());
         try testing.expectEqualStrings("err", result.stderr());
