@@ -1169,7 +1169,7 @@ const MemberOps = struct {
             }
             var set: [2]reactor.Waitable = .{ .{ .priority = events }, undefined };
             if (wake) |w| set[1] = .{ .wake = w };
-            const ready = reactor.waitAny(io, set[0 .. @as(usize, 1) + @intFromBool(wake != null)], timeout) catch |err| switch (err) {
+            const ready = reactor.waitAny(io, set[0 .. @as(usize, 1) + @intFromBool(wake != null)], deadline.toTimeout()) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.Timeout => return .timeout,
                 error.Unsupported, error.Unexpected => break :watched,

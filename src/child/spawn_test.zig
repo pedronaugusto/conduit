@@ -1862,6 +1862,50 @@ test "a recorded cgroup waits on population changes" {
     try testing.expect(try recorded.waitEmpty(io, .none));
 }
 
+/// Freezes and thaws a cgroup, each a change of its `cgroup.events`, until
+/// told to stop or for two seconds.
+const Toggler = struct {
+    path: [:0]const u8,
+    stop: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+    ended: std.atomic.Value(bool) = .init(false),
+
+    fn run(toggler: *Toggler) std.Io.Cancelable!void {
+        defer toggler.ended.store(true, .release);
+        const fd = c.open(toggler.path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
+        if (fd < 0) return toggler.failed.store(true, .release);
+        defer _ = c.close(fd);
+        defer _ = c.write(fd, "0", 1);
+        for (0..100) |i| {
+            if (toggler.stop.load(.acquire)) return;
+            if (c.write(fd, if (i % 2 == 0) "1" else "0", 1) != 1) return toggler.failed.store(true, .release);
+            try std.Io.sleep(io, .fromMilliseconds(20), .awake);
+        }
+    }
+};
+
+test "a wait for the tree keeps to its timeout while the cgroup's events change" {
+    if (is_windows or !try cgroupsHere()) return error.SkipZigTest;
+    var child = try Child.spawn(gpa, io, .{ .argv = &script.sleep_forever, .stdio = .ignore });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
+    var name: [std.Io.Dir.max_path_bytes + 80]u8 = undefined;
+    var toggler: Toggler = .{ .path = try std.mem.printSentinel(&name, "{s}/cgroup.freeze", .{child.state.cgroup.path(&where).?}, 0) };
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, Toggler.run, .{&toggler});
+
+    const emptied = try child.waitTree(io, Deadline.within(.fromMilliseconds(200)));
+    const outlasted = toggler.ended.load(.acquire);
+    toggler.stop.store(true, .release);
+    try group.await(io);
+    if (toggler.failed.load(.acquire)) return error.SkipZigTest;
+    try testing.expect(!emptied);
+    // A wait begun again at each change would have gone on as long as they did.
+    try testing.expect(!outlasted);
+}
+
 test "a child whose cgroup has more members than can be held is asked to end all the same" {
     if (is_windows or !try cgroupsHere()) return error.SkipZigTest;
     for ([_]Child.Descendants{ .survive, .contain }) |policy| {
