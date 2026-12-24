@@ -67,37 +67,71 @@ fn linuxMemory(sys: door.System, pid: posix.pid_t) Error!Memory {
         else => error.Unexpected,
     };
     defer _ = sys.call(c.close, .{fd});
-    // The status file is about 1.5 KiB; the two lines come early in it.
-    var text: [8192]u8 = undefined;
-    var filled: usize = 0;
-    while (filled < text.len) {
-        const n = sys.call(c.read, .{ fd, text[filled..].ptr, text.len - filled });
+    // The status file is about 1.5 KiB, and more for a user in many groups,
+    // whose line comes before the two wanted.
+    var status: LinuxStatus = .{};
+    var text: [2048]u8 = undefined;
+    while (true) {
+        const n = sys.call(c.read, .{ fd, &text, text.len });
         if (n < 0) {
             if (door.cErrno(n) == .INTR) continue;
             return if (door.cErrno(n) == .SRCH) error.ProcessEnded else error.Unexpected;
         }
-        if (n == 0) break;
-        filled += @intCast(n);
+        if (n == 0) return status.end();
+        try status.take(text[0..@intCast(n)]);
     }
-    return parseLinuxStatus(text[0..filled]);
 }
 
-/// The two lines of a Linux `/proc/<pid>/status`, in KiB. A zombie's status
-/// has neither: its memory is gone.
-pub fn parseLinuxStatus(text: []const u8) Error!Memory {
-    var current: ?u64 = null;
-    var peak: ?u64 = null;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        const slot = if (std.mem.startsWith(u8, line, "VmRSS:")) &current else if (std.mem.startsWith(u8, line, "VmHWM:")) &peak else continue;
+/// The two lines of a Linux `/proc/<pid>/status`, in KiB, from its text in
+/// pieces cut anywhere. A zombie's status has neither: its memory is gone.
+pub const LinuxStatus = struct {
+    current: ?u64 = null,
+    peak: ?u64 = null,
+    /// The start of the line being read: all of either line wanted, whose
+    /// longest is a name, a number and a unit. Of a longer line the rest is
+    /// dropped as it comes.
+    line: [64]u8 = undefined,
+    len: usize = 0,
+
+    pub fn take(status: *LinuxStatus, text: []const u8) Error!void {
+        var rest = text;
+        while (std.mem.findScalar(u8, rest, '\n')) |at| {
+            status.add(rest[0..at]);
+            try status.endLine();
+            rest = rest[at + 1 ..];
+        }
+        status.add(rest);
+    }
+
+    pub fn end(status: *LinuxStatus) Error!Memory {
+        try status.endLine();
+        if (status.current == null and status.peak == null) return error.ProcessEnded;
+        return .{ .current = status.current orelse return error.Unexpected, .peak = status.peak orelse return error.Unexpected };
+    }
+
+    fn add(status: *LinuxStatus, text: []const u8) void {
+        const kept = @min(text.len, status.line.len - status.len);
+        @memcpy(status.line[status.len..][0..kept], text[0..kept]);
+        status.len += kept;
+    }
+
+    fn endLine(status: *LinuxStatus) Error!void {
+        const line = status.line[0..status.len];
+        status.len = 0;
+        const slot = if (std.mem.startsWith(u8, line, "VmRSS:")) &status.current else if (std.mem.startsWith(u8, line, "VmHWM:")) &status.peak else return;
         var fields = std.mem.tokenizeAny(u8, line[6..], " \t");
         const kib = std.fmt.parseInt(u64, fields.next() orelse return error.Unexpected, 10) catch return error.Unexpected;
         const unit = fields.next() orelse return error.Unexpected;
         if (!std.mem.eql(u8, unit, "kB")) return error.Unexpected;
         slot.* = std.math.mul(u64, kib, 1024) catch return error.Unexpected;
     }
-    if (current == null and peak == null) return error.ProcessEnded;
-    return .{ .current = current orelse return error.Unexpected, .peak = peak orelse return error.Unexpected };
+};
+
+/// `LinuxStatus` over a text held whole.
+pub fn parseLinuxStatus(text: []const u8) Error!Memory {
+    var status: LinuxStatus = .{};
+    try status.take(text);
+    return status.end();
 }
 
 /// `struct rusage_info_v4` of `<sys/resource.h>`, through the fields read.
@@ -175,4 +209,16 @@ test "a Linux status gives its resident set and its peak, and a zombie's is ende
     try std.testing.expectEqual(@as(u64, 70000 * 1024), memory.peak);
     try std.testing.expectError(error.ProcessEnded, parseLinuxStatus("Name:\tserver\nState:\tZ (zombie)\n"));
     try std.testing.expectError(error.Unexpected, parseLinuxStatus("VmRSS:\t12 MB\nVmHWM:\t1 kB\n"));
+}
+
+test "a Linux status is read past a line of any length, however it is cut" {
+    const status = "Name:\tserver\nGroups:\t" ++ &@as([66_000]u8, @splat('4')) ++ "\nVmHWM:\t   70000 kB\nVmRSS:\t    6000 kB\nThreads:\t4\n";
+    for ([_]usize{ 1, 63, 2048, status.len }) |piece| {
+        var reading: LinuxStatus = .{};
+        var pieces = std.mem.window(u8, status, piece, piece);
+        while (pieces.next()) |text| try reading.take(text);
+        const memory = try reading.end();
+        try std.testing.expectEqual(@as(u64, 6000 * 1024), memory.current);
+        try std.testing.expectEqual(@as(u64, 70000 * 1024), memory.peak);
+    }
 }
