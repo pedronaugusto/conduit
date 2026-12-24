@@ -35,6 +35,9 @@
 //! through held identities before signalling. A PID alone is
 //! never used as a later signal target because it may have been recycled by
 //! then.
+//!
+//! Windows compiles this file for `Adopted` and `after_kill` alone. A process
+//! is a handle there and has no KILL, so the tests of the walk skip.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -97,6 +100,7 @@ pub fn childrenPath(buffer: *[children_path_max + 1]u8, id: posix.pid_t) [:0]con
 }
 
 test "a thread's children file is named from its id" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [children_path_max + 1]u8 = undefined;
     try std.testing.expectEqualStrings("4012/children", childrenPath(&buffer, 4012));
     try std.testing.expectEqualStrings("-2147483648/children", childrenPath(&buffer, std.math.minInt(posix.pid_t)));
@@ -491,6 +495,7 @@ fn inTree(records: []const TableRecord, pid: posix.pid_t) bool {
 }
 
 test "the Linux walk holds the tree, not the process table" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // Twenty thousand processes, a tree of five below 100 among them, and a
     // walk workspace the size of the one `signalDescendants` uses. One of the
     // tree has a lower number than its parent, as after pid wrap-around.
@@ -1009,6 +1014,7 @@ fn killHeld(comptime Held: type, process: *const Held) error{UnableToEnd}!void {
 }
 
 test "a held process is ended when KILL is delivered before exit is observable" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const Fake = struct {
         const Self = @This();
         live: bool = true,
