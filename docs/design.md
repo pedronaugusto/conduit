@@ -136,7 +136,7 @@ assumed; a refusal (a read-only cgroup mount, as in a default container; a
 cgroup owned by root, as in an SSH session; a cgroup v1 system; a kernel
 before 5.14) is remembered, and every child is started as before and reached
 as below. The cgroup is owned by the child's lifecycle; a
-contained spawn takes `posix_spawn` only where the C library can start a child
+spawn into one takes `posix_spawn` only where the C library can start a child
 in a cgroup — glibc 2.39 and later, as built for — and the fork otherwise,
 since joining a cgroup is a write and there is no file action for one; this
 process holds one more descriptor per child, and makes and removes one directory per child
@@ -169,15 +169,17 @@ ends. Nothing wakes an idle program for it: a look — a read of
 `/proc/self/task/<tid>/children` per thread and a `waitid` per child, a
 bounded process scan — runs when a child of conduit's is reaped (the moment
 what it left has become this process's), when a spawn returns, and in
-`count` and `killAll`, so an orphan that ends while none of those happens
+`count`, `list`, `killAll` and `stop`, so an orphan that ends while none of those happens
 stays a zombie until the next one; each adopted process holds a pidfd
 until it is reaped; each child conduit starts while it runs holds one more
 descriptor until it has been reaped, and every Linux spawn takes that lock,
 running or not. `Child.kill` does not reach an adopted process on the
 child's account unless the child's cgroup holds it: nothing else says which
 child it came from, and it does not guess. A contained Linux child instead
-has its private adoption supervisor. `Orphans.deinit` signals nothing and
-refuses to release a scope that still owns a direct child or adoptee.
+has its private adoption supervisor. `Orphans.stop` signals nothing and
+refuses to end a scope that still owns a direct child or adoptee. `deinit`
+cannot refuse: it signals nothing either, and ends what `stop` did not as far
+as it can, the attribute put back and the pidfds closed.
 
 Otherwise POSIX has no container for a tree, so `kill` reaches three things:
 the child, the child's process group when `detach` made one, and every
@@ -192,8 +194,9 @@ gave itself a process group with `setsid` or `setpgid` is reached, and for
 and the walk are asked again until a pass names nothing. A process that has
 both left the group and been orphaned before anything looked is reached by no
 system, and a grandchild of a child that was already reaped keeps running. The
-walk signals stable process identities — pidfds on Linux and audit tokens on
-Darwin — so a descendant that exits cannot turn a recycled PID into a signal
+walk signals stable process identities — pidfds on Linux, audit tokens on
+Darwin, and on FreeBSD the number with its start, read again before each
+signal — so a descendant that exits cannot turn a recycled PID into a signal
 for an unrelated process. Each candidate's ancestry is proved through held
 identities before delivery. The walk holds the tree, never the whole process
 table, in a 64 KiB stack workspace: about two thousand descendants of one child. A
@@ -258,8 +261,10 @@ other.
 that needs nothing done between the fork and the exec is handed to
 `posix_spawn`, which does not copy the parent's page tables.
 Everything that can only be done in a fork child sends the spawn back to the
-fork — `credentials` and `resource_limits`, which a process sets on itself;
-`cwd` on Linux (Darwin's `posix_spawn_file_actions_addchdir_np` is a file
+fork — `credentials`, `resource_limits` and `parent_death_signal`, which a
+process sets on itself; `descendants = .contain` on Linux, where a supervisor
+starts the child, and on Darwin, where the child is held until its lineage is
+watched; `cwd` on Linux (Darwin's `posix_spawn_file_actions_addchdir_np` is a file
 action that can be trusted, glibc's has a history), `Stream.close`, a
 caller's file at descriptor 0, 1 or 2, an `extra_fds` file at a number one of
 them is placed at, and on Linux a C library without
@@ -270,9 +275,8 @@ leader's first terminal open does there. On a pair another session has already
 the open would succeed and leave the child without one, so that spawn is a
 fork, whose `TIOCSCTTY` says so. On macOS and the BSDs it keeps the
 fork: a terminal becomes controlling there only through `TIOCSCTTY`, an ioctl
-no file action can make. The fast path runs on Linux and macOS, which are the
-systems the suite runs on; the BSDs number the attribute flags differently and
-keep the fork. A child put in a
+no file action can make. The fast path is Linux's and macOS's; the BSDs
+number the attribute flags differently and keep the fork. A child put in a
 cgroup of its own on Linux is forked too, unless the C library can start it in
 the cgroup (above). `bay test
 -Dfork-spawn` runs the whole suite with it turned off.
@@ -304,7 +308,7 @@ above the extras. A fork child on Linux closes them with `close_range`, one
 call; one on Darwin does not `execve` but calls `posix_spawn` with
 `POSIX_SPAWN_SETEXEC` and `POSIX_SPAWN_CLOEXEC_DEFAULT`, the attribute and
 actions made in the parent before the fork, so no loop over every number a
-process may hold is run on either system. The BSDs, cross-compiled here, use
+process may hold is run on either system. The BSDs use
 `closefrom`.
 
 **Allocation.** `Child.spawn` and `spawnShell` take an allocator and retain the
@@ -329,22 +333,40 @@ the list a FreeBSD supervisor keeps of a tree of more than 64 processes, in its
 own process. `Pty.open` retains its allocator
 for Windows geometry until every end of the pair closes; POSIX uses no
 allocation. `spawnShell` forwards its allocator, which must outlive the
-Shell on Windows. Other operations use
+`Shell`. Other operations use
 fixed or caller supplied buffers, `Expect` included.
 
 **Thread safety.** One task at a time per `Child` or `Pty`, except `Pty.resize`,
 which is one call; `Reaper`, which exists so a wait can be in flight while
 another task works; and `Child.output`, which reads two streams at once. An
 `InputWriter` serializes its queue and writes on one task of its own. A child
-is reaped once however many tasks ask: the right to be inside the
-system's wait is taken with an atomic, and whoever has it publishes the term to
+is reaped once however many tasks ask: one task at a time holds the right to be
+inside the system's wait, and whoever has it publishes the term to
 the rest — so `killWait` is legal while a `Reaper` runs, which is the sequence
 the `Reaper` exists for. A separate identity claim covers the whole descendant
 walk and signal delivery, and the final reap. A
 wait observes the exit without holding that claim, so it can still be stopped;
 once reaped, its process or group id is never used for signalling again.
-Darwin waits retain exit notes on the fork watcher registered before the child runs, avoiding a sleeping retry when a later registration would be refused.
-Output collection borrows that watcher too, waited on beside the two streams, and reported ahead of them, from the calling task on every system. So a stream that something the child left running never lets go empty does not hide the child's end, which is when the drain starts; what the child itself left in a stream is at most what a pipe holds, and is read whatever the drain is. On Windows each stream's read is an overlapped call waited on beside the process, so `output` starts no task on any `std.Io`.
+On POSIX a wait is on a watch of the child's end opened as it is spawned and
+kept until `deinit`, since Darwin refuses one opened after the child has ended.
+Output collection waits on that watch too, beside the two streams and reported
+ahead of them, from the calling task on every system. So a stream that something
+the child left running never lets go empty does not hide the child's end, which
+is when the drain starts; what the child itself left in a stream is at most what
+a pipe holds, and is read whatever the drain is. On Windows each stream's read is
+an overlapped call waited on beside the process, so `output` starts no task on
+any `std.Io`.
+
+**Two kinds of lock are not aegis's.** aegis's guards couple a lock to one
+value, spin only over short bounded sections, or wait on a `std.Io`. The
+identity claim guards the use of a name the system owns, not a value; it is
+held across a descendant walk and the signals, and a `tryWait` has to take it
+without waiting. The locks of `Orphans` are held across a look through `/proc`;
+its list of conduit's own children is reached by a look under one of them held
+alone, and by a spawn under that one shared and a second; and a spawn as it
+begins and `deinit` take them with no `std.Io` to wait with. So these are locks of one aegis cell whose waiters give
+the processor back between tries (`src/spin.zig`, and the gate in
+`src/orphans.zig`).
 
 ## Expect: literal patterns, or the caller's matcher
 
