@@ -3070,6 +3070,18 @@ test "a detached pty child is the terminal's foreground process group, and an at
     );
 }
 
+test "a handle that is no terminal is said to be none, not a terminal nobody has claimed" {
+    if (is_windows) return error.SkipZigTest;
+    const ends = try conduit.pipe(io, .{});
+    defer for (ends) |end| {
+        _ = c.close(end);
+    };
+    try testing.expectError(error.NotATerminal, conduit.foregroundGroup(io, ends[0]));
+    const file = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{});
+    defer file.close(io);
+    try testing.expectError(error.NotATerminal, conduit.foregroundGroup(io, file.handle));
+}
+
 test "closing the master hangs the terminal up, and a detached child gets SIGHUP" {
     // POSIX only: there is no Windows counterpart. Closing a pseudoconsole is
     // `ClosePseudoConsole`, which ends the client outright rather than

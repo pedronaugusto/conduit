@@ -649,21 +649,30 @@ fn foregroundGroupImpl(io: std.Io, handle: Handle) ForegroundGroupError!posix.pi
     return foregroundGroupPosix(door.of(io) orelse return error.Unsupported, handle);
 }
 
+/// What `ENOTTY` means for a question about a controlling terminal: the system
+/// says it of a terminal that is not one, and of a handle that is no terminal.
+fn unclaimed(sys: door.System, handle: Handle) ForegroundGroupError {
+    return if (isTtyWith(sys, handle)) error.NoForegroundGroup else error.NotATerminal;
+}
+
 fn foregroundGroupPosix(sys: door.System, handle: Handle) ForegroundGroupError!posix.pid_t {
+    // A pipe or a socket has an owner of its own, which Darwin and the BSDs
+    // tell under the same request.
+    if (!is_linux and !isTtyWith(sys, handle)) return error.NotATerminal;
     var group: posix.pid_t = 0;
     if (is_linux or is_darwin) {
         // TIOCGPGRP, by its number where the C library would not be asked.
         const tiocgpgrp: u32 = if (is_linux) std.os.linux.T.IOCGPGRP else 0x40047477;
         switch (door.errno(sys.callVariadic(system.ioctl, .{ handle, request(tiocgpgrp), @intFromPtr(&group) }))) { // safe: the address of a local the ioctl writes a pid to, alive across it
             .SUCCESS => {},
-            .NOTTY => return error.NoForegroundGroup,
+            .NOTTY => return unclaimed(sys, handle),
             .BADF, .INVAL => return error.NotATerminal,
             else => |err| return door.unexpectedErrno(err),
         }
     } else {
         group = sys.call(libc.tcgetpgrp, .{handle});
         if (group < 0) return switch (door.cErrno(@as(c_int, -1))) {
-            .NOTTY => error.NoForegroundGroup,
+            .NOTTY => unclaimed(sys, handle),
             .BADF, .INVAL => error.NotATerminal,
             else => |err| door.unexpectedErrno(err),
         };
