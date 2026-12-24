@@ -1,6 +1,5 @@
 //! One descendant lifetime contract on every host.
 const std = @import("std");
-const reap = @import("../testing/support.zig").reap;
 const builtin = @import("builtin");
 const Child = @import("../child.zig").Child;
 const windows = builtin.target.os.tag == .windows;
