@@ -19,7 +19,9 @@
 //!   (`POSIX_SPAWN_SETSID`, glibc 2.26 and musl) and opens its terminal by
 //!   name, without `O_NOCTTY`: glibc and musl both make the session before
 //!   the file actions run, and Linux gives a session leader with no
-//!   controlling terminal the first terminal it opens;
+//!   controlling terminal the first terminal it opens, unless another
+//!   session has it. A pair a session already has is left to the fork, whose
+//!   `TIOCSCTTY` fails where the open would not say;
 //! * `credentials` and `resource_limits`, which a process sets on itself;
 //! * `cwd` on Linux, because glibc's file action for it arrived late and has
 //!   a history of not working. Darwin's `posix_spawn_file_actions_addchdir_np`
@@ -220,6 +222,11 @@ pub fn spawn(
     var terminal_slot: ?posix.fd_t = null;
     if (session) {
         const slave = options.stdio.pty.slaveHandle().?;
+        // The kernel gives a terminal to the session that opens it only while
+        // no other has it, and says nothing where one has: the fork child
+        // asks for it, and is told.
+        const master = options.stdio.pty.readHandle() orelse return null;
+        if (sys.call(libc.tcgetsid, .{master}) >= 0) return null;
         // ttyname_r(3) writes the terminal's name, NUL-terminated, where it answers 0
         if (sys.call(libc.ttyname_r, .{ slave, &terminal_name, terminal_name.len }) != 0) return null;
     }

@@ -266,7 +266,9 @@ them is placed at, and on Linux a C library without
 `posix_spawn_file_actions_addclosefrom_np` (glibc before 2.34, musl). A detached child on a pseudo-terminal takes `posix_spawn` on
 Linux: `POSIX_SPAWN_SETSID` makes the session, and the terminal's name opened
 without `O_NOCTTY` in that session makes it the controlling one, as a session
-leader's first terminal open does there. On macOS and the BSDs it keeps the
+leader's first terminal open does there. On a pair another session has already
+the open would succeed and leave the child without one, so that spawn is a
+fork, whose `TIOCSCTTY` says so. On macOS and the BSDs it keeps the
 fork: a terminal becomes controlling there only through `TIOCSCTTY`, an ioctl
 no file action can make. The fast path runs on Linux and macOS, which are the
 systems the suite runs on; the BSDs number the attribute flags differently and

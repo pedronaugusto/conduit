@@ -3954,6 +3954,33 @@ const ForkPath = struct {
     }
 };
 
+test "a terminal another session has is refused to a second detached child, down both spawn paths" {
+    if (is_windows) return error.SkipZigTest;
+    // With a cgroup to join, a build for an older glibc forks.
+    cgroup.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroup.testing_hook.cgroups.store(.on, .monotonic);
+    for ([_]bool{ false, true }) |fork| {
+        spawn_path.testing_hook.fork.store(fork, .monotonic);
+        defer spawn_path.testing_hook.fork.store(false, .monotonic);
+        var pty = try Pty.open(gpa, io, .{ .rows = 24, .cols = 80 });
+        defer pty.close(io);
+        const options: Child.SpawnOptions = .{
+            .argv = &.{ "/bin/sleep", "30" },
+            .stdio = .{ .pty = &pty },
+            .detach = true,
+        };
+        var first = try Child.spawn(gpa, io, options);
+        defer first.deinit(io);
+        defer reap(&first, io);
+        if (Child.spawn(gpa, io, options)) |started| {
+            var second = started;
+            defer second.deinit(io);
+            defer reap(&second, io);
+            return error.TestExpectedError;
+        } else |err| try testing.expectEqual(error.ControllingTerminalFailed, err);
+    }
+}
+
 test "both spawn paths start the same child" {
     if (is_windows or !fast_path) return error.SkipZigTest;
     // A child in a cgroup of its own is always forked, so this is about the
