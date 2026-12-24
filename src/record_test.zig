@@ -400,6 +400,58 @@ test "a tree too large to hold is not signalled by its record" {
     try expectRunning(&fixture);
 }
 
+/// Leaves this process `free` descriptors to open, until `restore`.
+const Descriptors = struct {
+    saved: std.posix.rlimit,
+
+    fn leave(free: usize) !Descriptors {
+        const saved = try std.posix.getrlimit(.NOFILE);
+        var taken: [8]c_int = undefined;
+        var count: usize = 0;
+        defer for (taken[0..count]) |fd| {
+            _ = c.close(fd);
+        };
+        // The lowest free numbers, one past what is left: a limit at the last
+        // leaves the ones before it.
+        while (count <= free) : (count += 1) {
+            taken[count] = c.dup(2);
+            if (taken[count] < 0) return error.SkipZigTest;
+        }
+        try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(taken[free]), .max = saved.max });
+        return .{ .saved = saved };
+    }
+
+    fn restore(descriptors: Descriptors) void {
+        std.posix.setrlimit(.NOFILE, descriptors.saved) catch |err| std.debug.panic("the descriptor limit stays lowered: {t}", .{err});
+    }
+};
+
+test "a tree there are no descriptors to hold is told, never passed over as gone" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    var fixture = try daemon.Fixture.start(.survive, "");
+    defer fixture.deinit();
+    var path: [Record.path_max]u8 = undefined;
+    const record = try recordOf(&fixture.child, &path);
+    // With one the child itself is held and nothing read of it; with two its
+    // tree cannot be read.
+    for ([_]usize{ 1, 2 }) |free| {
+        const descriptors: Descriptors = try .leave(free);
+        const answer = record.end(io, soon);
+        descriptors.restore();
+        try testing.expectError(error.OutOfMemory, answer);
+        try expectRunning(&fixture);
+    }
+    // A kill sends the child's own signal all the same, and says that the
+    // rest of the tree could not be looked at.
+    const descriptors: Descriptors = try .leave(1);
+    const answer = fixture.child.kill(io, .kill);
+    descriptors.restore();
+    try testing.expectError(error.OutOfMemory, answer);
+    try testing.expectEqual(Child.Term{ .signal = .KILL }, (try fixture.child.waitTimeout(io, within_budget)).?);
+}
+
 test "what a gone child left in its group is unproven" {
     if (windows) return error.SkipZigTest;
     // In a cgroup it would be proven the child's, and ended.

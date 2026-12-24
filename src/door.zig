@@ -78,6 +78,14 @@ pub const cErrno = std.c.errno;
 pub const errno = std.posix.errno;
 /// The error a raw Linux system call's result reports.
 pub const linuxErrno = std.os.linux.errno;
+/// Whether an error number says that this process or the system had no
+/// descriptor or memory left, which is no answer about what was asked for.
+pub fn isShortage(err: std.posix.E) bool {
+    return switch (err) {
+        .MFILE, .NFILE, .NOMEM => true,
+        else => false,
+    };
+}
 /// An error number nothing expected, logged where tracing is on.
 pub const unexpectedErrno = std.posix.unexpectedErrno;
 /// A Windows status nothing expected, logged where tracing is on.

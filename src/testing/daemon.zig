@@ -38,9 +38,11 @@ pub const Process = if (windows) struct {
         // nothing to test.
         const since = (tree.startTime(std.testing.io, id) catch |err| switch (err) {
             error.Unsupported => return error.SkipZigTest,
+            else => |other| return other,
         }) orelse return error.TestDaemonNotFound;
         const held = (tree.captureStarted(std.testing.io, id, since) catch |err| switch (err) {
             error.Unsupported => return error.SkipZigTest,
+            else => |other| return other,
         }) orelse return error.TestDaemonNotFound;
         return .{ .held = held };
     }

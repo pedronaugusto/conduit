@@ -19,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Reaper.enableSubreaper`, `Reaper.adoptionRecords`, `Reaper.adoptionPulse` and `Reaper.adoptionCount` are gone: use `Orphans.start`, `list`, `adoptionPulse` and `adoptionCount`. No task reaps orphans by itself: call `count` when ended orphans are to be reaped, and `killAll` before `stop`. For one child, use `.descendants = .contain`.
 - `Reaper.StopError` is gone: `Reaper.stop` returns `void`. `Reaper.init` is given a child that is already spawned.
 - `Child.output` returns `error.NoOutputPipe` for a child with no output to read, and leaves it running: it returned two empty strings, which read as a silent program. `Child.OutputError` has the error; `Child.exchange` and `Child.exchangeInto` take such a child as before. Migration: `wait` for a child whose output is not read.
+- `conduit.StartTimeError` and `conduit.CaptureError` have `SystemResources`: on Linux `conduit.startTime` and `conduit.captureStarted` return it where no descriptor is left to look with, where they returned `null`, which reads as a process that has gone. Migration: a switch on either names it.
 - On FreeBSD `startTime` counts from boot and `bootIdentity` is a UUID (`kern.boot_id`), so neither moves when the clock is set. A value kept by 0.12.0 matches nothing.
 
 ### Added
@@ -31,6 +32,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - On Windows `Child.output`, `Child.exchange` and `Child.exchangeInto` return the whole output of a child that a `Reaper` or `Child.holdReap` on another task reaped meanwhile: the reap closed the process handle they wait on, and the call failed with `error.ReadFailed`. The handle now stays open until `Child.deinit`.
 - A contained child on Linux and 64-bit FreeBSD whose tree holds a process the caller may not signal, such as an orphaned `sudo`, completes once that process has ended: `Child.wait`, `Child.killWait` and `Child.deinit` never returned, the processes listed after it were neither ended nor reaped, and a `.terminate` it refused ended the whole scope. A supervisor whose caller has gone no longer spins while it waits for one.
+- On Linux `Child.kill`, `Record.end`, `CapturedPid.signalDescendants` and `CapturedPid.signalGroupSince` return `error.OutOfMemory` when there is no descriptor left to hold a process of the tree by. They passed over it as one that had ended and reported success while it ran on; `Record.end` signals nothing then, and can be called again.
 - What a gone child left in its process group is told of on every system: `Record.end` answers `.unproven` on macOS and FreeBSD too, where a requested group was refused.
 
 ## [0.12.0] - 2026-12-22

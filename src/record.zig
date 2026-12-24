@@ -134,8 +134,9 @@ pub const Record = struct {
     pub const EndError = error{
         /// A process or cgroup proven to be the record's did not end after its kill.
         UnableToEnd,
-        /// The child's descendants could not all be held, so neither they nor
-        /// the child were signalled.
+        /// The child, its supervisor or its descendants could not all be held,
+        /// for want of memory or descriptors, so neither the child nor they
+        /// were signalled.
         OutOfMemory,
     } || std.Io.Cancelable;
 
@@ -175,10 +176,10 @@ pub const Record = struct {
         if (comptime is_windows) return endWindows(record, io, sys);
 
         const own = sys.call(std.c.getpid, .{});
-        if (record.pid <= 1 or record.pid == own or tree.runsBelow(sys, record.pid, record.start)) return .unproven;
+        if (record.pid <= 1 or record.pid == own or try tree.runsBelow(sys, record.pid, record.start)) return .unproven;
         const owner: ?Process = if (comptime supervised) record.supervisor else null;
         if (owner) |supervisor| if (supervisor.pid <= 1 or supervisor.pid == own or
-            tree.runsBelow(sys, supervisor.pid, supervisor.start)) return .unproven;
+            try tree.runsBelow(sys, supervisor.pid, supervisor.start)) return .unproven;
         var contained: ?cgroups.Cgroup.Recorded = if (record.cgroup) |cgroup| cgroups.Cgroup.openRecorded(io, cgroup.path, cgroup.id) else null;
         // Closing removes the directory once it is empty.
         defer if (contained) |*held| held.close();
@@ -208,6 +209,7 @@ pub const Record = struct {
 fn endSupervisor(io: std.Io, supervisor: Record.Process, grace: Duration) Record.EndError!bool {
     var held = (tree.captureStarted(io, supervisor.pid, supervisor.start) catch |err| switch (err) {
         error.Unsupported => return false,
+        error.SystemResources => return error.OutOfMemory,
     }) orelse return false;
     defer held.deinit();
     if (!held.signal(.TERM) and held.alive()) return error.UnableToEnd;

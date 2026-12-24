@@ -291,9 +291,11 @@ fn captured(io: std.Io) !void {
     // FreeBSD's; elsewhere conduit answers `Unsupported`.
     const since = (conduit.startTime(std.testing.io, pid) catch |err| switch (err) {
         error.Unsupported => return error.SkipZigTest,
+        else => |other| return other,
     }) orelse return error.SkipZigTest;
     var held = (conduit.captureStarted(std.testing.io, pid, since) catch |err| switch (err) {
         error.Unsupported => return error.SkipZigTest,
+        else => |other| return other,
     }) orelse return error.SkipZigTest;
     defer held.deinit();
 

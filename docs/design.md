@@ -197,8 +197,9 @@ Darwin — so a descendant that exits cannot turn a recycled PID into a signal
 for an unrelated process. Each candidate's ancestry is proved through held
 identities before delivery. The walk holds the tree, never the whole process
 table, in a 64 KiB stack workspace: about two thousand descendants of one child. A
-tree larger than that is not walked; `kill` still signals the child or its
-group, then reports `error.OutOfMemory`. On
+tree larger than that, or one there are no descriptors left to hold, is not
+walked: a process that could not be held is never taken for one that has gone.
+`kill` still signals the child or its group, then reports `error.OutOfMemory`. On
 Darwin, where the walk is a pass over the whole process table each time it
 is asked, a child that has never forked is not walked at all: `spawn` watches
 its forks with a kqueue registered before the child runs anything — a

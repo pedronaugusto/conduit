@@ -493,7 +493,7 @@ switch (try kept.end(io, .{})) {
 | `.gone` | Nothing of it runs on this boot of this machine. |
 | `.unproven` | What could be proven its own was ended. Something else may be its own, nothing proves it, and it was left alone. |
 | `error.UnableToEnd` | A process or cgroup proven to be the record's did not end after its kill. |
-| `error.OutOfMemory` | Its descendants could not all be held, so neither they nor the child were signalled. |
+| `error.OutOfMemory` | The child or its descendants could not all be held, for want of memory or descriptors, so neither they nor the child were signalled. |
 
 - A record is a plain value with no handle and nothing to release. Only
   `cgroup.path` is borrowed, from the buffer given to `child.record` or from

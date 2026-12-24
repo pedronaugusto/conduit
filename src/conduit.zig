@@ -266,7 +266,8 @@ pub const HostNameError = @import("host_name.zig").Error;
 /// same pid shares: a pid written down with it can be told, later, from a
 /// stranger given the number since. `null` when there is no such process or
 /// it has ended; `error.Unsupported` where the system has no cheap way to
-/// ask (Linux, Darwin and 64-bit FreeBSD have one). POSIX only.
+/// ask (Linux, Darwin and 64-bit FreeBSD have one). A look that had no
+/// descriptor to be made with is an error too, never `null`. POSIX only.
 ///
 /// For a lock or a record of a process this package did not start; a child's
 /// own is `Child.record`.

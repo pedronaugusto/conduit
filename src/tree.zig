@@ -157,7 +157,7 @@ pub fn forceHeldGroup(sys: door.System, pgid: posix.pid_t, leader: posix.pid_t) 
 /// recycled before capture cannot authorize a signal just by being in the
 /// snapshot. On Darwin `alive` checks the stable process unique id.
 fn signalDescendantsGuarded(sys: door.System, root: posix.pid_t, guard: ?*const Process, sig: posix.SIG, in_group: ?posix.pid_t) std.mem.Allocator.Error!usize {
-    var captured_root: ?Process = if (guard == null) Process.capture(sys, root) else null;
+    var captured_root: ?Process = if (guard == null) try holdProcess(sys, root) else null;
     defer if (captured_root) |*held| held.deinit();
     const anchor = guard orelse if (captured_root) |*held| held else return 0;
     if (!anchor.alive()) return 0;
@@ -270,13 +270,17 @@ fn provenBelow(sys: door.System, gpa: std.mem.Allocator, root: *const Process, c
     }
     var current = candidate;
     while (current.alive()) {
-        const parent_pid = parentOf(sys, current.pid) orelse return false;
+        const parent_pid = (try parentNow(sys, current.pid)) orelse return false;
         if (parent_pid <= 1 or parent_pid == current.pid) return false;
         if (parent_pid == root.pid) {
-            return root.alive() and current.alive() and parentOf(sys, current.pid) == root.pid;
+            return root.alive() and current.alive() and try parentNow(sys, current.pid) == root.pid;
         }
-        var parent = Process.capture(sys, parent_pid) orelse return false;
-        if (!parent.alive() or !current.alive() or parentOf(sys, current.pid) != parent_pid) {
+        var parent = (try holdProcess(sys, parent_pid)) orelse return false;
+        const linked = parent.alive() and current.alive() and (parentNow(sys, current.pid) catch |err| {
+            parent.deinit();
+            return err;
+        }) == parent_pid;
+        if (!linked) {
             parent.deinit();
             return false;
         }
@@ -292,7 +296,13 @@ fn provenBelow(sys: door.System, gpa: std.mem.Allocator, root: *const Process, c
 /// The parent of the process at `pid` now; null where no process is there or
 /// the system has no cheap way to ask.
 pub fn parentOf(sys: door.System, pid: posix.pid_t) ?posix.pid_t {
-    if (comptime builtin.target.os.tag == .linux) return (processRelationLinux(sys, pid) orelse return null).ppid;
+    return parentNow(sys, pid) catch null;
+}
+
+/// `parentOf` for a proof: `error.OutOfMemory` where the system had nothing
+/// left to answer with, which is not a process without a parent.
+fn parentNow(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?posix.pid_t {
+    if (comptime builtin.target.os.tag == .linux) return ((try relationLinux(sys, pid)) orelse return null).ppid;
     if (comptime builtin.target.os.tag == .macos) {
         var info: ProcBsdInfo = undefined;
         if (sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo) }) != @sizeOf(ProcBsdInfo)) return null;
@@ -371,14 +381,14 @@ fn collectLinux(
     in_group: ?posix.pid_t,
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
-    var table = ProcTable.open(sys) orelse return;
+    var table = (try ProcTable.open(sys)) orelse return;
     defer table.close();
     var below: std.ArrayList(TableRecord) = .empty;
     defer below.deinit(gpa);
     try treeFromTable(ProcTable, gpa, &table, root, &below);
     for (below.items) |record| {
         if (in_group) |pgid| if (record.pgrp == pgid) continue;
-        var process = Process.capture(sys, record.pid) orelse continue;
+        var process = (try holdProcess(sys, record.pid)) orelse continue;
         into.append(gpa, process) catch |err| {
             process.deinit();
             return err;
@@ -393,16 +403,18 @@ const TableRecord = struct {
     pgrp: posix.pid_t,
 };
 
-/// `/proc` read as a process table, one pass at a time.
+/// `/proc` read as a process table, one pass at a time. A descriptor that
+/// cannot be had for it, or for one process's record, is `error.OutOfMemory`:
+/// a table with entries missing would name a tree with branches missing.
 const ProcTable = struct {
     sys: door.System,
     dir: c.fd_t,
     entries: [4096]u8 align(@alignOf(std.os.linux.dirent64)) = undefined,
     names: Dirents = .{ .bytes = &.{} },
 
-    fn open(sys: door.System) ?ProcTable {
+    fn open(sys: door.System) std.mem.Allocator.Error!?ProcTable {
         const dir = sys.callVariadic(c.open, .{ "/proc", std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
-        if (dir < 0) return null;
+        if (dir < 0) return if (door.isShortage(door.cErrno(@as(c_int, -1)))) error.OutOfMemory else null;
         return .{ .sys = sys, .dir = dir };
     }
 
@@ -419,12 +431,12 @@ const ProcTable = struct {
         table.names = .{ .bytes = &.{} };
     }
 
-    fn next(table: *ProcTable) ?TableRecord {
+    fn next(table: *ProcTable) std.mem.Allocator.Error!?TableRecord {
         const sys = table.sys;
         while (true) {
             while (table.names.next()) |name| {
                 const pid = pidOf(name) orelse continue;
-                const relation = processRelationLinux(sys, pid) orelse continue;
+                const relation = (try relationLinux(sys, pid)) orelse continue;
                 return .{ .pid = pid, .ppid = relation.ppid, .pgrp = relation.pgrp };
             }
             const rc = sys.call(std.os.linux.getdents64, .{ table.dir, &table.entries, table.entries.len });
@@ -453,7 +465,7 @@ fn treeFromTable(
     while (true) {
         const before = into.items.len;
         table.rewind();
-        while (table.next()) |record| {
+        while (try table.next()) |record| {
             if (record.pid == root or inTree(into.items, record.pid)) continue;
             if (record.ppid != root and !inTree(into.items, record.ppid)) continue;
             try into.append(gpa, record);
@@ -488,7 +500,7 @@ test "the Linux walk holds the tree, not the process table" {
             fake.at = 0;
         }
 
-        fn next(fake: *Self) ?TableRecord {
+        fn next(fake: *Self) std.mem.Allocator.Error!?TableRecord {
             defer fake.at += 1;
             if (fake.at < system) {
                 const pid: posix.pid_t = @intCast(1000 + fake.at);
@@ -525,10 +537,16 @@ const LinuxRelation = struct {
 };
 
 fn processRelationLinux(sys: door.System, pid: posix.pid_t) ?LinuxRelation {
+    return relationLinux(sys, pid) catch null;
+}
+
+/// The process's own `stat`; null where there is no such process, and
+/// `error.OutOfMemory` where there was no descriptor to read it with.
+fn relationLinux(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?LinuxRelation {
     var path_buffer: [64]u8 = undefined;
     const path = std.mem.printSentinel(&path_buffer, "/proc/{d}/stat", .{pid}, 0) catch return null;
     const fd = sys.callVariadic(c.open, .{ path, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
-    if (fd < 0) return null;
+    if (fd < 0) return if (door.isShortage(door.cErrno(@as(c_int, -1)))) error.OutOfMemory else null;
     defer _ = sys.call(c.close, .{fd});
 
     var text: [4096]u8 = undefined;
@@ -592,6 +610,9 @@ pub const StartTimeError = error{
     /// 64-bit FreeBSD, or the `Io` is `conduit.testing`'s, a
     /// simulation, whose processes are none of the system's.
     Unsupported,
+    /// This process or the system has no descriptor left to ask with, which
+    /// says nothing of the process.
+    SystemResources,
 };
 
 pub const startTime = if (builtin.target.os.tag != .windows) startTimeImpl else @compileError("startTime is POSIX-only");
@@ -619,7 +640,7 @@ pub const Start = struct {
 pub fn startOf(sys: door.System, pid: posix.pid_t) StartTimeError!?Start {
     switch (builtin.target.os.tag) {
         .linux => {
-            const relation = processRelationLinux(sys, pid) orelse return null;
+            const relation = (relationLinux(sys, pid) catch return error.SystemResources) orelse return null;
             return .{ .time = relation.start orelse return null, .ended = relation.state == 'Z' or relation.state == 'X' };
         },
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
@@ -653,7 +674,8 @@ pub const SignalGroupError = error{
     /// The group cannot be reached by proof here: by number on Darwin, or a
     /// group this capture's session did not start.
     Unsupported,
-    /// Darwin: the group's member list could not be held.
+    /// The group's members could not all be held. Linux holds and signals one
+    /// after another, so some may have been signalled; elsewhere none was.
     OutOfMemory,
 };
 
@@ -718,6 +740,9 @@ pub const CaptureError = error{
     /// `conduit.testing`'s `Io`, a simulation, whose processes are none of
     /// the system's.
     Unsupported,
+    /// This process or the system has no descriptor left to hold it by, which
+    /// says nothing of the process.
+    SystemResources,
 };
 
 pub const captureStarted = if (builtin.target.os.tag != .windows) captureStartedImpl else @compileError("captureStarted is POSIX-only");
@@ -727,7 +752,7 @@ fn captureStartedImpl(io: std.Io, pid: posix.pid_t, since: u64) CaptureError!?Ca
     return CapturedPid.init((try captureStartedProcess(sys, pid, since)) orelse return null);
 }
 
-fn captureStartedProcess(sys: door.System, pid: posix.pid_t, since: u64) error{Unsupported}!?Process {
+fn captureStartedProcess(sys: door.System, pid: posix.pid_t, since: u64) CaptureError!?Process {
     if (pid <= 1 or since == 0) return switch (builtin.target.os.tag) {
         .linux, .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => null,
         .freebsd => if (freebsd.supported) null else error.Unsupported,
@@ -735,8 +760,12 @@ fn captureStartedProcess(sys: door.System, pid: posix.pid_t, since: u64) error{U
     };
     switch (builtin.target.os.tag) {
         .linux => {
-            var process = LinuxProcess.capture(sys, pid) orelse return null;
-            if ((try startTimeOf(sys, pid)) != since or !process.signal(@fromBackingInt(@intCast(0)))) {
+            var process = (LinuxProcess.open(sys, pid) catch return error.SystemResources) orelse return null;
+            const started = startTimeOf(sys, pid) catch |err| {
+                process.deinit();
+                return err;
+            };
+            if (started != since or !process.signal(@fromBackingInt(@intCast(0)))) {
                 process.deinit();
                 return null;
             }
@@ -785,9 +814,13 @@ pub const after_kill: Duration = .literal("1s");
 pub fn endStarted(io: std.Io, sys: door.System, pid: posix.pid_t, since: u64, grace: Duration) EndStartedError!EndedStarted {
     var root = (captureStartedProcess(sys, pid, since) catch |err| switch (err) {
         error.Unsupported => return .unproven,
+        error.SystemResources => return error.OutOfMemory,
     }) orelse {
         // Not held, and yet still there: one this process may not signal.
-        const there = startTimeOf(sys, pid) catch return .unproven;
+        const there = startTimeOf(sys, pid) catch |err| switch (err) {
+            error.Unsupported => return .unproven,
+            error.SystemResources => return error.OutOfMemory,
+        };
         return if (pid > 1 and there == since) error.UnableToEnd else .gone;
     };
     defer root.deinit();
@@ -844,10 +877,16 @@ pub fn endStarted(io: std.Io, sys: door.System, pid: posix.pid_t, since: u64, gr
 
 /// Whether this process runs below the one that started at `since` under the
 /// number `pid`: what would end that one's tree would end this process.
-pub fn runsBelow(sys: door.System, pid: posix.pid_t, since: u64) bool {
-    if ((startTimeOf(sys, pid) catch return false) != since) return false;
+/// `error.OutOfMemory` where there was nothing left to look with: a tree that
+/// may hold this process is not one to end.
+pub fn runsBelow(sys: door.System, pid: posix.pid_t, since: u64) std.mem.Allocator.Error!bool {
+    const there = startTimeOf(sys, pid) catch |err| switch (err) {
+        error.Unsupported => return false,
+        error.SystemResources => return error.OutOfMemory,
+    };
+    if (there != since) return false;
     var current = sys.call(c.getpid, .{});
-    while (parentOf(sys, current)) |parent| : (current = parent) {
+    while (try parentNow(sys, current)) |parent| : (current = parent) {
         if (parent <= 1 or parent == current) return false;
         if (parent == pid) return true;
     }
@@ -903,11 +942,11 @@ test "a held process is ended when KILL is delivered before exit is observable" 
 /// session to join the group, and Darwin exposes no parent history after
 /// reparenting. `CapturedPid.signalGroupSince` handles the narrower case
 /// where the captured leader created the session itself.
-pub fn signalGroupByNumber(sys: door.System, group: posix.pid_t, leader: posix.pid_t, since: u64, sig: posix.SIG) error{Unsupported}!usize {
+pub fn signalGroupByNumber(sys: door.System, group: posix.pid_t, leader: posix.pid_t, since: u64, sig: posix.SIG) SignalGroupError!usize {
     if (comptime builtin.target.os.tag != .linux) return error.Unsupported;
     if (group <= 1 or since == 0) return 0;
     const dir = sys.callVariadic(c.open, .{ "/proc", std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
-    if (dir < 0) return 0;
+    if (dir < 0) return if (door.isShortage(door.cErrno(@as(c_int, -1)))) error.OutOfMemory else 0;
     defer _ = sys.call(c.close, .{dir});
 
     var reached: usize = 0;
@@ -919,9 +958,9 @@ pub fn signalGroupByNumber(sys: door.System, group: posix.pid_t, leader: posix.p
         while (names.next()) |name| {
             const pid = pidOf(name) orelse continue;
             if (pid <= 1 or pid == leader or pid == sys.call(c.getpid, .{})) continue;
-            var process = LinuxProcess.capture(sys, pid) orelse continue;
+            var process = (try LinuxProcess.open(sys, pid)) orelse continue;
             defer process.deinit();
-            const relation = processRelationLinux(sys, pid) orelse continue;
+            const relation = (try relationLinux(sys, pid)) orelse continue;
             if (relation.pgrp != group or relation.start == null or relation.start.? < since or
                 relation.state == 'Z' or relation.state == 'X') continue;
             // The proc path could now name a successor. The pidfd cannot:
@@ -993,6 +1032,22 @@ fn captureChildren(
     }
 }
 
+/// Holds the process at `pid` for a walk: null where there is none, and
+/// `error.OutOfMemory` where the system has nothing left to hold it by. A walk
+/// that took the second for the first would leave a running process out.
+fn holdProcess(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?Process {
+    if (comptime builtin.target.os.tag == .linux) return LinuxProcess.open(sys, pid);
+    return Process.capture(sys, pid);
+}
+
+/// `startTimeOf` for a signal to a recorded leader's group.
+fn startToSignal(sys: door.System, pid: posix.pid_t) SignalGroupError!?u64 {
+    return startTimeOf(sys, pid) catch |err| switch (err) {
+        error.Unsupported => error.Unsupported,
+        error.SystemResources => error.OutOfMemory,
+    };
+}
+
 const Process = switch (builtin.target.os.tag) {
     .linux => LinuxProcess,
     .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => DarwinProcess,
@@ -1007,9 +1062,17 @@ const LinuxProcess = struct {
     pidfd: std.os.linux.fd_t,
 
     fn capture(sys: door.System, pid: posix.pid_t) ?LinuxProcess {
+        return open(sys, pid) catch null;
+    }
+
+    /// The process at `pid`; null where there is none, and
+    /// `error.OutOfMemory` where there was no descriptor to hold it by.
+    fn open(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?LinuxProcess {
         const rc = sys.call(std.os.linux.pidfd_open, .{ pid, 0 });
-        if (door.linuxErrno(rc) != .SUCCESS) return null;
-        return .{ .pid = pid, .sys = sys, .pidfd = @intCast(rc) };
+        return switch (door.linuxErrno(rc)) {
+            .SUCCESS => .{ .pid = pid, .sys = sys, .pidfd = @intCast(rc) },
+            else => |err| if (door.isShortage(err)) error.OutOfMemory else null,
+        };
     }
 
     pub fn signal(process: *const LinuxProcess, sig: posix.SIG) bool {
@@ -1024,9 +1087,9 @@ const LinuxProcess = struct {
     }
 
     /// Reach a recorded Linux group only while this is still its leader.
-    pub fn signalGroupSince(process: *const LinuxProcess, group: posix.pid_t, since: u64, sig: posix.SIG) error{Unsupported}!usize {
+    pub fn signalGroupSince(process: *const LinuxProcess, group: posix.pid_t, since: u64, sig: posix.SIG) SignalGroupError!usize {
         const sys = process.sys;
-        if (process.pid != group or !process.alive() or (try startTimeOf(sys, process.pid)) != since) return 0;
+        if (process.pid != group or !process.alive() or (try startToSignal(sys, process.pid)) != since) return 0;
         return signalGroupByNumber(sys, group, process.pid, since, sig);
     }
 
@@ -1116,11 +1179,11 @@ pub const DarwinProcess = struct {
     /// every later member is a descendant, even if its parent has gone.
     /// An ordinary group in an older session can be joined by an unrelated
     /// process there, so that group remains `error.Unsupported`.
-    pub fn signalGroupSince(process: *const DarwinProcess, group: posix.pid_t, since: u64, sig: posix.SIG) error{ Unsupported, OutOfMemory }!usize {
+    pub fn signalGroupSince(process: *const DarwinProcess, group: posix.pid_t, since: u64, sig: posix.SIG) SignalGroupError!usize {
         const sys = process.sys;
         if (group <= 1 or process.pid != group or !process.alive()) return 0;
         if (sys.call(libc.getsid, .{process.pid}) != process.pid or sys.call(libc.getpgid, .{process.pid}) != group or
-            (try startTimeOf(sys, process.pid)) != since) return error.Unsupported;
+            (try startToSignal(sys, process.pid)) != since) return error.Unsupported;
 
         var storage: [32 * 1024]u8 = undefined;
         var scratch = std.heap.FixedBufferAllocator.init(&storage);
@@ -1258,7 +1321,7 @@ const FreeBsdProcess = struct {
     /// As on Darwin: a session this leader made cannot be joined from outside
     /// it, so every later member of its group is reached; an ordinary group
     /// in an older session is `error.Unsupported`.
-    pub fn signalGroupSince(process: *const FreeBsdProcess, group: posix.pid_t, since: u64, sig: posix.SIG) error{ Unsupported, OutOfMemory }!usize {
+    pub fn signalGroupSince(process: *const FreeBsdProcess, group: posix.pid_t, since: u64, sig: posix.SIG) SignalGroupError!usize {
         const sys = process.sys;
         if (group <= 1 or process.pid != group or !process.alive()) return 0;
         const entry = freebsd.process(sys, process.pid) orelse return 0;

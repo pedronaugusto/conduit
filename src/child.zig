@@ -448,7 +448,10 @@ pub const Child = struct {
             .leads_group = state.pgid != null,
         };
 
-        const started = (try tree.startOf(sys, state.process_id)) orelse {
+        const started = (tree.startOf(sys, state.process_id) catch |err| return switch (err) {
+            error.Unsupported => error.Unsupported,
+            error.SystemResources => error.IdentityUnavailable,
+        }) orelse {
             // A supervisor reaps the root last, once nothing else is left.
             if (comptime State.supervised) if (state.supervisor != null) return error.ProcessEnded;
             return error.IdentityUnavailable;

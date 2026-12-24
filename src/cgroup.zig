@@ -1029,7 +1029,8 @@ const MemberOps = struct {
     /// group `in_group` (the caller signals those itself), each through a
     /// pidfd opened before the member is confirmed still in the cgroup. How
     /// many it reached, or `null` when the members could not be read and the
-    /// caller has the walk.
+    /// caller has the walk. `error.OutOfMemory` when they could not all be
+    /// held, with nobody signalled.
     pub fn signalMembers(
         cgroup: *const MemberOps,
         sig: posix.SIG,
@@ -1054,7 +1055,11 @@ const MemberOps = struct {
             if (pid == leader or pid <= 1 or pid == sys.call(c.getpid, .{})) continue;
             if (in_group) |pgid| if (sys.call(libc.getpgid, .{pid}) == pgid) continue;
             const rc = sys.call(std.os.linux.pidfd_open, .{ pid, 0 });
-            if (door.linuxErrno(rc) != .SUCCESS) continue;
+            const refused = door.linuxErrno(rc);
+            // Nobody has been signalled yet: a member that runs and cannot be
+            // held is told, not passed over as one that has ended.
+            if (door.isShortage(refused)) return error.OutOfMemory;
+            if (refused != .SUCCESS) continue;
             captured.append(gpa, .{ .pid = pid, .pidfd = @intCast(rc) }) catch |err| {
                 _ = sys.call(c.close, .{@intCast(rc)});
                 return err;
