@@ -28,7 +28,8 @@
 //! `mkdir`. A refusal at any step — a read-only mount, a cgroup owned by
 //! someone else, a cgroup v1 system, a kernel before 5.14 — is remembered for
 //! the life of the process, and every child from then on is started as it
-//! was before, with the walk as its reach.
+//! was before, with the walk as its reach. A shortage of descriptors or
+//! memory is not one of these: only the child it met goes without.
 //!
 //! The child joins by writing `0` to the new cgroup's `cgroup.procs` in the
 //! fork child, before anything else it does: so a contained spawn always
@@ -762,7 +763,8 @@ const LinuxCgroup = struct {
 
     /// A new cgroup for a child about to be started, and the descriptor the
     /// fork child joins it through. `null` where this process may not make
-    /// one, and from then on.
+    /// one, and from then on; and, for this child alone, where there is no
+    /// descriptor or memory left to make one with.
     pub fn prepare(io: std.Io) ?Pending {
         if (builtin.is_test and testing_hook.cgroups.load(.monotonic) == .off) return null;
         const sys = door.of(io) orelse return null;
