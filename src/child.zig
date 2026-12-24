@@ -3101,6 +3101,17 @@ pub const ReapHold = struct {
     }
 };
 
+/// `Child.holdReap`, waiting for the task that holds the reap to give it back,
+/// for a `Reaper`, which has something to do between the child's end and the
+/// reap. `null` once the child has been reaped. It is a cancelation point.
+pub fn takeReap(child: *Child, io: std.Io) std.Io.Cancelable!?Child.HeldReap {
+    while (child.settled() == null) {
+        if (child.holdReap(io)) |held| return held;
+        try child.awaitReap(io, .none);
+    }
+    return null;
+}
+
 /// The body of `conduit.run`: `Child.exchange` for a child whose output has to
 /// be whole. The child has a pipe for its standard input when there is `input`.
 /// One that writes past `max_bytes` is ended at once and the `Output` says it

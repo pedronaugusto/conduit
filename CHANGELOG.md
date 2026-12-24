@@ -50,6 +50,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a bare name looked for while the system is out of memory or handles is `error.SystemResources`, from `conduit.findProgram` and from `Child.spawn` with an `environ`, where it was a program not found.
 - `Child.spawn` on a pair whose terminal end is closed is `error.ControllingTerminalFailed` on Windows and under `conduit.testing` too. On Windows it was a panic, or undefined behaviour in a build without safety, and in a simulation `error.Unsupported`. So is a spawn on a pair whose master is closed, which was a panic on every system.
 - `Child.spawn` refuses a `cwd` with a NUL in it with `error.BadWorkingDirectory`, and an `environ` with one in a value with `error.Unsupported`. Each was cut short there: the child ran in the directory named before the NUL, and had the start of the value, on Windows with a variable made of the rest.
+- On POSIX `Reaper.Options.end_tree` ends what the child leaves running also when another task held the reap as the `Reaper` started, a `Child.tryWait` or a `Child.waitTimeout` that gave up: the `Reaper` reaped the child afterwards and left its tree running.
 - What a gone child left in its process group is told of on every system: `Record.end` answers `.unproven` on macOS and FreeBSD too, where a requested group was refused.
 
 ## [0.12.0] - 2026-12-22

@@ -807,6 +807,44 @@ test "end_tree: a child that ended before its Reaper started still takes what it
     }
 }
 
+test "end_tree: a reap another task held as the Reaper started still takes what the child left" {
+    if (is_windows) return error.SkipZigTest;
+
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 100 & printf 'pid %d.' \"$!\"; read x; exit 5" },
+        .stdio = .{ .pipes = .{ .stderr = false } },
+        .detach = true,
+    });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    var sink: Sink = .{};
+    defer sink.deinit();
+    try sink.start(child.stdoutFile().?);
+    const left = try readPid(&sink);
+    defer _ = c.kill(left, .KILL);
+
+    const held = child.holdReap(io).?;
+    var released = false;
+    defer if (!released) held.release(io);
+    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .fromMilliseconds(300) });
+    try reaper.start(io);
+    defer reaper.deinit(io);
+    // The Reaper's task asks for the reap while it is held here, and it is
+    // given back with the child unreaped, as a wait that gives up does.
+    try testing.expectEqual(@as(?Child.Term, null), try reaper.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } }));
+    held.release(io);
+    released = true;
+
+    child.closeStdin(io);
+    const term = (try reaper.waitTimeout(io, within_budget)) orelse return error.TestChildDidNotExit;
+    try testing.expectEqual(Child.Term{ .exited = 5 }, term);
+    const deadline: Deadline = .in(io, budget);
+    while (alive(left)) {
+        if (deadline.remainingMs(io) == 0) return error.TestLeftBehindOutlivedTheChild;
+        try std.Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+}
+
 test "end_tree on Windows ends the child's job at the reap, not at deinit" {
     // Windows only: the job is the tree there. Without `end_tree` a grandchild
     // outlives the reap and goes at `deinit`, which the test below shows;

@@ -55,6 +55,7 @@ const Pin = @import("pin.zig").Pin;
 const posix = std.posix;
 const c = std.c;
 const Child = @import("child.zig").Child;
+const takeReap = @import("child.zig").takeReap;
 
 const is_windows = builtin.target.os.tag == .windows;
 const win32 = @import("win32");
@@ -157,6 +158,12 @@ pub const Reaper = struct {
         /// **Windows**: the job the child was put in is ended as soon as the
         /// child is reaped. There is no request there a process outside the
         /// child's console group can catch, so there is no grace to give.
+        ///
+        /// On POSIX the tree is ended by the task that reaps the child. Another
+        /// task's wait that is already in flight when this one starts, and lasts
+        /// until the child ends, reaps it, and nothing is ended for it: start the
+        /// `Reaper` before waiting elsewhere. One that gives up first leaves the
+        /// reap, and the tree, to the `Reaper`.
         ///
         /// The term published is the child's own, however long its tree took.
         end_tree: bool = false,
@@ -364,7 +371,9 @@ pub const Reaper = struct {
         }
         // Held from here to the reap, as any wait in flight holds it: so the child
         // ended is still the child's, unreaped, while its group is ended below.
-        const held = reaper.child.holdReap(io) orelse return reaper.child.wait(io);
+        // Another task may hold it for a moment, a `tryWait` or a wait that gives
+        // up: the reap is this task's then, and only a reaped child is not.
+        const held = try takeReap(&reaper.child, io) orelse return reaper.child.wait(io);
         defer held.release(io);
         // Read the published answer, including status loss, before watching an
         // identity that has been retired. Holding the reap does not conceal the
@@ -456,8 +465,7 @@ pub const Reaper = struct {
 
     /// One grace for either tree reach, measured by the caller's clock: a sleep
     /// that resumes late spends the time it took, and neither changes the
-    /// deadline. Nothing announces that a group or a cgroup is empty, so it is
-    /// looked at between sleeps.
+    /// deadline.
     fn treeGrace(reaper: *Reaper, io: std.Io, reach: TreeReach) std.Io.Cancelable!enum { empty, elapsed } {
         const deadline: Deadline = .after(io, span(reaper.options.tree_grace));
         // A cgroup says when it empties (`cgroup.events`), and a kill request wakes
