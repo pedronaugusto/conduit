@@ -533,7 +533,8 @@ pub const Child = struct {
     fn waitClaimed(child: *Child, io: std.Io) WaitError!Term {
         // One implementation owns final reaping for bounded and unbounded waits.
         // A wait with no deadline still asks again whenever the system wait
-        // under it returns. Exit observation keeps the zombie intact until tryWaitClaimed takes identity.
+        // under it returns. Exit observation keeps the zombie intact until
+        // tryWaitClaimed takes identity.
         while (true) {
             const term = try child.reapWithin(io, .never);
             if (term) |ended| return ended;
@@ -2572,6 +2573,7 @@ pub const Child = struct {
                 };
             }
         };
+        const sys = child.state.sys.?;
         const members = &child.state.members;
         for (0..200) |_| {
             var both = [2]Holder{ .{ .child = &child }, .{ .child = &child } };
@@ -2582,10 +2584,11 @@ pub const Child = struct {
             const held = members.slice();
             try std.testing.expect(held.len > 0);
             for (held, 0..) |member, i| {
-                for (held[0..i]) |other_member| try std.testing.expect(win32.GetProcessId(other_member) != win32.GetProcessId(member));
+                const id = sys.call(win32.GetProcessId, .{member});
+                for (held[0..i]) |other_member| try std.testing.expect(sys.call(win32.GetProcessId, .{other_member}) != id);
             }
             // Nobody waits on them here, so the next round starts with none.
-            for (held) |member| windows.CloseHandle(member);
+            for (held) |member| sys.call(windows.CloseHandle, .{member});
             members.len = 0;
         }
         try child.kill(io, .kill);
