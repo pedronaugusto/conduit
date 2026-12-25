@@ -37,8 +37,12 @@ fn forever(init: std.process.Init) !void {
 fn everyEntry(io: Io) !void {
     door.raw_calls.store(.forbidden, .release);
     defer door.raw_calls.store(.allowed, .release);
-    const gpa = testing.allocator;
+    try childEntries(io, testing.allocator);
+    try terminalEntries(io, testing.allocator);
+    try systemEntries(io, testing.allocator);
+}
 
+fn childEntries(io: Io, gpa: std.mem.Allocator) !void {
     // A child on pipes: spawned, polled, waited for with a deadline, read
     // and reaped, all the simulation's.
     var child = try Child.spawn(gpa, io, .{ .argv = &.{"echo"}, .stdio = .{ .pipes = .{} } });
@@ -80,7 +84,9 @@ fn everyEntry(io: Io) !void {
     reaper.kill(io, .zero);
     _ = try reaper.wait(io);
     reaper.stop(io);
+}
 
+fn terminalEntries(io: Io, gpa: std.mem.Allocator) !void {
     // A simulated pair: its window is the simulation's, through the pair
     // and through the free functions on its handles; its modes, name and
     // foreground group are none of the system's.
@@ -114,9 +120,11 @@ fn everyEntry(io: Io) !void {
     defer shell.deinit(io);
     try shell.child().kill(io, .kill);
     _ = try shell.child().wait(io);
+}
 
-    // Channels, the machine, processes by number, and what a crashed run
-    // recorded: none of them the simulation's.
+/// Channels, the machine, processes by number, and what a crashed run
+/// recorded: none of them the simulation's.
+fn systemEntries(io: Io, gpa: std.mem.Allocator) !void {
     try testing.expectError(error.Unsupported, conduit.Channel.open(io));
     try testing.expectError(error.Unsupported, conduit.Channel.fromValue(io, "3"));
     var environ: std.process.Environ.Map = .init(gpa);
