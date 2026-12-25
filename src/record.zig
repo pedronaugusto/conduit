@@ -117,7 +117,9 @@ pub const Record = struct {
     }
 
     pub const Outcome = enum {
-        /// Something of it ran, and all of it that could be found was ended.
+        /// Something of it ran, and all of it that could be found was ended. On
+        /// macOS a descendant already in its exit when it was looked for is not
+        /// found, and may hold its files a moment longer.
         ended,
         /// Nothing of it runs on this boot.
         gone,

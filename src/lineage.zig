@@ -166,7 +166,7 @@ const Darwin = struct {
             const watching = tracker.watch(child);
             tracker.known.appendAssumeCapacity(.{ .process = child, .watched = watching });
             // Its brothers are still looked for, so that ending finds them.
-            if (!watching and child.alive()) missed = true;
+            if (!watching and child.runs()) missed = true;
             if (builtin.is_test and watching) _ = tracker.observed.fetchAddWrapping(.fromRaw(1), .release);
             tracker.discover(child) catch {
                 missed = true;

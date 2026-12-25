@@ -507,6 +507,10 @@ pub const Child = struct {
     /// waits on the same exit handles as `waitTimeout`, without reaping until
     /// signalling has let go of the identity. It is a cancelation point.
     ///
+    /// On POSIX the wait for a child with `.descendants = .contain` lasts until
+    /// the last descendant the scope holds has closed its files, so one held up
+    /// in its exit holds this up too; `waitTimeout` bounds it.
+    ///
     /// **Read the child's output while you wait for it.** A child that fills a
     /// pipe nobody is draining stops there, and a child on a pseudo-terminal can
     /// do worse: on Darwin a process whose terminal still holds output it has

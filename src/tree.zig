@@ -228,19 +228,17 @@ fn signalDescendantsGuarded(sys: door.System, root: posix.pid_t, guard: ?*const 
 
 /// Wait for a held process to end without reaping it. Linux waits on the held
 /// pidfd; Darwin has reactor watch `NOTE_EXIT` while the unique process id
-/// still matches. A watch that turns ready has seen the end. Where no watch
-/// can be had, a kqueue refused the process because it is a zombie already
-/// (`ProcessNotFound`), which has ended; only with no descriptor to spare is
-/// it looked at between 1–4 ms sleeps. True means gone; false means the
-/// deadline passed.
+/// still matches. Where no watch can be had it is looked at between 1–4 ms
+/// sleeps: with no descriptor to spare, and on Darwin for a process whose exit
+/// has begun, which a kqueue refuses (`ProcessNotFound`). True means it has
+/// ended, as `CapturedPid.alive` says it; false means the deadline passed.
 fn waitCaptured(io: std.Io, process: *const Process, deadline: Deadline) std.Io.Cancelable!bool {
     if (!process.alive()) return true;
     var opened: ?reactor.Process = null;
     defer if (opened) |*held| held.close(io);
     const target: reactor.Waitable = if (builtin.target.os.tag == .linux) .{ .readable = process.pidfd } else watch: {
         opened = reactor.Process.open(io, process.pid) catch |err| switch (err) {
-            error.ProcessNotFound => return true,
-            error.SystemResources, error.Unsupported, error.Unexpected => return lookCaptured(io, process, deadline),
+            error.ProcessNotFound, error.SystemResources, error.Unsupported, error.Unexpected => return lookCaptured(io, process, deadline),
         };
         break :watch .{ .process = &opened.? };
     };
@@ -255,9 +253,8 @@ fn waitCaptured(io: std.Io, process: *const Process, deadline: Deadline) std.Io.
         error.Unexpected => return lookCaptured(io, process, deadline),
     };
     if (builtin.target.os.tag == .linux) return true;
-    // kqueue tells of an exit while the process is still in it: what asks
-    // next would find it running. Nothing stops it any more.
-    return lookCaptured(io, process, .after(io, after_kill));
+    // kqueue tells of an exit a moment before the process is a zombie.
+    return lookCaptured(io, process, deadline);
 }
 
 /// `waitCaptured` with nothing to wait on: no descriptor announces the end
@@ -697,8 +694,10 @@ pub const SignalGroupError = error{
 /// Linux, a unique process id on Darwin, its start to the microsecond on 64-bit
 /// FreeBSD (checked again before each signal). `signal` reaches that process or
 /// nothing — once it has ended, never a process given the same pid since.
-/// `alive` says whether it has ended (a zombie has); ask it rather than
-/// sending signal 0, which Darwin refuses through a token. `processId()` is the
+/// `alive` says whether it has ended; ask it rather than sending signal 0,
+/// which Darwin refuses through a token. A process has ended once it is a
+/// zombie or gone: every system closes its files first, so its ports and locks
+/// are free by then unless another process holds them too. `processId()` is the
 /// number it had, for reports. `wait(io, timeout)` waits without reaping:
 /// poll on the held pidfd on Linux, kqueue NOTE_EXIT on Darwin, and bounded
 /// 1–4 ms clock-based checks only if no event registration is available.
@@ -722,7 +721,8 @@ pub const CapturedPid = struct {
 
     /// Sends `sig` to the process, and says whether it was delivered: false
     /// for one that has ended, and for one this process may not signal, which
-    /// `alive` tells apart.
+    /// `alive` tells apart. One in the middle of its exit takes it, and nothing
+    /// comes of it.
     pub fn signal(captured: *const CapturedPid, sig: posix.SIG) bool {
         return captured.process.signal(sig);
     }
@@ -824,7 +824,9 @@ pub const EndStartedError = error{
 
 /// What `endStarted` found.
 pub const EndedStarted = enum {
-    /// The process ran, and it and all below it has ended.
+    /// The process ran, and it and all found below it has ended. On Darwin one
+    /// already in its exit when the tree was first looked at is not found, and
+    /// may hold its files a moment longer.
     ended,
     /// No process that started then runs at that number.
     gone,
@@ -864,8 +866,13 @@ pub fn endStarted(io: std.Io, sys: door.System, pid: posix.pid_t, since: u64, gr
         return err;
     };
     _ = try held.look();
-    // Every link above was proven against a root that was still there.
-    if (!held.processes.items[0].alive()) return .unproven;
+    // An exit hands the children to `init` before it is over, so a root whose
+    // exit has begun may have had some that the look did not find.
+    if (!runs(&held.processes.items[0])) {
+        const ending: Deadline = .after(io, after_kill);
+        if (!try held.processes.items[0].wait(io, ending.toTimeout())) return error.UnableToEnd;
+        return .unproven;
+    }
 
     held.signal(.TERM);
     if (!try held.wait(io, grace)) {
@@ -989,6 +996,12 @@ const HeldTree = struct {
         return ended;
     }
 };
+
+/// Whether `process` is alive and its exit has not begun: until then its
+/// children are its own. Only Darwin tells the two apart.
+fn runs(process: *const Process) bool {
+    return if (comptime @hasDecl(Process, "runs")) process.runs() else process.alive();
+}
 
 /// Whether `processes` has the one that runs at `pid` now.
 fn holds(processes: []const Process, pid: posix.pid_t) bool {
@@ -1317,9 +1330,22 @@ pub const DarwinProcess = struct {
     sys: door.System,
     unique_id: u64,
 
+    /// `proc_pidinfo`'s argument: which processes a lookup finds.
+    const Look = enum(u64) {
+        /// Those whose exit has not begun.
+        running = 0,
+        /// Those in their exit and zombies too.
+        all = 1,
+    };
+
+    /// The process that runs at `pid`; null for one whose exit has begun.
     pub fn capture(sys: door.System, pid: posix.pid_t) ?DarwinProcess {
+        return hold(sys, pid, .running);
+    }
+
+    fn hold(sys: door.System, pid: posix.pid_t, look: Look) ?DarwinProcess {
         var info: ProcUniqueInfo = undefined;
-        const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pid_unique_info, 0, &info, @sizeOf(ProcUniqueInfo) });
+        const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pid_unique_info, @backingInt(look), &info, @sizeOf(ProcUniqueInfo) });
         if (written != @sizeOf(ProcUniqueInfo)) return null;
         return .{ .pid = pid, .sys = sys, .unique_id = info.unique_id.raw() };
     }
@@ -1328,12 +1354,12 @@ pub const DarwinProcess = struct {
     /// answers the start time and stable unique process id together.
     fn captureStarted(sys: door.System, pid: posix.pid_t, since: u64) error{Unsupported}!?DarwinProcess {
         var info: BsdInfoWithUniqueId = undefined;
-        const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pidt_bsdinfowithuniqid, 0, &info, @sizeOf(BsdInfoWithUniqueId) });
+        const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pidt_bsdinfowithuniqid, @backingInt(Look.all), &info, @sizeOf(BsdInfoWithUniqueId) });
         if (written != @sizeOf(BsdInfoWithUniqueId)) {
             if (door.cErrno(@as(c_int, -1)) != .PERM) return null;
             // Another user's: its id first, then its start, then that the
             // number is still that process's.
-            const process = capture(sys, pid) orelse return null;
+            const process = hold(sys, pid, .all) orelse return null;
             const entry = (try DarwinEntry.of(sys, pid)) orelse return null;
             return if (entry.start == since and process.alive()) process else null;
         }
@@ -1361,7 +1387,10 @@ pub const DarwinProcess = struct {
         // changed version, with a bound for a process that keeps execing.
         var previous: ?i32 = null;
         for (0..3) |_| {
-            const now = process.ids() orelse return false;
+            // One in its exit is not to be reached by a token any more. It
+            // takes the signal and nothing comes of it, as on Linux: to say it
+            // was refused would be to say it may run on.
+            const now = process.ids(.running) orelse return process.alive();
             if (previous == now.id_version) return false;
             var token: AuditToken = .{ .val = @splat(0) };
             token.val[5] = @bitCast(process.pid);
@@ -1384,7 +1413,7 @@ pub const DarwinProcess = struct {
     /// process there, so that group remains `error.Unsupported`.
     pub fn signalGroupSince(process: *const DarwinProcess, group: posix.pid_t, since: u64, sig: posix.SIG) SignalGroupError!usize {
         const sys = process.sys;
-        if (group <= 1 or process.pid != group or !process.alive()) return 0;
+        if (group <= 1 or process.pid != group or !process.runs()) return 0;
         if (sys.call(libc.getsid, .{process.pid}) != process.pid or sys.call(libc.getpgid, .{process.pid}) != group or
             (try startToSignal(sys, process.pid)) != since) return error.Unsupported;
 
@@ -1414,13 +1443,13 @@ pub const DarwinProcess = struct {
             const entry = (DarwinEntry.of(sys, pid) catch return error.Unsupported) orelse continue;
             const started = entry.start orelse continue;
             if (entry.group != group or started < since or
-                sys.call(libc.getsid, .{pid}) != process.pid or !member.alive()) continue;
+                sys.call(libc.getsid, .{pid}) != process.pid or !member.runs()) continue;
             try held.append(gpa, member);
         }
         // The group and session may be re-used only after the original one
         // has gone. Check the stable unique id after enumeration and before
         // the first signal; every member checks its own id before delivery.
-        if (!process.alive()) return 0;
+        if (!process.runs()) return 0;
         var reached: usize = 0;
         for (held.items) |*member| {
             if (member.signal(sig)) reached += 1;
@@ -1433,25 +1462,35 @@ pub const DarwinProcess = struct {
     }
 
     /// The process's ids now, its current executable's version among them,
-    /// only while it runs and the stable process identity still matches. A
-    /// reused pid can never supply a new delivery token.
-    fn ids(process: *const DarwinProcess) ?ProcUniqueInfo {
+    /// only while `look` finds it, it is no zombie and the stable process
+    /// identity still matches. A reused pid can never supply a new delivery
+    /// token.
+    fn ids(process: *const DarwinProcess, look: Look) ?ProcUniqueInfo {
         const sys = process.sys;
         var info: BsdInfoWithUniqueId = undefined;
-        const written = sys.call(libc.proc_pidinfo, .{ process.pid, proc_pidt_bsdinfowithuniqid, 0, &info, @sizeOf(BsdInfoWithUniqueId) });
+        const written = sys.call(libc.proc_pidinfo, .{ process.pid, proc_pidt_bsdinfowithuniqid, @backingInt(look), &info, @sizeOf(BsdInfoWithUniqueId) });
         if (written != @sizeOf(BsdInfoWithUniqueId)) {
             if (door.cErrno(@as(c_int, -1)) != .PERM) return null;
             // One that now runs as another user, `sudo` among them, has not
             // ended: the kernel keeps its entry to itself and still tells
             // its ids. Whether it may be signalled is for the kernel to say.
             if (DarwinEntry.of(sys, process.pid) catch null) |entry| if (entry.ended) return null;
-            if (sys.call(libc.proc_pidinfo, .{ process.pid, proc_pid_unique_info, 0, &info.unique, @sizeOf(ProcUniqueInfo) }) != @sizeOf(ProcUniqueInfo)) return null;
+            if (sys.call(libc.proc_pidinfo, .{ process.pid, proc_pid_unique_info, @backingInt(look), &info.unique, @sizeOf(ProcUniqueInfo) }) != @sizeOf(ProcUniqueInfo)) return null;
         } else if (info.bsd.status == proc_status_zombie) return null;
         return if (info.unique.unique_id.eql(.fromRaw(process.unique_id))) info.unique else null;
     }
 
+    /// XNU ends a process in this order (bsd/kern/kern_exit.c): a plain lookup
+    /// loses it, its files are closed, its children go to `init`, kqueue tells
+    /// of the exit, and it is a zombie. So it is asked for among all processes:
+    /// what a plain lookup no longer finds may still hold a port and a lock.
     pub fn alive(process: *const DarwinProcess) bool {
-        return process.ids() != null;
+        return process.ids(.all) != null;
+    }
+
+    /// Alive, and its exit has not begun.
+    pub fn runs(process: *const DarwinProcess) bool {
+        return process.ids(.running) != null;
     }
 
     pub fn deinit(process: *DarwinProcess) void {

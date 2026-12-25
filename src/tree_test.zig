@@ -208,6 +208,70 @@ test "a captured pid stays bound to the recorded process, and a start time that 
     try testing.expect((try captureStarted(std.testing.io, child.state.spawned.pid(), started)) == null);
 }
 
+test "a process that has ended holds no lock any more, by every word for it" {
+    switch (builtin.target.os.tag) {
+        .linux, .macos => {},
+        else => return error.SkipZigTest,
+    }
+    const testing = std.testing;
+    const io = testing.io;
+    const Child = @import("child.zig").Child;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A killed process holds its files for a while, too short to be met by one
+    // look: nearly every round here meets it on macOS.
+    for (0..40) |round| {
+        // The lock lives as long as the child holds the file it inherited.
+        const locked = try tmp.dir.createFile(io, "lock", .{ .lock = .exclusive });
+        var child = child: {
+            defer locked.close(io);
+            break :child try Child.spawn(testing.allocator, io, .{
+                .argv = &.{ "/bin/sleep", "30" },
+                .stdio = .{ .streams = .{ .stdin = .{ .file = .of(locked) }, .stdout = .ignore, .stderr = .ignore } },
+            });
+        };
+        defer child.deinit(io);
+        defer reap(&child, io);
+        const pid = child.state.spawned.pid();
+        var captured = (try captureStarted(io, pid, (try startTime(io, pid)).?)).?;
+        defer captured.deinit();
+        try testing.expect(captured.signal(.KILL));
+        switch (round % 3) {
+            0 => while (captured.alive()) {},
+            1 => try testing.expect(try captured.wait(io, Deadline.within(.fromSeconds(30)))),
+            // Signalled again all the way: refused only once it has ended.
+            else => while (captured.signal(.KILL)) {},
+        }
+        const free = tmp.dir.openFile(io, "lock", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
+            std.debug.print("round {d}: {t}\n", .{ round, err });
+            return err;
+        };
+        free.close(io);
+        try testing.expect(!captured.alive());
+        try testing.expectEqual(@as(?u64, null), try startTime(io, pid));
+    }
+}
+
+test "a process already in its exit is no process that could not be ended" {
+    switch (builtin.target.os.tag) {
+        .linux, .macos => {},
+        else => return error.SkipZigTest,
+    }
+    const testing = std.testing;
+    const io = testing.io;
+    const Child = @import("child.zig").Child;
+    for (0..40) |_| {
+        var child = try Child.spawn(testing.allocator, io, .{ .argv = &.{ "/bin/sleep", "30" }, .stdio = .ignore });
+        defer child.deinit(io);
+        defer reap(&child, io);
+        const pid = child.state.spawned.pid();
+        const since = (try startTime(io, pid)).?;
+        try testing.expectEqual(0, c.kill(pid, .KILL));
+        _ = try endStarted(io, leave(), pid, since, .literal("20ms"));
+        try testing.expectEqual(@as(?u64, null), try startTime(io, pid));
+    }
+}
+
 test "a captured pid wait expires while it runs and wakes when it ends" {
     switch (builtin.target.os.tag) {
         .linux, .macos => {},
@@ -369,7 +433,7 @@ test "Darwin token delivery refreshes after a concurrent exec and refuses a diff
     var reader = child.stdoutFile().?.reader(io, &buffer);
     try testing.expectEqualStrings("before", (try reader.interface.takeDelimiter('\n')).?);
     var process = DarwinProcess.capture(leave(), child.processId().?).?;
-    const version = access.ids(&process).?.id_version;
+    const version = access.ids(&process, .running).?.id_version;
     const Exec = struct {
         var child_ptr: *Child = undefined;
         var reader_ptr: *std.Io.Reader = undefined;
@@ -389,7 +453,7 @@ test "Darwin token delivery refreshes after a concurrent exec and refuses a diff
     defer access.delivery(null);
     try testing.expect(process.signal(.CONT));
     try testing.expectEqual(@as(usize, 1), Exec.calls);
-    try testing.expect(access.ids(&process).?.id_version != version);
+    try testing.expect(access.ids(&process, .running).?.id_version != version);
     try testing.expect(process.alive());
     var stranger = process;
     stranger.unique_id +%= 1;
