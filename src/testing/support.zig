@@ -105,7 +105,11 @@ pub const Descriptors = struct {
             if (taken[count] < 0) return error.SkipZigTest;
         }
         try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(taken[free]), .max = saved.max });
-        return .{ .saved = saved };
+        // FreeBSD lowers a hard limit past `kern.maxfilesperproc` to it when
+        // one is set, and raising it again is root's: what is put back is no
+        // more than the one there is now.
+        const max = (try std.posix.getrlimit(.NOFILE)).max;
+        return .{ .saved = .{ .cur = @min(saved.cur, max), .max = max } };
     }
 
     pub fn restore(descriptors: Descriptors) void {
