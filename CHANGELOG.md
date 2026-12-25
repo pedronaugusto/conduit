@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-25
+
 ### Breaking
 
 - `conduit.Duration` and `conduit.tty.Duration` are gone: use `std.Io.Duration`. `.literal("2s")` is `.fromSeconds(2)`, `.fromRaw(0)` is `.zero`.
@@ -27,6 +29,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `conduit.run(gpa, io, options)`, with `RunOptions` and `RunError`: a program run to its end in one call, its input written while its output is read. The `Child.Output` it returns is always whole: more than `max_bytes` ends the program and is `error.StreamTooLong`, and a run past `timeout` is killed and is `error.Timeout`. On any error the program is dead and reaped and nothing is left to free.
 - `conduit.Record` and `Child.record`: a child written down as one line of text, so that a later run of the program can end what a crash left. `Record.parse` reads the line back whole or not at all, and `Record.end` ends what it can prove is that child's on this boot, on Linux, macOS, 64-bit FreeBSD and Windows, and says `.ended`, `.gone` or `.unproven`.
 - `bootIdentity` answers on macOS, where it was null: `kern.bootsessionuuid`, in lower case.
+
+### Changed
+
+- Pins aegis 0.6.0 and reactor 0.11.1.
 
 ### Fixed
 
