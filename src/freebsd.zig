@@ -5,6 +5,7 @@
 //! where the structure is `KINFO_PROC_SIZE`, 1088 bytes: every answer is
 //! checked against that size before a field is read.
 const std = @import("std");
+const aegis = @import("aegis");
 const door = @import("door");
 const libc = @import("libc");
 const builtin = @import("builtin");
@@ -80,8 +81,8 @@ fn field(comptime T: type, entry: *const [kinfo_size]u8, offset: usize) T {
 
 /// A `struct timeval` as one count of microseconds, or null past what it holds.
 fn microseconds(seconds: i64, rest: i64) ?i64 {
-    const whole = std.math.mul(i64, seconds, std.time.us_per_s) catch return null;
-    return std.math.add(i64, whole, rest) catch null;
+    const whole = aegis.units.Duration(.second, i64).fromRaw(seconds).convert(.microsecond, i64, .exact) catch return null;
+    return std.math.add(i64, whole.raw(), rest) catch null;
 }
 
 /// A start the kernel gives by the system clock, as microseconds after boot.

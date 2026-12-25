@@ -147,6 +147,11 @@ pub fn signalDescendants(sys: door.System, root: posix.pid_t, sig: posix.SIG, in
     return signalDescendantsGuarded(sys, root, null, sig, in_group);
 }
 
+/// This process's own id: never a target.
+pub fn ownPid(sys: door.System) posix.pid_t {
+    return sys.call(c.getpid, .{});
+}
+
 /// A final force while the exited, unreaped leader still owns this group id.
 /// Forks of that leader have completed by now; repeated passes cover forks
 /// of surviving members. The caller must retain reap ownership throughout.
@@ -946,6 +951,7 @@ const HeldTree = struct {
         var quiet: u8 = 0;
         for (0..looks_max) |_| {
             for (tree.processes.items) |*process| _ = process.signal(.STOP);
+            // glint-ignore: Z026 -- a look without memory for it proves nothing: the tree is left unproven, as one never settled is
             quiet = if ((tree.look() catch break) == 0) quiet + 1 else 0;
             if (quiet == 2) return;
         }

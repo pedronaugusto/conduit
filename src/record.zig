@@ -9,6 +9,7 @@
 //! on something it holds before it signals.
 const builtin = @import("builtin");
 const std = @import("std");
+const aegis = @import("aegis");
 const door = @import("door");
 const win32 = @import("win32");
 const contract = @import("child/contract.zig");
@@ -176,7 +177,7 @@ pub const Record = struct {
         } else if (!is_windows) return .unproven;
         if (comptime is_windows) return endWindows(record, io, sys);
 
-        const own = sys.call(std.c.getpid, .{});
+        const own = tree.ownPid(sys);
         if (record.pid <= 1 or record.pid == own or try tree.runsBelow(sys, record.pid, record.start)) return .unproven;
         const owner: ?Process = if (comptime supervised) record.supervisor else null;
         if (owner) |supervisor| if (supervisor.pid <= 1 or supervisor.pid == own or
@@ -235,6 +236,9 @@ fn endCgroup(io: std.Io, contained: *cgroups.Cgroup.Recorded, grace: ?Duration) 
     return true;
 }
 
+/// How long between two looks at a group that has not emptied yet.
+const group_look = aegis.units.Duration(.millisecond, u32).fromRaw(2);
+
 /// Whether something still runs in the group the child led. After an `ended`
 /// a member just killed has a second to leave the process table.
 fn groupLeft(io: std.Io, sys: door.System, record: Record, ended: bool) std.Io.Cancelable!bool {
@@ -246,7 +250,7 @@ fn groupLeft(io: std.Io, sys: door.System, record: Record, ended: bool) std.Io.C
         if (there) |other| if (other.time != record.start) return false;
         if (tree.members(sys, record.pid, record.pid) == .none) return false;
         if (until.remainingMs(io) == 0) return true;
-        try std.Io.sleep(io, .fromMilliseconds(2), .awake);
+        try std.Io.sleep(io, group_look.toIoDuration(), .awake);
     }
 }
 
@@ -293,7 +297,7 @@ pub fn createdAt(sys: door.System, process: windows.HANDLE) ?u64 {
     var kernel: windows.FILETIME = undefined;
     var user: windows.FILETIME = undefined;
     if (sys.call(win32.GetProcessTimes, .{ process, &created, &ended, &kernel, &user }) == .FALSE) return null;
-    return @as(u64, created.dwHighDateTime) << 32 | created.dwLowDateTime;
+    return (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
 }
 
 //======================================================================
@@ -321,7 +325,7 @@ const Fields = struct {
 };
 
 /// The numbers a process id has: none is negative.
-const PidNumber = if (is_windows) windows.DWORD else u31;
+const PidNumber = if (is_windows) u32 else u31;
 
 /// Digits alone, with no leading zero: the one form a number has here.
 fn isDecimal(text: []const u8) bool {

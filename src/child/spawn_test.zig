@@ -1143,7 +1143,7 @@ test "a Windows process's creation time is set once, and outlives the process on
             var kernel: windows.FILETIME = undefined;
             var user: windows.FILETIME = undefined;
             if (win32.GetProcessTimes(process, &created, &ended, &kernel, &user) == .FALSE) return error.TestUnexpectedResult;
-            return @as(u64, created.dwHighDateTime) << 32 | created.dwLowDateTime;
+            return (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
         }
     };
     var child = try Child.spawn(gpa, io, .{ .argv = &script.sleep_forever, .stdio = .ignore });

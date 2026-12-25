@@ -11,7 +11,7 @@ pub const Duration = aegis.units.Duration(.nanosecond, u64);
 /// The span a caller gave: none for a negative one, and the longest there is
 /// for one past that.
 pub fn span(given: std.Io.Duration) Duration {
-    if (given.nanoseconds <= 0) return .fromRaw(0);
+    if (Span.fromIoDuration(given, .exact).compare(.fromRaw(0)) != .gt) return .fromRaw(0);
     return Duration.fromIoDuration(given, .down) catch .fromRaw(std.math.maxInt(u64));
 }
 
