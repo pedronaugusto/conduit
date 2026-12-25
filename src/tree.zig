@@ -1286,6 +1286,8 @@ const LinuxProcess = struct {
 
     pub fn signal(process: *const LinuxProcess, sig: posix.SIG) bool {
         const sys = process.sys;
+        // A pidfd takes a signal for a process that has ended until it is reaped, and nothing comes of it.
+        if (!process.alive()) return false;
         const rc = sys.call(std.os.linux.pidfd_send_signal, .{ process.pidfd, sig, null, 0 });
         return door.linuxErrno(rc) == .SUCCESS;
     }
