@@ -17,8 +17,13 @@
     {
       "name": "tests that need root (Linux)",
       "step": "root-tests",
-      "args": ["-Drequire-root", "-Dci-lint=false"],
-      "tiers": ["nightly"]
+      "args": [
+        "-Drequire-root",
+        "-Dci-lint=false"
+      ],
+      "tiers": [
+        "nightly"
+      ]
     }
   ],
   "compile_step": "check",
@@ -36,13 +41,13 @@
   ],
   "hardened": true,
   "toolchain": {
-    "tag": "v0.23.1",
+    "tag": "v0.24.2",
     "hashes": {
-      "linux-zig-0.17.1": "N-V-__8AAAjfLQUMKekmUeZyJd1g5AyrehqXes6qYTBklypl",
-      "linux-arm-zig-0.17.1": "N-V-__8AADAPCgWvl7aLMsb12ztPi9yF1wYh59SAmWqGdY3G",
-      "macos-zig-0.17.1": "N-V-__8AAIgfyABrnR1ARbmlKa4rdPcLucFtSdSWpvWU658z",
-      "windows-zig-0.17.1": "N-V-__8AAAAi1gBnprxomXqbm-DTPvyWltOMgHwZc7lm8zJw",
-      "windows-arm-zig-0.17.1": "N-V-__8AAAD0uAC_rFo3GWQOOJLysLbwYzERl226z2arnIU0"
+      "linux-zig-0.17.1": "N-V-__8AANiiUgWJTwmKrm9OxV91mgtK3w246-_dhIrWA9Dv",
+      "linux-arm-zig-0.17.1": "N-V-__8AAHBfLwVW-7I3pAUO_5RKInXyKsBRnQcIRWABNGTT",
+      "macos-zig-0.17.1": "N-V-__8AADitzgAVS1O-wZEDP27Em-tuifUQAQvWXUNquxDL",
+      "windows-zig-0.17.1": "N-V-__8AAAB-3QDNYMgZG_jJbpSYpsjlTorC_diIk8JPSCa_",
+      "windows-arm-zig-0.17.1": "N-V-__8AAABOvgBc34eiQVOgr3DOtnzUFhs9Kwc-j_Y_fUvJ"
     }
   }
 }
