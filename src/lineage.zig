@@ -33,6 +33,9 @@ pub const testing_hook = struct {
     pub const Registration = enum(u8) { normal, fail };
 };
 
+/// How long between two looks at what is ending and could not be watched.
+const unwatched_look = aegis.units.Duration(.millisecond, u32).fromRaw(5);
+
 /// Whether a tracker has been asked to end, whether its task has finished
 /// watching, and whether a look failed.
 const Ending = enum(u8) { running, ending };
@@ -212,7 +215,7 @@ const Darwin = struct {
             // killed above posts its exit note, and a fork first its own; one
             // that could not be watched is looked at again soon.
             const members = [_]reactor.Waitable{ .{ .readable = tracker.queue }, .{ .wake = &tracker.end } };
-            _ = reactor.waitAny(io, members[0 .. @as(usize, 1) + @intFromBool(!ending)], if (unwatched) Deadline.within(.fromMilliseconds(5)) else .none) catch |err| switch (err) {
+            _ = reactor.waitAny(io, members[0 .. @as(usize, 1) + @intFromBool(!ending)], if (unwatched) Deadline.within(unwatched_look.toIoDuration()) else .none) catch |err| switch (err) {
                 // Nobody cancels the task but its own end: taken as one.
                 error.Canceled => {
                     tracker.ending.store(.ending, .release);

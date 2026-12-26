@@ -53,6 +53,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     } },
     .{ .name = "records", .patterns = &.{
         "src/record.zig",
+        "src/record/windows.zig",
     } },
     .{ .name = "descendant owners", .patterns = &.{
         "src/orphans.zig",
@@ -140,6 +141,7 @@ pub const required = [_][]const u8{
     "src/tree.zig",
     "src/child/windows/completion.zig",
     "src/record.zig",
+    "src/record/windows.zig",
     "src/orphans.zig",
     "src/lineage.zig",
     "src/child/posix/spawn.zig",

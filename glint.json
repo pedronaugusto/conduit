@@ -176,6 +176,13 @@
       "reason": "whether a process id names a process, asked of each system"
     },
     {
+      "file": "src/record/windows.zig",
+      "rules": [
+        "P007"
+      ],
+      "reason": "a recorded process on Windows: opened, dated and ended through its handle"
+    },
+    {
       "file": "src/shell.zig",
       "rules": [
         "P007"

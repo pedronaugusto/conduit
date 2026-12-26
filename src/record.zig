@@ -11,17 +11,15 @@ const builtin = @import("builtin");
 const std = @import("std");
 const aegis = @import("aegis");
 const door = @import("door");
-const win32 = @import("win32");
 const contract = @import("child/contract.zig");
 const tree = @import("tree.zig");
 const cgroups = @import("cgroup.zig");
-const child_exit = @import("exit.zig");
+const record_windows = @import("record/windows.zig");
 const supervised = @import("supervisor.zig").supported;
 const Deadline = @import("deadline.zig").Deadline;
 const Duration = @import("deadline.zig").Duration;
 const span = @import("deadline.zig").span;
 
-const windows = std.os.windows;
 const is_windows = builtin.target.os.tag == .windows;
 const Id = contract.Id;
 
@@ -177,7 +175,11 @@ pub const Record = struct {
         if (record.boot) |then| {
             if (!std.mem.eql(u8, &then, &(now orelse return .unproven))) return .gone;
         } else if (!is_windows) return .unproven;
-        if (comptime is_windows) return endWindows(record, io, sys);
+        if (comptime is_windows) return switch (try record_windows.endStarted(io, sys, record.pid, record.start)) {
+            .ended => .ended,
+            .gone => .gone,
+            .unproven => .unproven,
+        };
 
         const own = tree.ownPid(sys);
         if (record.pid <= 1 or record.pid == own or try tree.runsBelow(sys, record.pid, record.start)) return .unproven;
@@ -254,52 +256,6 @@ fn groupLeft(io: std.Io, sys: door.System, record: Record, ended: bool) std.Io.C
         if (until.remainingMs(io) == 0) return true;
         try std.Io.sleep(io, group_look.toIoDuration(), .awake);
     }
-}
-
-/// `Record.end` on Windows, where the process handle is what is held.
-fn endWindows(record: Record, io: std.Io, sys: door.System) Record.EndError!Record.Outcome {
-    if (record.pid <= 1 or record.pid == sys.call(windows.GetCurrentProcessId, .{})) return .unproven;
-    const access = win32.synchronize | win32.process_terminate | win32.process_query_limited_information;
-    const process = sys.call(win32.OpenProcess, .{ access, .FALSE, record.pid }) orelse {
-        // No process has the id.
-        if (sys.call(windows.GetLastError, .{}) == .INVALID_PARAMETER) return .gone;
-        // One that may not be ended may still say that it is another.
-        const stranger = sys.call(win32.OpenProcess, .{ win32.process_query_limited_information, .FALSE, record.pid }) orelse return .unproven;
-        defer sys.call(windows.CloseHandle, .{stranger});
-        const created = createdAt(sys, stranger) orelse return .unproven;
-        return if (created == record.start) .unproven else .gone;
-    };
-    defer sys.call(windows.CloseHandle, .{process});
-    const created = createdAt(sys, process) orelse return .unproven;
-    // Another's, or the child's own number kept by a handle somebody holds.
-    if (created != record.start or hasEnded(sys, process)) return .gone;
-    // Refused for a process already on its way out, so the wait decides.
-    _ = sys.call(win32.TerminateProcess, .{ process, 1 });
-    if (child_exit.wait(io, process, null, null, Deadline.within(tree.after_kill.toIoDuration()))) |waited| {
-        if (waited == .ended) return .ended;
-    } else |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        // The wait failed, which says nothing of the process.
-        error.Unexpected => {},
-    }
-    if (!hasEnded(sys, process)) return error.UnableToEnd;
-    return .ended;
-}
-
-fn hasEnded(sys: door.System, process: windows.HANDLE) bool {
-    return sys.call(win32.WaitForSingleObject, .{ process, 0 }) == win32.wait_object_0;
-}
-
-/// When the Windows process behind `process` was created, in units of 100 ns:
-/// its `Record.start`. The same after it has ended. Null where the system does
-/// not say.
-pub fn createdAt(sys: door.System, process: windows.HANDLE) ?u64 {
-    var created: windows.FILETIME = undefined;
-    var ended: windows.FILETIME = undefined;
-    var kernel: windows.FILETIME = undefined;
-    var user: windows.FILETIME = undefined;
-    if (sys.call(win32.GetProcessTimes, .{ process, &created, &ended, &kernel, &user }) == .FALSE) return null;
-    return (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
 }
 
 //======================================================================
