@@ -139,7 +139,7 @@ another task uses it. While a wait or a `Reaper` runs on another task,
 |---|---|
 | `Child.spawn(gpa, io, options)` | Start it. `gpa` owns the lifecycle until `deinit` and must outlive the child. |
 | `child.processId()` | A numeric process id on either platform, or `null` after retirement. A snapshot; `kill` holds the identity through signalling. |
-| `child.memory()` | What the child holds now and the most it has held, in bytes (`current`, `peak`), its descendants' not counted. `ProcessEnded` once it has ended, `Unsupported` for a simulated child, on 32-bit FreeBSD and on the other BSDs. |
+| `child.memory()` | What the child holds now and the most it has held, in bytes (`current`, `peak`), its descendants' not counted. `ProcessEnded` once it has ended, `Unsupported` for a simulated child and on the other BSDs. |
 | `child.stdinFile()`, `child.stdoutFile()`, `child.stderrFile()` | Lent `std.Io.File`s: the pipes, or for input and output the master of a child on a pair. The `Child` keeps owning its pipes, and the `Pty` its master. On Windows the output pipes are for overlapped reads, as std's are, and the files say so. |
 | `child.takeStdin()`, `child.takeStdout()`, `child.takeStderr()` | Transfer a created pipe to the caller as an `OwnedFile`, closed with `deinit(io)`; the `Child` no longer closes it. A pair has no pipe to transfer. |
 | `conduit.readAvailable(io, file, buffer)` | What a taken pipe holds now, without waiting for more; 0 once nothing is left at this moment. After the child ends, reading until 0 takes the rest of what it wrote, even while something it started still holds the pipe open. On Windows a child's pipe is one it can read only if the child was spawned with `synchronous_reads`; any other is `error.Unsupported`. |
@@ -516,8 +516,8 @@ switch (try kept.end(io, .{})) {
   nothing of it is read. `Record.text_max` holds the text of any record.
 - `child.record` is `error.ProcessEnded` once the child has been reaped,
   `error.IdentityUnavailable` where the system does not say who the child, its
-  supervisor or its cgroup is, and `error.Unsupported` on the other BSDs, on
-  32-bit FreeBSD and for a simulated child.
+  supervisor or its cgroup is, and `error.Unsupported` on the other BSDs
+  and for a simulated child.
 - `end` never signals this process nor a pid of 1 or less, and leaves alone a
   tree this process is itself part of. It may be called again after an error,
   and after `.ended` it answers `.gone`. `EndOptions.grace` is one second.
@@ -692,6 +692,7 @@ library; `conduit` itself imports it.
 - **No pattern language of its own.** `Expect` matches byte strings, and a caller's language comes in as a `Matcher` to `untilMatch`.
 - **No pre-exec callback.** Only async-signal-safe calls are legal there, so the uses people reach for one for are named options instead.
 - **No `.bat` or `.cmd`.** `spawn` returns `error.UnsupportedBatchFile`, because the command interpreter re-parses their command line with rules no serialisation survives.
+- **No 32-bit targets.**
 
 ## Platforms
 

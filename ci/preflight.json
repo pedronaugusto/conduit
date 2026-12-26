@@ -1,14 +1,6 @@
 {
   "site": {"description": "Child processes and pseudo-terminals for Zig, on POSIX and ConPTY", "category": "system", "license": "MIT"},
   "policy": "family",
-  "sources": [
-    "src"
-  ],
-  "test_support": [
-    "src/testing.zig",
-    "src/testing/**"
-  ],
-  "function_exceptions": {},
   "layout_exceptions": {},
   "docs": {
     "zig build docs -- usage": {
@@ -19,40 +11,9 @@
       ]
     }
   },
-  "extra_checks": [
-    [
-      "zig",
-      "build",
-      "check-containment"
-    ],
-    [
-      "zig",
-      "build",
-      "check-consumer"
-    ]
-  ],
+  "checks": ["check-containment"],
   "test_dependencies": [
     "shakedown",
     "conduit.testing"
-  ],
-  "glint_paths": [
-    "src",
-    "bench",
-    "examples",
-    "ci",
-    "build.zig"
-  ],
-  "glint": {
-    "rules": [{"id": "P003", "level": "gate"}, 
-      {"id": "A001", "level": "gate"},
-      {
-        "id": "A004",
-        "level": "gate"
-      },
-      {
-        "id": "Z026",
-        "level": "gate"
-      }
-    ]
-  }
+  ]
 }

@@ -1,18 +1,4 @@
 {
-  "options_seconds": {
-    "fork-spawn=false": 199,
-    "fork-spawn=true": 200,
-    "measure=false": 199,
-    "measure=true": 199,
-    "require-root=false": 1,
-    "require-root=true": 2
-  },
-  "legs_seconds": {
-    "ReleaseSafe": 73,
-    "ReleaseFast": 126,
-    "hardened": 20,
-    "coverage": 6
-  },
   "jobs": [
     {
       "name": "tests that need root (Linux)",
@@ -38,16 +24,5 @@
     "aarch64-windows-gnu",
     "x86_64-freebsd",
     "x86_64-netbsd"
-  ],
-  "hardened": true,
-  "toolchain": {
-    "tag": "v0.24.2",
-    "hashes": {
-      "linux-zig-0.17.1": "N-V-__8AANiiUgWJTwmKrm9OxV91mgtK3w246-_dhIrWA9Dv",
-      "linux-arm-zig-0.17.1": "N-V-__8AAHBfLwVW-7I3pAUO_5RKInXyKsBRnQcIRWABNGTT",
-      "macos-zig-0.17.1": "N-V-__8AADitzgAVS1O-wZEDP27Em-tuifUQAQvWXUNquxDL",
-      "windows-zig-0.17.1": "N-V-__8AAAB-3QDNYMgZG_jJbpSYpsjlTorC_diIk8JPSCa_",
-      "windows-arm-zig-0.17.1": "N-V-__8AAABOvgBc34eiQVOgr3DOtnzUFhs9Kwc-j_Y_fUvJ"
-    }
-  }
+  ]
 }

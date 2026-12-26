@@ -332,6 +332,14 @@ pub fn dev(b: *std.Build, tools: type) void {
         .{ .name = "conduit-bench", .source = "bench/conduit_bench.zig" },
         .{ .name = "expect-match", .source = "bench/expect_match.zig" },
     };
+    const containment = preflight.addCheck(b, p, "check-containment", "ci/containment.zig");
+    containment.root_module.addImport("aegis", p.dependency("aegis", .{ .target = preflight.toolTarget(b), .optimize = .debug }).module("aegis"));
+    // The build a consumer gets: nothing conduit fetches for itself.
+    preflight.addConsumerCheck(b, p, .{
+        .package = "conduit",
+        .program = p.path("ci/consumer.zig"),
+        .modules = &.{ "conduit", "conduit.tty" },
+    });
     preflight.addCi(b, p, .{
         .tests = test_step,
         // The release tier fuzzes the parsers' properties and runs the suite
@@ -349,14 +357,6 @@ pub fn dev(b: *std.Build, tools: type) void {
         },
         // conduit's own lines at the info level print in the suite's output.
         .test_log_level = .info,
-    });
-    const containment = preflight.addCheck(b, p, "check-containment", "ci/containment.zig");
-    containment.root_module.addImport("aegis", p.dependency("aegis", .{ .target = b.graph.host, .optimize = .debug }).module("aegis"));
-    // The build a consumer gets: nothing conduit fetches for itself.
-    preflight.addConsumerCheck(b, p, .{
-        .package = "conduit",
-        .program = p.path("ci/consumer.zig"),
-        .modules = &.{ "conduit", "conduit.tty" },
     });
 }
 
