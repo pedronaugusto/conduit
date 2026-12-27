@@ -311,6 +311,22 @@ actions made in the parent before the fork, so no loop over every number a
 process may hold is run on either system. The BSDs use
 `closefrom`.
 
+**A channel is a connected stream, and neither end is a name.** Standard
+streams go one way each, so a parent that also talks with its child needs a
+third that goes both ways. On POSIX it is a pair of Unix stream sockets, on
+Windows a duplex pipe with no name, so nothing but the child given an end can
+open it. Both ends of the pipe are asynchronous: a synchronous handle takes one
+call at a time, and a read waiting on it would hold back a write. The child
+finds its end by a number in an environment variable its parent chose, and
+makes it private at once, so that a program it starts does not hold the channel
+open after it. An end is read and written as what it is, a socket through std's
+socket calls and a pipe through its file calls: std's file calls take a reset
+for a descriptor that is no socket, and stop the program. However the system
+says that the other side has gone, the cause is `Closed`. The reader stays
+std's on macOS too, where a waiting read of a Unix socket can miss that the
+other end shut its sending side alone: an `End` offers no such shut, it only
+closes. Hearing one would cost ten wakes a second on every idle channel.
+
 **Allocation.** `Child.spawn` and `spawnShell` take an allocator and retain the
 child's lifecycle until `deinit`; that allocator must outlive the child. The
 argument, environment and search-path arrays exist only for the spawn call.
