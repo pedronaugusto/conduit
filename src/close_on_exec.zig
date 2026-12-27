@@ -25,10 +25,10 @@ pub const opening_is_two_calls = !is_windows and @TypeOf(system.pipe2) == void;
 /// Keeps this package's own forks out of the gap between such an open and the
 /// call that marks it.
 ///
-/// A child started in that moment inherits a descriptor that has nothing to do
-/// with it and keeps the far end of it waiting. There is no flag to close the
-/// gap on Darwin, so what closes it is that the two never happen at once: a
-/// pipe is made, and a child is started, inside `hold`, and it is one lock.
+/// A child started in that moment holds a copy of a descriptor that has nothing
+/// to do with it. There is no flag to close the gap on Darwin, so what closes
+/// it is that the two never happen at once: a pipe is made, and a child is
+/// started, inside `hold`, and it is one lock.
 ///
 /// **It reaches this package's spawns and no others.** A `fork` somewhere else
 /// in the program is still free to land in the gap, and nothing a library can
@@ -36,13 +36,16 @@ pub const opening_is_two_calls = !is_windows and @TypeOf(system.pipe2) == void;
 /// where they are: `Pty.open` marks the master in a second call on a system
 /// whose `posix_openpt` refuses the flag. A spawn hands its child no
 /// descriptor but the three standard streams and `extra_fds`, whatever their
-/// flags say, so a descriptor caught in the gap reaches no child of conduit's
-/// either way.
+/// flags say, so a descriptor caught in the gap reaches no program conduit
+/// starts: a forked child's copy of it is closed before its program runs.
+///
 /// A program that opens a descriptor of its own in two calls keeps conduit's
 /// spawns out of that gap by doing it inside `hold`.
 ///
 /// It is one lock per program only while the program builds one conduit: a
-/// program and a package it depends on that pin two conduits have two.
+/// program and a package it depends on that pin two conduits have two. Their
+/// children are told their descriptors all the same, so a program either one
+/// starts gets none the other had not marked yet.
 ///
 /// Where an open carries its own flag, `hold` only calls the function.
 pub const ForkGap = struct {
