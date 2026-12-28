@@ -118,7 +118,7 @@ fn pieceAt(word: []const u8, at: usize) Piece {
         0...0x1f, 0x7f...0x9f => false,
         // The line and paragraph separators, and what turns the direction of
         // the text after it.
-        0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => false,
+        0x61c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => false,
         else => true,
     };
     return .{ .len = len, .shown = shown };
@@ -146,7 +146,7 @@ test "a command is one line, whatever is in it" {
     // Bytes that are no UTF-8, a surrogate's three among them, and characters
     // that end a line or turn its direction.
     try expectQuoted("$'\\377' $'a\\303' $'\\355\\240\\200'", &.{ "\xff", "a\xc3", "\xed\xa0\x80" });
-    try expectQuoted("$'\\302\\205' $'\\342\\200\\250' $'\u{e9}\\342\\200\\256'", &.{ "\u{85}", "\u{2028}", "\u{e9}\u{202e}" });
+    try expectQuoted("$'\\302\\205' $'\\342\\200\\250' $'\u{e9}\\342\\200\\256' $'\\330\\234'", &.{ "\u{85}", "\u{2028}", "\u{e9}\u{202e}", "\u{61c}" });
 }
 
 test "a line that does not fit where it is written is that writer's error" {
