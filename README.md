@@ -105,6 +105,7 @@ other than zero is not an error; `conduit.succeeded(result.term())` says.
 | `argv` | | The program and its arguments, found as `Child.spawn` finds it. |
 | `cwd`, `environ` | `null` | This process's own. |
 | `input` | empty | Written to standard input, which then closes. With none, standard input is the null device, so the program never waits on your terminal, and no second task is needed. |
+| `merge_stderr` | `false` | Standard error on standard output's pipe, the shell's `2>&1`: all of it is in `stdout()`, in the order the program wrote it. |
 | `max_bytes` | 10 MiB | The most either stream may hold, an `aegis.units.Bytes(usize)`. |
 | `timeout` | `.none` | One bound over all of it, the start included. |
 | `drain` | 1 s | How long to read on after the program's end, when something it started holds a stream. |
@@ -311,7 +312,8 @@ survivors as though the child had completed on its own.
 `stdio` is `.{ .pty = &pty }`, `.{ .pipes = .{ .stdin, .stdout, .stderr } }`,
 `.inherit`, `.ignore`, or `.{ .streams = .{ .stdin, .stdout, .stderr } }` —
 each of those three being `.inherit`, `.{ .file = f }`, `.ignore`, `.pipe` or
-`.close`. `.{ .file = pty.slaveFile() }` gives a child the terminal end of a
+`.close`, and for standard error `.stdout`, the handle standard output has, so
+the two arrive in the order they were written. `.{ .file = pty.slaveFile() }` gives a child the terminal end of a
 pair for one stream and something else for the others, on POSIX.
 
 `detach` puts the child out of reach of signals aimed at the parent's process

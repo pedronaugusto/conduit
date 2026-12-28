@@ -19,6 +19,11 @@ pub const RunOptions = struct {
     /// With none, standard input is the null device: the program reads its end
     /// at once and never waits on this process's terminal.
     input: []const u8 = "",
+    /// Give standard error the pipe standard output has, the shell's `2>&1`
+    /// (`Child.Stream.stdout`): all the program wrote is in
+    /// `Output.stdout`, in the order it wrote it, and `Output.stderr` is
+    /// empty. `max_bytes` then bounds the two together.
+    merge_stderr: bool = false,
     /// The most either stream may hold. One byte more ends the program:
     /// `StreamTooLong`.
     max_bytes: aegis.units.Bytes(usize) = .literal("10MiB"),
@@ -65,7 +70,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Chi
         .stdio = .{ .streams = .{
             .stdin = if (options.input.len == 0) .ignore else .pipe,
             .stdout = .pipe,
-            .stderr = .pipe,
+            .stderr = if (options.merge_stderr) .stdout else .pipe,
         } },
         .descendants = options.descendants,
     });

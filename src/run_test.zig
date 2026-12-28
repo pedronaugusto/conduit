@@ -111,6 +111,27 @@ test "run returns both streams of a program that failed, and its status" {
     try testing.expectEqualStrings("err", std.mem.trim(u8, output.stderr(), " \r\n"));
 }
 
+test "run with merged errors returns both streams in the order they were written, under one bound" {
+    const argv: []const []const u8 = if (windows)
+        &.{ "cmd.exe", "/c", "echo one& echo two 1>&2& echo three& echo four 1>&2" }
+    else
+        &.{ "/bin/sh", "-c", "echo one; echo two >&2; echo three; echo four >&2" };
+    var output = try conduit.run(gpa, io, .{ .argv = argv, .merge_stderr = true, .timeout = within_budget });
+    defer output.deinit();
+    try testing.expect(conduit.succeeded(output.term()));
+    try testing.expectEqualStrings("", output.stderr());
+    var words = std.mem.tokenizeAny(u8, output.stdout(), " \r\n");
+    for ([_][]const u8{ "one", "two", "three", "four" }) |word| try testing.expectEqualStrings(word, words.next() orelse "");
+    try testing.expect(words.next() == null);
+
+    // Together they are held to the bound each has alone.
+    const all: usize = output.stdout().len;
+    var whole = try conduit.run(gpa, io, .{ .argv = argv, .merge_stderr = true, .max_bytes = .fromRaw(all), .timeout = within_budget });
+    defer whole.deinit();
+    try testing.expectEqualStrings(output.stdout(), whole.stdout());
+    try testing.expectError(error.StreamTooLong, conduit.run(gpa, io, .{ .argv = argv, .merge_stderr = true, .max_bytes = .fromRaw(all - 1), .timeout = within_budget }));
+}
+
 test "run needs a second task for input alone" {
     var threaded: std.Io.Threaded = .init(gpa, .{ .concurrent_limit = .nothing });
     defer threaded.deinit();

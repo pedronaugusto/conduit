@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `RunOptions.merge_stderr`: standard error on standard output's pipe, so `conduit.run` returns all a program wrote in the order it wrote it.
+
 ## [0.13.2] - 2026-12-28
 
 ### Changed

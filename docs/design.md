@@ -332,9 +332,9 @@ of descendants, and on the group a child leads.
 - On Windows the job holds the child whatever is asked for here, and there are
   no sessions or groups to join: both are refused.
 
-**Priority is five steps, not a number.** Windows has classes and POSIX has a
-nice value that lowers on one system what it raises in words on another. The
-five are the classes, and the nice values 19, 10, 0, -7 and -14. Real time is
+**Priority is five steps, not a number.** Windows has classes, and POSIX a nice
+value that counts the other way. The five are the classes, and the nice values
+19, 10, 0, -7 and -14. Real time is
 left out: such a process can starve the ones that would end it. The step is set
 in the fork child before the user is lowered, and one the system refuses is
 `error.PriorityFailed`, never a child that runs at another. Only the child is
