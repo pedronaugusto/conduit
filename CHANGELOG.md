@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `RunOptions.merge_stderr`: standard error on standard output's pipe, so `conduit.run` returns all a program wrote in the order it wrote it.
+- `Child.SpawnOptions.no_window` and `RunOptions.no_window`: on Windows no console window opens for a console program that a program without a console starts.
 
 ## [0.13.2] - 2026-12-28
 

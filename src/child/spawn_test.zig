@@ -50,6 +50,7 @@ const windows = std.os.windows;
 const placeMasterForTest = @import("../pty.zig").placeMasterForTest;
 const spawn_path = @import("posix/spawn.zig");
 const child_posix = @import("posix.zig");
+const child_windows = @import("windows.zig");
 
 /// How long any one test will wait for a child to say or do something before
 /// it gives up. Generous, because it is a failure budget and not a timing
@@ -3512,6 +3513,46 @@ test "a signal this process ignores is back at its default action in the child" 
 
     try testing.expectEqualStrings("", result.stdout());
     try testing.expectEqual(Child.Term{ .signal = .INT }, result.term());
+}
+
+//======================================================================
+// The console window.
+//======================================================================
+
+test "a child without a window is asked for on Windows, except on a pseudoconsole" {
+    const plain = child_windows.creationFlags(.{ .argv = &.{"x"} });
+    try testing.expect(!plain.create_no_window);
+    try testing.expect(child_windows.creationFlags(.{ .argv = &.{"x"}, .no_window = true }).create_no_window);
+
+    var pty = try Pty.open(gpa, io, .{ .rows = 24, .cols = 80 });
+    defer pty.close(io);
+    try testing.expect(!child_windows.creationFlags(.{ .argv = &.{"x"}, .stdio = .{ .pty = &pty }, .no_window = true }).create_no_window);
+}
+
+test "a child without a window runs as any other, and says all it has to say" {
+    var result = try conduit.run(gpa, io, .{
+        .argv = &.{ test_options.input_fixture, "window" },
+        .no_window = true,
+        .timeout = within_budget,
+    });
+    defer result.deinit();
+    try testing.expectEqualStrings("none", result.stdout());
+    try testing.expectEqual(Child.Term{ .exited = 0 }, result.term());
+}
+
+test "a detached child without a window is ended by killWait" {
+    // On Windows it has a console of its own, which no Ctrl-Break of this
+    // process's reaches: it is ended all the same, by the kill that follows.
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ test_options.input_fixture, "stall" },
+        .stdio = .ignore,
+        .detach = true,
+        .no_window = true,
+    });
+    defer child.deinit(io);
+    errdefer reap(&child, io);
+    const term = try child.killWait(io, .fromMilliseconds(200));
+    try testing.expect(!Child.succeeded(term));
 }
 
 //======================================================================

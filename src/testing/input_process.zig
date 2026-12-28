@@ -3,8 +3,9 @@
 //! standard three, one that answers over the channel its parent named, one
 //! that held some memory and stays until its input ends, one that says its
 //! input on its standard error once the input has ended, one that never
-//! stops writing, or one that writes its number to a file and stays, with
-//! another below it that does the same.
+//! stops writing, one that writes its number to a file and stays, with
+//! another below it that does the same, or one that says whether its console
+//! has a window.
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = std.os.windows;
@@ -23,6 +24,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "said")) return said(init.io);
     if (std.mem.eql(u8, args[1], "flood")) return flood(init.io);
     if (std.mem.eql(u8, args[1], "stay")) return stay(init, args);
+    if (std.mem.eql(u8, args[1], "window")) return window(init.io);
     const input = std.Io.File.stdin();
     const output = std.Io.File.stdout();
     var buffer: [4096]u8 = undefined;
@@ -64,6 +66,16 @@ fn said(io: std.Io) !void {
         };
     }
     try std.Io.File.stderr().writeStreamingAll(io, buffer[0..got]);
+}
+
+/// Says `window` where a console window of this process's is shown, and
+/// `none` where there is none. Windows alone has one to ask about.
+fn window(io: std.Io) !void {
+    const shown = if (builtin.target.os.tag == .windows) shown: {
+        const handle = GetConsoleWindow() orelse break :shown false;
+        break :shown IsWindowVisible(handle) != .FALSE;
+    } else false;
+    try std.Io.File.stdout().writeStreamingAll(io, if (shown) "window" else "none");
 }
 
 /// Writes for as long as anything reads, filling the pipe each time.
@@ -144,6 +156,8 @@ fn inherited(count: usize) !void {
 }
 
 extern "kernel32" fn GetStartupInfoW(info: *windows.STARTUPINFOW) callconv(.winapi) void;
+extern "kernel32" fn GetConsoleWindow() callconv(.winapi) ?windows.HWND;
+extern "user32" fn IsWindowVisible(hwnd: windows.HWND) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn WriteFile(
     handle: windows.HANDLE,
     buffer: [*]const u8,

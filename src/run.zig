@@ -36,6 +36,9 @@ pub const RunOptions = struct {
     /// program the run has to kill takes it along either way, within the reach
     /// of `Child.kill`.
     descendants: Child.Descendants = .survive,
+    /// Windows: no console window for the program, as
+    /// `Child.SpawnOptions.no_window`. Nothing elsewhere.
+    no_window: bool = false,
 };
 
 /// What `run` can meet.
@@ -73,6 +76,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Chi
             .stderr = if (options.merge_stderr) .stdout else .pipe,
         } },
         .descendants = options.descendants,
+        .no_window = options.no_window,
     });
     defer child.deinit(io);
     var output = try exchangeWhole(&child, gpa, io, options.input, .{

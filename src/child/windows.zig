@@ -66,10 +66,8 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     } else null;
 
     var startup: win32.StartupInfoExW = std.mem.zeroes(win32.StartupInfoExW);
-    var flags: windows.CreateProcessFlags = .{
-        .create_new_process_group = options.detach,
-        .create_unicode_environment = environment != null,
-    };
+    var flags = creationFlags(options);
+    flags.create_unicode_environment = environment != null;
 
     // What the child is attached to or handed, in the shape `CreateProcessW`
     // takes it: a pseudoconsole through an attribute list, or three standard
@@ -123,6 +121,17 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
 
     plan.closeChildSide(io);
     return started(sys, state, options, information, job, &plan);
+}
+
+/// What `CreateProcessW` is told about the child besides its streams and its
+/// environment. Asked of the options alone, so it is tested on every system.
+pub fn creationFlags(options: SpawnOptions) windows.CreateProcessFlags {
+    return .{
+        .create_new_process_group = options.detach,
+        // A pseudoconsole is a console no window shows already, and the flag
+        // asks for another console.
+        .create_no_window = options.no_window and options.stdio != .pty,
+    };
 }
 
 /// The `Child` a started process is.

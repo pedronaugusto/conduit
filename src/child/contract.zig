@@ -202,6 +202,21 @@ pub const SpawnOptions = struct {
     /// a pty on Windows the useful setting is therefore `false`, which is what
     /// `spawnShell` picks there.
     detach: bool = false,
+    /// Start a console program without a console window: for a program that
+    /// has no console of its own, a desktop program or a service, which would
+    /// otherwise have one appear for every such child.
+    ///
+    /// **Windows.** `CREATE_NO_WINDOW`: the child gets a console of its own
+    /// that no window shows. So it is not on this process's console: what it
+    /// writes to an inherited console stream is not seen here, and the
+    /// Ctrl-Break of `.terminate` does not reach it. Give it pipes or files,
+    /// and end it with `.kill`, or with `killWait`, which goes on to it. A
+    /// child on a `.pty` has no window either way, and this changes nothing
+    /// for it, nor for a program that has windows and no console.
+    ///
+    /// Everywhere else no child has a console window, and this changes
+    /// nothing.
+    no_window: bool = false,
     /// Whether descendants may outlive a normal, reaped exit. Independent
     /// of `detach`: `.contain` also makes a private group on POSIX.
     /// Timeout, output error and explicit termination still end the tree.

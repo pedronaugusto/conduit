@@ -110,6 +110,7 @@ other than zero is not an error; `conduit.succeeded(result.term())` says.
 | `timeout` | `.none` | One bound over all of it, the start included. |
 | `drain` | 1 s | How long to read on after the program's end, when something it started holds a stream. |
 | `descendants` | `.survive` | As `SpawnOptions.descendants`, below. |
+| `no_window` | `false` | As `SpawnOptions.no_window`, below. |
 
 For the first part of a long answer, or what a program said before its time
 was up, use `Child.spawn` and `child.output`, which keep what fitted and say
@@ -182,7 +183,8 @@ child itself exited with, including the system's control-exit status.
 
 `SpawnOptions`: `argv`, `cwd`, `environ` (a `*const std.process.Environ.Map`),
 `stdio`, `detach`, `stderr_to`, `path_search`, `credentials`,
-`resource_limits`, `extra_fds`, `channel`, `job_limits`, `parent_death_signal`, `synchronous_reads`, `descendants`.
+`resource_limits`, `extra_fds`, `channel`, `job_limits`, `parent_death_signal`, `synchronous_reads`, `descendants`,
+`no_window`.
 
 `synchronous_reads` names the output pipes, `.{ .stdout = true }` or `.stderr`,
 whose ends here are read with ordinary calls, which on Windows is decided when
@@ -325,6 +327,12 @@ it is `CREATE_NEW_PROCESS_GROUP`, which is what the Ctrl-Break of `.terminate`
 can be addressed to and nothing more — reaching the tree there is the job
 object's doing, not `detach`'s, and Windows starts such a group with Ctrl-C
 disabled.
+
+`no_window` keeps Windows from opening a console window for a console program
+that a program without a console starts. The child has a console of its own then,
+so it is given pipes or files, and is ended by `.kill` or `killWait`: the
+Ctrl-Break of `.terminate` does not reach it. No other system has such a
+window, and there it changes nothing.
 
 A child receives its three standard streams and `extra_fds`, and no other
 descriptor of this process, whatever its close-on-exec flag says. On Darwin a
