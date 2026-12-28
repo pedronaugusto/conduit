@@ -731,6 +731,12 @@ pub const CapturedPid = struct {
         return captured.process.signalDescendants(sig, in_group);
     }
 
+    /// Sends `sig` to every member of `group`, the group the captured process
+    /// leads, that started at `since` or later, and returns how many it
+    /// reached. The rest are not named: one that ended meanwhile and one this
+    /// process may not signal (a program of another user's, started set-user-ID)
+    /// are both only not counted, so a caller that has to know whether the
+    /// group is empty looks at the group itself.
     pub fn signalGroupSince(captured: *const CapturedPid, group: posix.pid_t, since: u64, sig: posix.SIG) SignalGroupError!usize {
         return captured.process.signalGroupSince(group, since, sig);
     }

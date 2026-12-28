@@ -165,7 +165,11 @@ pub const Reaper = struct {
         /// `Reaper` before waiting elsewhere. One that gives up first leaves the
         /// reap, and the tree, to the `Reaper`.
         ///
-        /// The term published is the child's own, however long its tree took.
+        /// The term published is the child's own, however long its tree took. What
+        /// was left running in spite of this is not told: a member of the group this
+        /// process may not signal (a program of another user's, started
+        /// set-user-ID) goes on, and once the child is reaped its group's id
+        /// may be another's, so it is too late to look.
         end_tree: bool = false,
         /// With `end_tree`, how long what the child left gets between being asked
         /// to end and being made to.
