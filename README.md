@@ -184,7 +184,7 @@ child itself exited with, including the system's control-exit status.
 
 `SpawnOptions`: `argv`, `cwd`, `environ` (a `*const std.process.Environ.Map`),
 `program`, `raw_command_line`, `stdio`, `detach`, `stderr_to`, `path_search`, `credentials`,
-`resource_limits`, `extra_fds`, `channel`, `job_limits`, `parent_death_signal`, `synchronous_reads`, `descendants`,
+`priority`, `resource_limits`, `extra_fds`, `channel`, `job_limits`, `parent_death_signal`, `synchronous_reads`, `descendants`,
 `no_window`.
 
 `synchronous_reads` names the output pipes, `.{ .stdout = true }` or `.stderr`,
@@ -401,6 +401,11 @@ fork child, limits first, so a privileged parent can still raise a hard limit
 for a child it is handing on. POSIX only: either on Windows is
 `error.Unsupported`. Supplementary groups stay the parent's, since `setgroups`
 needs the group database a fork child may not read.
+
+`priority` is one of `.idle`, `.below_normal`, `.normal`, `.above_normal` and
+`.high`: a priority class on Windows, and on POSIX the nice values 19, 10, 0, -7
+and -14, set in the fork child. One this process may not give, which on POSIX is
+any below its own without privilege, is `error.PriorityFailed` and no child.
 
 `job_limits` is the Windows answer, and a different one: `process_memory`,
 `job_memory` (each an `aegis.units.Bytes`), `active_processes` and `cpu_rate`
@@ -834,8 +839,8 @@ conduit's children, terminals, signals and waits are the system's, past the
 process, on pipes, on a simulated pair from `Pty.open`, on the null device or
 on files; `kill` ends it as a signal it does not catch would, `wait`,
 `waitTimeout`, `tryWait` and a `Reaper` wait for it on the simulation's clock,
-and the run repeats from its seed. What a simulation cannot be (credentials,
-resource and job limits, a parent-death signal) is `error.Unsupported`, and a
+and the run repeats from its seed. What a simulation cannot be (credentials, a
+priority, resource and job limits, a parent-death signal) is `error.Unsupported`, and a
 simulated child's own children are not ended with it. No call conduit makes
 reaches the system under that `Io`: every one goes through one door that asks
 the `Io` for the route first. What conduit has of the system's alone (a

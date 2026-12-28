@@ -555,6 +555,7 @@ const Failure = extern struct {
         containment,
         supervisor,
         supervisor_root,
+        priority,
     };
 
     fn toError(record: Failure) SpawnError {
@@ -569,6 +570,7 @@ const Failure = extern struct {
             },
             .resource_limits => error.ResourceLimitsFailed,
             .credentials => error.CredentialsFailed,
+            .priority => error.PriorityFailed,
             .chdir => switch (err) {
                 .ACCES => error.AccessDenied,
                 .NOENT, .NOTDIR => error.BadWorkingDirectory,
@@ -711,13 +713,19 @@ fn detachChild(sys: door.System, options: SpawnOptions, report: posix.fd_t) void
     }
 }
 
-/// The resource limits, then the credentials.
+/// The resource limits, then the priority, then the credentials.
 fn limitAndLower(sys: door.System, options: SpawnOptions, report: posix.fd_t) void {
     // Before the credentials below: a privileged parent can still raise a hard
     // limit for a child it is about to hand to somebody else, and after
     // `setuid` it could not.
     for (options.resource_limits) |entry| {
         if (setResourceLimit(sys, entry.resource, &entry.limit) != 0) bail(sys, report, .resource_limits);
+    }
+
+    // After the limits, one of which can be what allows it on Linux, and
+    // while there may still be the privilege a value below zero needs.
+    if (options.priority) |priority| {
+        if (sys.call(libc.setpriority, .{ libc.prio_process, 0, priority.nice() }) != 0) bail(sys, report, .priority);
     }
 
     // Last of the things that change what this process is, and before the

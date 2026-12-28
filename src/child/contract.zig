@@ -296,6 +296,13 @@ pub const SpawnOptions = struct {
     /// The user, group and file-creation mask the child runs with. POSIX
     /// only: anything set here is `error.Unsupported` on Windows.
     credentials: Credentials = .{},
+    /// The child's priority from its first instruction. `null` leaves it what
+    /// it inherits: on POSIX this process's, on Windows this process's where
+    /// that is below normal, and normal otherwise.
+    ///
+    /// On POSIX it is set before `credentials`, while a privileged parent's
+    /// child still may, and after `resource_limits`.
+    priority: ?Priority = null,
     /// Resource limits to set in the child, in order, before `execve`.
     ///
     /// Applied before `credentials`, so a privileged parent can still raise a
@@ -519,6 +526,45 @@ pub const Credentials = struct {
     }
 };
 
+/// How readily the system gives a child a processor when others want it too.
+///
+/// Windows has these as priority classes. POSIX has a nice value, from 19, the
+/// least, to -20, and conduit takes one for each: 19, 10, 0, -7 and -14. Real
+/// time is not among them: such a process can keep every other from running,
+/// the one that would end it included.
+///
+/// **On POSIX** going below the nice value this process has is for a
+/// privileged process, or one the system lets by a limit (`RLIMIT_NICE` on
+/// Linux): `error.PriorityFailed` otherwise, `.normal` too for a process that
+/// was itself started with less. **On Windows** any process may ask for any of
+/// these.
+///
+/// What the child starts has the child's priority unless it changes it, on
+/// Windows only for `.idle` and `.below_normal`. On Linux with automatic
+/// groups (`sched_autogroup_enabled`) the value counts among the processes of
+/// one session, so between a child in a session of its own and the rest it
+/// says little.
+pub const Priority = enum {
+    /// Only when nothing else wants the processor, or nearly.
+    idle,
+    below_normal,
+    /// What a program has that nobody changed.
+    normal,
+    above_normal,
+    high,
+
+    /// The nice value on POSIX.
+    pub fn nice(priority: Priority) i8 {
+        return switch (priority) {
+            .idle => 19,
+            .below_normal => 10,
+            .normal => 0,
+            .above_normal => -7,
+            .high => -14,
+        };
+    }
+};
+
 /// One resource limit to set in the child before `execve`. POSIX only.
 ///
 /// The other thing that can only be done between `fork` and `execve`: a limit
@@ -624,6 +670,9 @@ pub const SpawnError = error{
     /// process is not privileged enough to become that user or group; the
     /// child did not start.
     CredentialsFailed,
+    /// POSIX: `priority` could not be set: this process may not give a child
+    /// more than it has itself (`Priority`). The child did not start.
+    PriorityFailed,
     /// POSIX: one of `resource_limits` could not be set — a soft limit above
     /// its hard limit, or a hard limit above the one this process has and no
     /// privilege to raise it. Not `ResourceLimitReached`, which is this

@@ -33,6 +33,13 @@ pub const WaitId = switch (builtin.target.os.tag) {
 /// Waits for a state change of a child, filling `info`.
 pub extern "c" fn waitid(idtype: c_uint, id: WaitId, info: *std.c.siginfo_t, options: c_int) c_int;
 
+/// The nice value of a process, a group or a user, from -20 to 19. `who` is
+/// an `id_t`, 32 bits on every system here but signed on some; the one value
+/// passed is zero, the calling process.
+pub extern "c" fn setpriority(which: c_int, who: c_uint, value: c_int) c_int;
+/// `which` for one process.
+pub const prio_process: c_int = 0;
+
 /// What `wait4` says a process used. Linux's counts in `long`s whatever the
 /// width of its other times, which `std.c.rusage` has as 64 bits on a 32-bit
 /// Linux too; the systems beside it have std's.

@@ -223,6 +223,26 @@ pub const Child = struct {
     /// it — `su`, or one of their own.
     pub const Credentials = contract.Credentials;
 
+    /// How readily the system gives a child a processor when others want it too.
+    ///
+    /// Windows has these as priority classes. POSIX has a nice value, from 19, the
+    /// least, to -20, and conduit takes one for each: 19, 10, 0, -7 and -14. Real
+    /// time is not among them: such a process can keep every other from running,
+    /// the one that would end it included.
+    ///
+    /// **On POSIX** going below the nice value this process has is for a
+    /// privileged process, or one the system lets by a limit (`RLIMIT_NICE` on
+    /// Linux): `error.PriorityFailed` otherwise, `.normal` too for a process that
+    /// was itself started with less. **On Windows** any process may ask for any of
+    /// these.
+    ///
+    /// What the child starts has the child's priority unless it changes it, on
+    /// Windows only for `.idle` and `.below_normal`. On Linux with automatic
+    /// groups (`sched_autogroup_enabled`) the value counts among the processes of
+    /// one session, so between a child in a session of its own and the rest it
+    /// says little.
+    pub const Priority = contract.Priority;
+
     /// One resource limit to set in the child before `execve`. POSIX only.
     ///
     /// The other thing that can only be done between `fork` and `execve`: a limit

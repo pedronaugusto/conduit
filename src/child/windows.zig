@@ -138,6 +138,11 @@ pub fn creationFlags(options: SpawnOptions) windows.CreateProcessFlags {
         // A pseudoconsole is a console no window shows already, and the flag
         // asks for another console.
         .create_no_window = options.no_window and options.stdio != .pty,
+        .idle_priority_class = options.priority == .idle,
+        .below_normal_priority_class = options.priority == .below_normal,
+        .normal_priority_class = options.priority == .normal,
+        .above_normal_priority_class = options.priority == .above_normal,
+        .high_priority_class = options.priority == .high,
     };
 }
 

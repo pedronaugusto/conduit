@@ -5,8 +5,8 @@
 //! input on its standard error once the input has ended, one that never
 //! stops writing, one that writes its number to a file and stays, with
 //! another below it that does the same, one that says whether its console
-//! has a window, one that says the name it was started by, or one that keeps
-//! a processor busy for a while.
+//! has a window, one that says the name it was started by, one that keeps a
+//! processor busy for a while, or one that says its priority.
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = std.os.windows;
@@ -26,6 +26,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "flood")) return flood(init.io);
     if (std.mem.eql(u8, args[1], "stay")) return stay(init, args);
     if (std.mem.eql(u8, args[1], "window")) return window(init.io);
+    if (std.mem.eql(u8, args[1], "priority")) return priority(init.io);
     if (std.mem.eql(u8, args[1], "busy")) return busy(init.io, try std.fmt.parseInt(i64, args[2], 10));
     if (std.mem.eql(u8, args[1], "name")) return std.Io.File.stdout().writeStreamingAll(init.io, args[0]);
     const input = std.Io.File.stdin();
@@ -79,6 +80,16 @@ fn window(io: std.Io) !void {
         break :shown IsWindowVisible(handle) != .FALSE;
     } else false;
     try std.Io.File.stdout().writeStreamingAll(io, if (shown) "window" else "none");
+}
+
+/// Says this process's nice value, or on Windows its priority class.
+fn priority(io: std.Io) !void {
+    var buffer: [16]u8 = undefined;
+    const said_so = if (builtin.target.os.tag == .windows)
+        try std.mem.print(&buffer, "{d}", .{GetPriorityClass(windows.GetCurrentProcess())})
+    else
+        try std.mem.print(&buffer, "{d}", .{getpriority(0, 0)});
+    try std.Io.File.stdout().writeStreamingAll(io, said_so);
 }
 
 /// Runs until this process has used `milliseconds` of a processor's time.
@@ -166,6 +177,8 @@ fn inherited(count: usize) !void {
 
 extern "kernel32" fn GetStartupInfoW(info: *windows.STARTUPINFOW) callconv(.winapi) void;
 extern "kernel32" fn GetConsoleWindow() callconv(.winapi) ?windows.HWND;
+extern "kernel32" fn GetPriorityClass(process: windows.HANDLE) callconv(.winapi) windows.DWORD;
+extern "c" fn getpriority(which: c_int, who: c_uint) c_int;
 extern "user32" fn IsWindowVisible(hwnd: windows.HWND) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn WriteFile(
     handle: windows.HANDLE,

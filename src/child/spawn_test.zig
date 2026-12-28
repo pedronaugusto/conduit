@@ -3713,6 +3713,48 @@ test "Windows CPU job limits reject values outside a whole-system percentage" {
     }
 }
 
+extern "c" fn getpriority(which: c_int, who: c_uint) c_int;
+
+test "a child has the priority asked for, or does not start" {
+    for ([_]Child.Descendants{ .survive, .contain }) |descendants| {
+        for (std.enums.values(Child.Priority)) |priority| {
+            var child = Child.spawn(gpa, io, .{
+                .argv = &.{ test_options.input_fixture, "priority" },
+                .stdio = .{ .pipes = .{ .stdin = false, .stderr = false } },
+                .priority = priority,
+                .descendants = descendants,
+            }) catch |err| switch (err) {
+                error.PriorityFailed => {
+                    // Only a value below this process's own is refused.
+                    try testing.expect(!is_windows);
+                    if (!is_windows) try testing.expect(priority.nice() < getpriority(0, 0));
+                    continue;
+                },
+                // Where nothing can hold the child's descendants.
+                error.Unsupported => if (descendants == .contain) continue else return err,
+                else => return err,
+            };
+            defer child.deinit(io);
+            var output = try child.output(gpa, io, .{ .timeout = within_budget });
+            defer output.deinit();
+            // The classes' own numbers, as Windows documents them.
+            const wanted: i32 = if (!is_windows) priority.nice() else switch (priority) {
+                .idle => 0x40,
+                .below_normal => 0x4000,
+                .normal => 0x20,
+                .above_normal => 0x8000,
+                .high => 0x80,
+            };
+            try testing.expectEqual(wanted, try std.fmt.parseInt(i32, output.stdout(), 10));
+        }
+    }
+}
+
+test "a priority sends a spawn to the fork, where it is set" {
+    if (is_windows) return error.SkipZigTest;
+    try testing.expect(!spawn_path.suits(.{ .argv = &script.greeting, .priority = .idle }));
+}
+
 test "job limits are refused on POSIX rather than quietly not applied" {
     if (is_windows) return error.SkipZigTest;
     try testing.expectError(error.Unsupported, Child.spawn(gpa, io, .{
