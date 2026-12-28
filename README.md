@@ -182,6 +182,11 @@ or 128 and the signal's number. `Term` belongs to conduit: `exited` is
 it ended: 1 when `killWait` had to terminate it, and otherwise whatever the
 child itself exited with, including the system's control-exit status.
 
+`conduit.quoted(argv)` is a command as one line for a log or an error message:
+`{f}` writes it as a POSIX shell reads it back, quoted only where it has to be,
+and with control characters and line breaks as escapes, so it stays one line and
+moves no cursor whatever is in it.
+
 `SpawnOptions`: `argv`, `cwd`, `environ` (a `*const std.process.Environ.Map`),
 `program`, `raw_command_line`, `stdio`, `detach`, `process_group`, `stderr_to`, `path_search`, `credentials`,
 `priority`, `resource_limits`, `extra_fds`, `channel`, `job_limits`, `parent_death_signal`, `synchronous_reads`, `descendants`,

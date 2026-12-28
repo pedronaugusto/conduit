@@ -33,6 +33,7 @@ test {
     _ = @import("host_name_test.zig");
     _ = @import("child/output.zig");
     _ = @import("child/usage.zig");
+    _ = @import("quoted.zig");
     _ = @import("child/usage_test.zig");
     _ = Pty;
     _ = Child;

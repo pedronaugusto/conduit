@@ -185,6 +185,12 @@ pub const SpawnShellError = shell.SpawnShellError;
 /// found is two steps, with room between them for the answer to change.
 pub const findProgram = @import("find.zig").findProgram;
 
+/// A command as one line, quoted as a POSIX shell reads it, for a log or an
+/// error message: `{f}` of `quoted(argv)`.
+pub const quoted = @import("quoted.zig").quoted;
+/// What `quoted` returns, written with `{f}`.
+pub const Quoted = @import("quoted.zig").Quoted;
+
 /// Building a child's environment, from this process's own or from nothing.
 ///
 /// `environ.inherit(allocator, &.{.{ .name = "TERM", .value = "xterm-256color" }})`
