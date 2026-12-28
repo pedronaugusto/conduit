@@ -195,6 +195,7 @@ const Cases = struct {
         if (!is_windows) try testing.expectError(error.Unsupported, Child.spawn(testing.allocator, io, .{ .argv = &.{"forever"}, .resource_limits = &limits }));
         try testing.expectError(error.FileNotFound, Child.spawn(testing.allocator, io, .{ .argv = &.{"no-such-program"} }));
         try testing.expectError(error.Unsupported, Child.spawn(testing.allocator, io, .{ .argv = &.{"forever"}, .priority = .idle }));
+        try testing.expectError(error.Unsupported, Child.spawn(testing.allocator, io, .{ .argv = &.{"forever"}, .process_group = .session }));
         // The program `std.process` starts is `argv[0]`, whatever else is said.
         try testing.expectError(error.Unsupported, Child.spawn(testing.allocator, io, .{ .argv = &.{"told"}, .program = "forever" }));
         try testing.expectError(error.Unsupported, Child.spawn(testing.allocator, io, .{ .argv = &.{"forever"}, .raw_command_line = "forever" }));

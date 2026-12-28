@@ -22,8 +22,8 @@
 //!   controlling terminal the first terminal it opens, unless another
 //!   session has it. A pair a session already has is left to the fork, whose
 //!   `TIOCSCTTY` fails where the open would not say;
-//! * `credentials`, `resource_limits`, `priority` and `parent_death_signal`,
-//!   which a process sets on itself;
+//! * `credentials`, `resource_limits`, `priority`, `process_group` and
+//!   `parent_death_signal`, which a process sets on itself;
 //! * `descendants = .contain` on Linux, whose private supervisor starts the
 //!   child, and on Darwin, where the child is held until its lineage is
 //!   watched;
@@ -161,6 +161,7 @@ pub fn suits(options: SpawnOptions) bool {
     if (options.credentials.any()) return false;
     if (options.resource_limits.len != 0) return false;
     if (options.priority != null) return false;
+    if (options.process_group != .inherit) return false;
     // set between the fork and the exec, which file actions cannot say
     if (options.parent_death_signal != null) return false;
     return true;

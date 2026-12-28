@@ -183,6 +183,12 @@ pub const Child = struct {
     /// One policy for the descendants a child starts, on every platform.
     pub const Descendants = contract.Descendants;
 
+    /// Which process group, and which session, a child is put in. POSIX.
+    ///
+    /// A group is what a terminal's Ctrl-C and a signal to a negative number
+    /// reach. A session is a set of groups with one terminal at most.
+    pub const ProcessGroup = contract.ProcessGroup;
+
     /// What the job object holding the child and its tree may use. Windows only.
     ///
     /// This is the Windows answer to `resource_limits`, and it is a different
@@ -341,6 +347,16 @@ pub const Child = struct {
         // A private POSIX group belongs to the held child until the reap. It
         // must never be the caller's group, even when detach was not requested.
         if (!is_windows and options.descendants == .contain) configured.detach = true;
+        switch (options.process_group) {
+            .inherit => {},
+            // A session's leader leads its group too, as a detached child.
+            .session => if (is_windows) return error.Unsupported else {
+                configured.detach = true;
+            },
+            // Zero would be a new group, and one of its own is what the other
+            // two ask for.
+            .join => |group| if (is_windows or configured.detach or group <= 0) return error.Unsupported,
+        }
         const state = try gpa.create(State);
         errdefer gpa.destroy(state);
         state.gpa = gpa;

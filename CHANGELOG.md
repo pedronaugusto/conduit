@@ -19,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Child.usage` and `Child.Output.usage`, with `Child.Usage`: the processor time a child used and the most memory it held, known when it is reaped.
 - `Child.SpawnOptions.priority`, with `Child.Priority`: five steps from `.idle` to `.high`, a priority class on Windows and a nice value on POSIX.
 - `Child.Credentials.groups`: the child's supplementary groups, all of them, set before its group and user.
+- `Child.SpawnOptions.process_group`, with `Child.ProcessGroup`: on POSIX a session of the child's own without a terminal, or a group another child leads.
 - `Child.SpawnOptions.program`: what is searched for and run, where the program is told another name in `argv[0]`.
 - `Child.SpawnOptions.raw_command_line`: on Windows the command line as the caller writes it, for a program that splits its line by rules of its own.
 

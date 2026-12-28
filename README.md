@@ -183,7 +183,7 @@ it ended: 1 when `killWait` had to terminate it, and otherwise whatever the
 child itself exited with, including the system's control-exit status.
 
 `SpawnOptions`: `argv`, `cwd`, `environ` (a `*const std.process.Environ.Map`),
-`program`, `raw_command_line`, `stdio`, `detach`, `stderr_to`, `path_search`, `credentials`,
+`program`, `raw_command_line`, `stdio`, `detach`, `process_group`, `stderr_to`, `path_search`, `credentials`,
 `priority`, `resource_limits`, `extra_fds`, `channel`, `job_limits`, `parent_death_signal`, `synchronous_reads`, `descendants`,
 `no_window`.
 
@@ -328,6 +328,13 @@ it is `CREATE_NEW_PROCESS_GROUP`, which is what the Ctrl-Break of `.terminate`
 can be addressed to and nothing more — reaching the tree there is the job
 object's doing, not `detach`'s, and Windows starts such a group with Ctrl-C
 disabled.
+
+`process_group` puts a child somewhere else on POSIX: `.session` in a session of
+its own with no terminal, which is `detach` and more, and `.{ .join = id }` in a
+group another child leads, for a job of several programs. A joined group is not
+the child's, so conduit never signals it: ending the child ends the child and
+what it started, and the rest of the job is ended by its own `Child`s. It is
+refused with `detach` and with `.descendants = .contain`.
 
 On Windows a batch file is a program like any other: `.argv = &.{ "npm", "install" }`
 finds `npm.cmd` on `PATH` and runs it. The system's `cmd.exe` runs it, by its
@@ -842,7 +849,7 @@ process, on pipes, on a simulated pair from `Pty.open`, on the null device or
 on files; `kill` ends it as a signal it does not catch would, `wait`,
 `waitTimeout`, `tryWait` and a `Reaper` wait for it on the simulation's clock,
 and the run repeats from its seed. What a simulation cannot be (credentials, a
-priority, resource and job limits, a parent-death signal) is `error.Unsupported`, and a
+priority, a group or session, resource and job limits, a parent-death signal) is `error.Unsupported`, and a
 simulated child's own children are not ended with it. No call conduit makes
 reaches the system under that `Io`: every one goes through one door that asks
 the `Io` for the route first. What conduit has of the system's alone (a

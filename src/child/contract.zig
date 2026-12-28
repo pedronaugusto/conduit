@@ -237,6 +237,10 @@ pub const SpawnOptions = struct {
     /// a pty on Windows the useful setting is therefore `false`, which is what
     /// `spawnShell` picks there.
     detach: bool = false,
+    /// The process group or the session the child is put in, where that is
+    /// neither this process's nor the new group of `detach`. POSIX only:
+    /// anything but `.inherit` is `error.Unsupported` on Windows.
+    process_group: ProcessGroup = .inherit,
     /// Start a console program without a console window: for a program that
     /// has no console of its own, a desktop program or a service, which would
     /// otherwise have one appear for every such child.
@@ -387,6 +391,34 @@ pub const SpawnOptions = struct {
     /// each one's record (`Child.record`) and ends it (`conduit.Record.end`)
     /// the next time it runs.
     parent_death_signal: ?Signal = null,
+};
+
+/// Which process group, and which session, a child is put in. POSIX.
+///
+/// A group is what a terminal's Ctrl-C and a signal to a negative number
+/// reach. A session is a set of groups with one terminal at most.
+pub const ProcessGroup = union(enum) {
+    /// This process's, or with `SpawnOptions.detach` a new one the child leads.
+    inherit,
+    /// A session of the child's own, `setsid`: what `detach` asks for, a new
+    /// group the child leads included, and no controlling terminal. For a
+    /// program that is to go on when this process's terminal hangs up. On a
+    /// `.pty` it is `detach` exactly: the pair is the session's terminal.
+    ///
+    /// `Child.kill` reaches as far as with `detach`, and `.contain` holds it.
+    session,
+    /// The group with this number, which another process of this session is in:
+    /// a job of several programs, whose first was started with `detach` and
+    /// gives its `processId`. Keep that child from being reaped until the
+    /// last has joined, so that the number stays its group's.
+    ///
+    /// **The group is not the child's**, so conduit never signals it. `kill`
+    /// ends this child and what it started, as for one that shares this
+    /// process's group, and leaves the rest of the group alone: each of a job's
+    /// children is ended by its own `Child`. `error.Unsupported` together with
+    /// `detach` or with `.descendants = .contain`, which make a group of the
+    /// child's own, and for a number that is not above zero.
+    join: ProcessGroupId,
 };
 
 /// One policy for the descendants a child starts, on every platform.
@@ -662,8 +694,9 @@ pub const SpawnError = error{
     /// `.ignore` was asked for and the null device could not be opened.
     NoDevice,
     /// POSIX: the child could not be put into its own process group or
-    /// session. With `detach` and `.pty`, the most likely cause is that the
-    /// process was already a session leader.
+    /// session, or into the one `process_group` names: there is no such group
+    /// in this process's session. With `detach` and `.pty`, the most likely
+    /// cause is that the process was already a session leader.
     DetachFailed,
     /// Windows: the child could not be put into its job object, so `kill`
     /// could not have reached what the child started. Jobs have nested since
@@ -697,8 +730,9 @@ pub const SpawnError = error{
     /// Windows, a batch file told another name than its own or given a
     /// `raw_command_line` there, a `channel` whose variable no environment can
     /// hold, an `environ` with a NUL in a value, which none can hold either, a
-    /// `path_search` other than `.child_environ` there, `credentials` or
-    /// `resource_limits` anywhere on Windows, `job_limits` or
+    /// `path_search` other than `.child_environ` there, a joined
+    /// `process_group` beside `detach` or `.contain`, `credentials`,
+    /// `resource_limits` or a `process_group` anywhere on Windows, `job_limits` or
     /// `raw_command_line` anywhere else, or `parent_death_signal` anywhere but
     /// Linux. The option that cannot be honoured says so.
     Unsupported,

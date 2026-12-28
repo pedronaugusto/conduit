@@ -6,7 +6,8 @@
 //! simulated pair `Pty.open` made through the same route.
 //!
 //! What a simulation cannot be is refused, never pretended: credentials,
-//! resource limits, a priority, a job object's limits, a parent-death signal, extra
+//! resource limits, a priority, a process group or session to be in, a job
+//! object's limits, a parent-death signal, extra
 //! descriptors, a program apart from `argv[0]`, a raw command line and
 //! standard error on standard output's pipe are `error.Unsupported`. A
 //! simulated child's group is the
@@ -25,7 +26,8 @@ const StdIo = std.process.SpawnOptions.StdIo;
 
 pub fn spawn(io: std.Io, options: contract.SpawnOptions, state: *State) contract.SpawnError!*State {
     if (options.credentials.any() or options.resource_limits.len != 0 or options.job_limits.any() or
-        options.parent_death_signal != null or options.extra_fds.len != 0 or options.priority != null) return error.Unsupported;
+        options.parent_death_signal != null or options.extra_fds.len != 0 or options.priority != null or
+        options.process_group != .inherit) return error.Unsupported;
     // `std.process` starts `argv[0]` and nothing apart from it, and gives it
     // the list and no line.
     if (options.raw_command_line != null) return error.Unsupported;

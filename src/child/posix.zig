@@ -657,6 +657,10 @@ fn childMain(
 
     clearSignals(sys);
     if (options.detach) detachChild(sys, options, report);
+    switch (options.process_group) {
+        .join => |group| if (sys.call(c.setpgid, .{ 0, group }) != 0) bail(sys, report, .detach),
+        .inherit, .session => {},
+    }
 
     // Before the descriptors are placed, which may write over a low one, and
     // after the work above, which gives the parent the time it needs: the
@@ -720,7 +724,8 @@ fn armParentDeathSignal(sys: door.System, options: SpawnOptions, report: posix.f
 }
 
 /// A session of the child's own with its terminal as the controlling one,
-/// or, off a terminal, a process group of its own.
+/// or, off a terminal, a process group of its own, in a session of its own
+/// where that is asked for.
 fn detachChild(sys: door.System, options: SpawnOptions, report: posix.fd_t) void {
     aegis.assert.invariant(options.detach, "options.detach");
     switch (options.stdio) {
@@ -730,7 +735,11 @@ fn detachChild(sys: door.System, options: SpawnOptions, report: posix.fd_t) void
                 bail(sys, report, .controlling_terminal);
             }
         },
-        else => if (sys.call(c.setpgid, .{ 0, 0 }) != 0) bail(sys, report, .detach),
+        else => if (options.process_group == .session) {
+            if (sys.call(c.setsid, .{}) < 0) bail(sys, report, .detach);
+        } else {
+            if (sys.call(c.setpgid, .{ 0, 0 }) != 0) bail(sys, report, .detach);
+        },
     }
 }
 

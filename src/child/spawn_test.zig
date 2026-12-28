@@ -1314,6 +1314,91 @@ test "killWait reaches a grandchild that put itself in a process group of its ow
     return error.TestGrandchildOutlivedTheKill;
 }
 
+/// A shell that starts one program, says its number and waits for it.
+const with_grandchild = [_][]const u8{ "/bin/sh", "-c", "sleep 100 & echo \"pid $!.\"; wait" };
+
+test "a child in a session of its own leads it, and all of it is ended with the child" {
+    if (is_windows) return error.SkipZigTest;
+    for ([_]Child.Descendants{ .survive, .contain }) |descendants| {
+        var child = Child.spawn(gpa, io, .{
+            .argv = &with_grandchild,
+            .stdio = .{ .pipes = .{ .stdin = false, .stderr = false } },
+            .process_group = .session,
+            .descendants = descendants,
+        }) catch |err| switch (err) {
+            // Where nothing can hold the child's descendants.
+            error.Unsupported => if (descendants == .contain) continue else return err,
+            else => return err,
+        };
+        defer child.deinit(io);
+        errdefer reap(&child, io);
+        var sink: Sink = .{};
+        defer sink.deinit();
+        try sink.start(child.stdoutFile().?);
+        const grandchild = try readPid(&sink);
+
+        const pid = child.processId().?;
+        try testing.expectEqual(pid, getsid(pid));
+        try testing.expectEqual(pid, getpgid(pid));
+        try testing.expectEqual(pid, getsid(grandchild));
+        _ = try child.killWait(io, .zero);
+        try expectGone(grandchild);
+    }
+}
+
+test "a child that joins another's group is ended alone, with what it started" {
+    if (is_windows) return error.SkipZigTest;
+    var leader = try Child.spawn(gpa, io, .{ .argv = &.{ "/bin/sleep", "100" }, .stdio = .ignore, .detach = true });
+    defer leader.deinit(io);
+    defer reap(&leader, io);
+    const group = leader.processId().?;
+
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &with_grandchild,
+        .stdio = .{ .pipes = .{ .stdin = false, .stderr = false } },
+        .process_group = .{ .join = group },
+    });
+    defer child.deinit(io);
+    errdefer reap(&child, io);
+    var sink: Sink = .{};
+    defer sink.deinit();
+    try sink.start(child.stdoutFile().?);
+    const grandchild = try readPid(&sink);
+    try testing.expectEqual(group, getpgid(child.processId().?));
+    try testing.expectEqual(group, getpgid(grandchild));
+
+    _ = try child.killWait(io, .zero);
+    try expectGone(grandchild);
+    // The rest of the group is somebody else's, and was sent nothing.
+    try testing.expectEqual(@as(?Child.Term, null), try leader.tryWait(io));
+    try testing.expect(alive(group));
+}
+
+test "a group that is not there, and one beside a group of the child's own, are refused" {
+    const Case = struct {
+        fn spawned(options: Child.SpawnOptions) Child.SpawnError!void {
+            var child = try Child.spawn(gpa, io, options);
+            defer child.deinit(io);
+            reap(&child, io);
+        }
+    };
+    const argv = &script.sleep_forever;
+    if (is_windows) {
+        try testing.expectError(error.Unsupported, Case.spawned(.{ .argv = argv, .stdio = .ignore, .process_group = .session }));
+        try testing.expectError(error.Unsupported, Case.spawned(.{ .argv = argv, .stdio = .ignore, .process_group = .{ .join = 1 } }));
+        return;
+    }
+    const own = c.getpid();
+    for ([_]Child.SpawnOptions{
+        .{ .argv = argv, .stdio = .ignore, .process_group = .{ .join = own }, .detach = true },
+        .{ .argv = argv, .stdio = .ignore, .process_group = .{ .join = own }, .descendants = .contain },
+        .{ .argv = argv, .stdio = .ignore, .process_group = .{ .join = 0 } },
+        .{ .argv = argv, .stdio = .ignore, .process_group = .{ .join = -1 } },
+    }) |options| try testing.expectError(error.Unsupported, Case.spawned(options));
+    // Above any number a system here gives a process.
+    try testing.expectError(error.DetachFailed, Case.spawned(.{ .argv = argv, .stdio = .ignore, .process_group = .{ .join = std.math.maxInt(posix.pid_t) } }));
+}
+
 test "a child that has never forked is stopped by its signal alone, without the walk" {
     // Where nothing says a child has no children every stop walks, as it
     // always did, and there is nothing here to count. Darwin watches the
