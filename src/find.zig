@@ -101,19 +101,19 @@ fn directWindowsProgram(gpa: Allocator, io: std.Io, name: []const u8) FindProgra
 /// would still refuse it.
 fn runnable(io: std.Io, path: []const u8) FindProgramError!bool {
     const cwd = std.Io.Dir.cwd();
-    const st = cwd.statFile(io, path, .{}) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.SystemResources,
-        else => return false,
-    };
-    if (st.kind == .directory) return false;
-    if (st.permissions.toMode() & 0o111 == 0) return false;
+    // Before the stat: a name longer than the file system's names may be is an
+    // error of `access` on every system, and std's stat has none for it.
     cwd.access(io, path, .{ .execute = true }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         error.SystemResources => return error.SystemResources,
         else => return false,
     };
-    return true;
+    const st = cwd.statFile(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.SystemResources,
+        else => return false,
+    };
+    return st.kind != .directory and st.permissions.toMode() & 0o111 != 0;
 }
 
 test "a cancel during the search is returned, never read as a program that is not there" {
@@ -129,6 +129,24 @@ test "a cancel during the search is returned, never read as a program that is no
     }} });
     defer faults.deinit();
     try testing.expectError(error.Canceled, findProgram(testing.allocator, faults.io(), &environ, "sh"));
+}
+
+test "a program by a name longer than any, or in such a directory, is not found" {
+    if (is_windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const past: [256]u8 = @splat('n');
+    var environ: std.process.Environ.Map = .init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/usr/bin:/" ++ &past ++ ":/bin");
+    // A stat would be a cancel.
+    const faults = try @import("shakedown").FaultIo.init(testing.allocator, testing.io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirStatFile, .n = 1 } },
+        .fault = .cancel,
+    }} });
+    defer faults.deinit();
+    for ([_][]const u8{ &past, "/bin/" ++ &past, "no-such-program" }) |name| {
+        try testing.expectEqual(null, try findProgram(testing.allocator, faults.io(), &environ, name));
+    }
 }
 
 test "a program on PATH is found where the search finds it, and a missing one is not" {

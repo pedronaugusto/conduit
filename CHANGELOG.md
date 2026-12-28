@@ -10,6 +10,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Pins reactor 0.11.4.
 
+### Fixed
+
+- `findProgram` finds no program, and answers null, for a name longer than the file system's names may be, and looks past a directory of `PATH` that is.
+
 ## [0.13.1] - 2026-12-27
 
 ### Changed
