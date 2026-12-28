@@ -478,10 +478,11 @@ fn ownVariable(sys: door.System, arena: Allocator, name: [:0]const u16) Allocato
 
 /// Where a bare program name resolves for a child whose environment has
 /// `variables`: the directory of this executable, the current directory unless
-/// they leave it out, the system directories, then its `PATH`, a name with no extension tried with
-/// those of its `PATHEXT`. `findProgram` asks the same question. A system out
-/// of memory or handles says nothing about where the program is, so that ends
-/// the search with `error.SystemResources` rather than passing a place over.
+/// they leave it out, the system directories, then its `PATH`, a name with no
+/// extension tried with those of its `PATHEXT`. `findProgram` asks the same
+/// question. A system out of memory or handles says nothing about where the
+/// program is, so that ends the search with `error.SystemResources` rather than
+/// passing a place over.
 pub fn findBare(
     arena: Allocator,
     io: std.Io,

@@ -347,8 +347,9 @@ full path, with the arguments written for the rules `cmd.exe` reads by, so that
 none can become a command of its own (CVE-2024-24576) and each is the script's
 `%~1` and on, unchanged. One that cannot be is `error.InvalidBatchArgument`, and
 nothing is started: one with a quote, a newline, a carriage return or a Ctrl-Z
-in it, or one that needs quotes and ends in a backslash. What the script does with an
-argument it reads is the script's own.
+in it, or one that needs quotes and ends in a backslash. What the script does
+with an argument it reads is the script's own. A child's directory on a share is
+`error.BadWorkingDirectory` for one: `cmd.exe` does not start there.
 
 `program` is what runs where that is not `argv[0]`, which is then only the name
 the program is told: `.program = "/bin/sh"` with `.argv = &.{"-sh"}` is a login
@@ -783,7 +784,7 @@ program search checks the application directory, the current directory, the
 system directories and `PATH`, and tries a name with no extension with those of
 `PATHEXT` a process starts from: `.com`, `.exe`, `.bat` and `.cmd`. The current
 directory is left out where `NoDefaultCurrentDirectoryInExePath` is set. conduit
-makes it before `CreateProcessW`, with the environment supplied or this
+makes this search before `CreateProcessW`, with the environment supplied or this
 process's own.
 
 ## Built with
