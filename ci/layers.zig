@@ -25,7 +25,9 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/handles.zig",
         "src/held.zig",
         "src/child/windows/search.zig",
+        "src/child/usage.zig",
         "src/freebsd.zig",
+        "src/quoted.zig",
     } },
     .{ .name = "platform handles", .patterns = &.{
         "src/cgroup.zig",
@@ -124,6 +126,8 @@ pub const required = [_][]const u8{
     "src/handles.zig",
     "src/held.zig",
     "src/child/windows/search.zig",
+    "src/child/usage.zig",
+    "src/quoted.zig",
     "src/cgroup.zig",
     "src/tty.zig",
     "src/channel.zig",
