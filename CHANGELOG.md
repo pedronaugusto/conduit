@@ -6,10 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `Child.SpawnError` has `InvalidBatchArgument` and no longer `UnsupportedBatchFile`, and so do `conduit.RunError`, `conduit.SpawnShellError` and `Shell.SpawnError`: a batch file is run now, and what is refused is an argument that cannot reach it unchanged. Migration: a switch on either names the new one, and a program that looked for the old one to run `cmd.exe` itself gives the script as `argv[0]`.
+
 ### Added
 
+- On Windows `Child.spawn` and `conduit.run` run a `.bat` or `.cmd` file, by the system's `cmd.exe` and with each argument written for its rules, so that none can become a command (CVE-2024-24576).
 - `RunOptions.merge_stderr`: standard error on standard output's pipe, so `conduit.run` returns all a program wrote in the order it wrote it.
 - `Child.SpawnOptions.no_window` and `RunOptions.no_window`: on Windows no console window opens for a console program that a program without a console starts.
+
+### Changed
+
+- On Windows a bare name with no extension is looked for with those of `PATHEXT` that a process starts from, `.com`, `.exe`, `.bat` and `.cmd`, in its order, by `Child.spawn`, `conduit.run` and `conduit.findProgram`: `npm` is `npm.cmd`. It was looked for with `.exe` alone. `findProgram` gives the path of a batch file, where it gave null. A spawn with no environment of its own is searched for by conduit too, in the same places as Windows did.
 
 ## [0.13.2] - 2026-12-28
 

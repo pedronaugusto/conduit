@@ -328,6 +328,15 @@ can be addressed to and nothing more — reaching the tree there is the job
 object's doing, not `detach`'s, and Windows starts such a group with Ctrl-C
 disabled.
 
+On Windows a batch file is a program like any other: `.argv = &.{ "npm", "install" }`
+finds `npm.cmd` on `PATH` and runs it. The system's `cmd.exe` runs it, by its
+full path, with the arguments written for the rules `cmd.exe` reads by, so that
+none can become a command of its own (CVE-2024-24576) and each is the script's
+`%~1` and on, unchanged. One that cannot be is `error.InvalidBatchArgument`, and
+nothing is started: one with a quote, a newline or a carriage return in it, or
+one that needs quotes and ends in a backslash. What the script does with an
+argument it reads is the script's own.
+
 `no_window` keeps Windows from opening a console window for a console program
 that a program without a console starts. The child has a console of its own then,
 so it is given pipes or files, and is ended by `.kill` or `killWait`: the
@@ -701,7 +710,7 @@ library; `conduit` itself imports it.
 - **No job control.** `foregroundGroup` answers the question; `tcsetpgrp` is the caller's call to make with the group id saved from `child.processId()` for a detached child.
 - **No pattern language of its own.** `Expect` matches byte strings, and a caller's language comes in as a `Matcher` to `untilMatch`.
 - **No pre-exec callback.** Only async-signal-safe calls are legal there, so the uses people reach for one for are named options instead.
-- **No `.bat` or `.cmd`.** `spawn` returns `error.UnsupportedBatchFile`, because the command interpreter re-parses their command line with rules no serialisation survives.
+- **No argument a batch file would get changed.** A `.bat` or `.cmd` runs with arguments written for `cmd.exe`; one no spelling carries (a quote, a newline, a trailing backslash beside a space) is `error.InvalidBatchArgument`.
 - **No 32-bit targets.**
 
 ## Platforms
@@ -742,9 +751,10 @@ becoming `SIGINT`, `stty size` — says so and skips elsewhere, and so does a
 Windows-only one: a job object holding a tree, a handle's inheritance flag, a
 console option the system may decline. On Windows the
 program search checks the application directory, the current directory, the
-system directories and `PATH`, appending `.exe`; `PATHEXT` is not searched.
-With a supplied environment, conduit resolves the name against its `PATH`
-before `CreateProcessW`; otherwise Windows resolves it.
+system directories and `PATH`, and tries a name with no extension with those of
+`PATHEXT` a process starts from: `.com`, `.exe`, `.bat` and `.cmd`. conduit
+makes it before `CreateProcessW`, with the environment supplied or this
+process's own.
 
 ## Built with
 

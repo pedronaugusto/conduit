@@ -36,12 +36,16 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
         else => {},
     }
 
+    // The first name on a command line has no way to say a quote, and no file
+    // has one in its name: said here, before the program is looked for.
+    if (std.mem.findScalar(u8, options.argv[0], '"') != null) return error.InvalidArgv;
     // `CreateProcessW` writes to the command line it is given, so it must be a
-    // mutable buffer. A custom child environment needs its program resolved
-    // before this call: Windows otherwise searches the parent's PATH even
-    // though it installs the supplied block in the child.
-    const line = try command_line.serialise(arena, options.argv);
-    const application = try applicationName(arena, io, options);
+    // mutable buffer.
+    const program = try findApplication(sys, arena, io, options);
+    const line = if (program.script) |script|
+        try command_line.serialiseBatch(arena, script, options.argv[1..])
+    else
+        try command_line.serialise(arena, options.argv);
 
     const cwd = try workingDirectory(sys, arena, options.cwd);
 
@@ -89,7 +93,7 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
 
     var information: windows.PROCESS.INFORMATION = undefined;
     if (sys.call(windows.kernel32.CreateProcessW, .{
-        application,
+        program.application,
         line.ptr,
         null,
         null,
@@ -318,52 +322,130 @@ fn workingDirectory(sys: door.System, arena: Allocator, wanted: ?[]const u8) Spa
     return wide;
 }
 
-/// The executable passed as `lpApplicationName`, when this package has to
-/// resolve it itself to honour the selected child environment.
+/// What `CreateProcessW` is asked to start.
+const Application = struct {
+    /// `lpApplicationName`: always given, so that nothing on the command line
+    /// can choose another executable.
+    application: [*:0]const u16,
+    /// The full path of the batch file `application` is started for, when the
+    /// program is one: `application` is `cmd.exe` then.
+    script: ?[]const u8 = null,
+};
+
+/// The executable the child is started from.
 ///
-/// With no custom environment, null preserves `CreateProcessW`'s native
-/// search exactly. A program that already names a path needs no search either,
-/// but is passed explicitly so command-line parsing cannot choose a different
-/// executable. For a bare name and custom environment the ordinary Windows
-/// directories are searched first, then that environment's PATH.
-fn applicationName(
-    arena: Allocator,
-    io: std.Io,
-    options: SpawnOptions,
-) SpawnError!?[*:0]const u16 {
+/// A program that already names a path needs no search. A bare name is looked
+/// for here rather than by `CreateProcessW`, whose own search is of this
+/// process's `PATH` whatever the child is given, and for `.exe` alone.
+fn findApplication(sys: door.System, arena: Allocator, io: std.Io, options: SpawnOptions) SpawnError!Application {
     const program = options.argv[0];
-    if (!isBareProgram(program)) {
-        return (try std.unicode.wtf8ToWtf16LeAllocZ(arena, program)).ptr;
-    }
-    const environment = options.environ orelse return null;
     // A name with no UTF-16 spelling is refused as such, not as a file that
     // could not be found.
-    _ = try std.unicode.wtf8ToWtf16LeAllocZ(arena, program);
+    const wide = try std.unicode.wtf8ToWtf16LeAllocZ(arena, program);
+    if (!isBareProgram(program)) {
+        if (!windows_search.isBatchFile(program)) return .{ .application = wide.ptr };
+        return batchApplication(sys, arena, options, wide);
+    }
+    const variables: Variables = if (options.environ) |map| .of(map) else .{
+        .path = try ownVariable(sys, arena, std.unicode.wtf8ToWtf16LeStringLiteral("PATH")),
+        .pathext = try ownVariable(sys, arena, std.unicode.wtf8ToWtf16LeStringLiteral("PATHEXT")),
+    };
     const found = found: {
         // A spawn is no cancelation point: the search runs with cancelation
         // blocked, and a cancel waits for the caller's next point.
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        break :found findBare(arena, io, program, environment) catch |err| switch (err) {
+        break :found findBare(arena, io, program, variables) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.SystemResources => return error.SystemResources,
             error.Canceled => aegis.assert.never("the search runs with cancelation blocked"),
         };
     } orelse return error.FileNotFound;
-    return (try std.unicode.wtf8ToWtf16LeAllocZ(arena, found)).ptr;
+    const path = try std.unicode.wtf8ToWtf16LeAllocZ(arena, found);
+    if (!windows_search.isBatchFile(found)) return .{ .application = path.ptr };
+    return batchApplication(sys, arena, options, path);
 }
 
-/// Where a bare program name resolves for a child given `environment`: the
-/// directory of this executable, the current directory, the system
-/// directories, then that environment's `PATH`, with `.exe` supplied when the
-/// name has no extension. `findProgram` asks the same question. A system out
+/// The most UTF-16 units of a script's path `cmd.exe` opens: `MAX_PATH`,
+/// without the NUL.
+const batch_path_max = 259;
+
+/// `cmd.exe`, for the batch file at `path`.
+///
+/// The system's own by its full path, never `COMSPEC`, a variable whoever sets
+/// the environment chooses. The script is looked at here, since a `cmd.exe`
+/// that cannot find it is a child that started, and is named by its full
+/// path, since `cmd.exe` resolves another against the child's directory and
+/// searches `PATH` for a bare one.
+fn batchApplication(sys: door.System, arena: Allocator, options: SpawnOptions, path: [:0]const u16) SpawnError!Application {
+    // `cmd.exe` starts elsewhere when its directory is on a share or is named
+    // past the ordinary paths, and says so only on its output.
+    if (options.cwd) |dir| if (dir.len >= 2 and isSeparator(dir[0]) and isSeparator(dir[1])) return error.BadWorkingDirectory;
+
+    const attributes = sys.call(win32.GetFileAttributesW, .{path.ptr});
+    if (attributes == win32.invalid_file_attributes) return createError(sys);
+    if (attributes & win32.file_attribute_directory != 0) return error.IsDir;
+
+    // One more than fits, so a path at the limit is told from one past it.
+    var full: [batch_path_max + 2]u16 = undefined;
+    const bytes = sys.call(windows.ntdll.RtlGetFullPathName_U, .{ path.ptr, @sizeOf(@TypeOf(full)), &full, null });
+    const units = bytes / @sizeOf(u16);
+    if (units == 0) return error.FileNotFound;
+    if (units > batch_path_max) return error.NameTooLong;
+    const script = try std.unicode.wtf16LeToWtf8Alloc(arena, full[0..units]);
+    // The names past the ordinary paths, `\\?\` and `\\.\`, which `cmd.exe`
+    // does not open.
+    if (std.mem.startsWith(u8, script, "\\\\?\\") or std.mem.startsWith(u8, script, "\\\\.\\")) return error.InvalidBatchArgument;
+
+    const system = door.systemDirectory();
+    const interpreter = try std.mem.concatWithSentinel(arena, u16, &.{ system, std.unicode.wtf8ToWtf16LeStringLiteral("\\cmd.exe") }, 0);
+    return .{ .application = interpreter.ptr, .script = script };
+}
+
+fn isSeparator(byte: u8) bool {
+    return byte == '\\' or byte == '/';
+}
+
+/// The variables of a child's environment that say where its program is.
+pub const Variables = struct {
+    path: ?[]const u8,
+    pathext: ?[]const u8,
+
+    pub fn of(environment: *const std.process.Environ.Map) Variables {
+        return .{ .path = environment.get("PATH"), .pathext = environment.get("PATHEXT") };
+    }
+};
+
+/// A variable of this process's environment, copied, or `null` when it has
+/// none by that name or an empty one.
+fn ownVariable(sys: door.System, arena: Allocator, name: [:0]const u16) Allocator.Error!?[]const u8 {
+    var room: windows.DWORD = 1024;
+    while (true) {
+        const value = try arena.alloc(u16, room);
+        const written = sys.call(win32.GetEnvironmentVariableW, .{ name.ptr, value.ptr, room });
+        if (written == 0) return null;
+        // The count without its NUL where it fitted, and the room it wants,
+        // more than there was, where it did not. Another task may lengthen it
+        // meanwhile, so it is asked until it fits.
+        if (written < room) {
+            const text = try std.unicode.wtf16LeToWtf8Alloc(arena, value[0..written]);
+            return text;
+        }
+        room = written +| 1;
+    }
+}
+
+/// Where a bare program name resolves for a child whose environment has
+/// `variables`: the directory of this executable, the current directory, the
+/// system directories, then its `PATH`, a name with no extension tried with
+/// those of its `PATHEXT`. `findProgram` asks the same question. A system out
 /// of memory or handles says nothing about where the program is, so that ends
 /// the search with `error.SystemResources` rather than passing a place over.
 pub fn findBare(
     arena: Allocator,
     io: std.Io,
     program: []const u8,
-    environment: *const std.process.Environ.Map,
+    variables: Variables,
 ) (Allocator.Error || std.Io.Cancelable || error{SystemResources})!?[]const u8 {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // A directory that cannot be had is left out of the search; a cancel is returned.
@@ -390,7 +472,8 @@ pub fn findBare(
         .executable_dir = executable_dir,
         .current_dir = current_dir,
         .system_dir = system,
-        .path = environment.get("PATH"),
+        .path = variables.path,
+        .extensions = variables.pathext,
     }, program);
     // Asked through `io`, as `findProgram` asks of a path: a file the
     // system cannot stat, a name it refuses, is passed over.
@@ -416,8 +499,6 @@ fn refuseWhatWindowsCannotDo(options: SpawnOptions) SpawnError!void {
     // implementation resolves `.child_environ` before the call; the other two
     // choices remain unsupported rather than being silently treated as it.
     if (options.path_search != .child_environ) return error.Unsupported;
-
-    if (windows_search.isBatchFile(options.argv[0])) return error.UnsupportedBatchFile;
 
     // A pseudoconsole is attached through the attribute list, and Windows
     // documents `STARTF_USESTDHANDLES` as unsupported alongside it -- so there

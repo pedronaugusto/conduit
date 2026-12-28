@@ -154,10 +154,23 @@ pub const SpawnOptions = struct {
     /// The program and its arguments.
     ///
     /// On POSIX `argv[0]` is the program: if it contains a `/` it is a path,
-    /// and otherwise it is looked up in `PATH`. On Windows the list is
-    /// serialised into the one command-line string `CreateProcessW` takes, by
-    /// the rules `CommandLineToArgvW` parses; a bare program is resolved first
-    /// when a custom environment selects its PATH. Must not be empty.
+    /// and otherwise it is looked up in `PATH`. On Windows a name with no
+    /// separator and no drive is looked up as `findProgram` says, a name with
+    /// no extension by those `PATHEXT` lists, and the list is serialised into
+    /// the one command-line string `CreateProcessW` takes, by the rules
+    /// `CommandLineToArgvW` parses. Must not be empty.
+    ///
+    /// **A batch file** (`.bat` or `.cmd`, found or named) is run on Windows by
+    /// the system's `cmd.exe`, which reads its line by other rules, so
+    /// its arguments are written for those. Each reaches the script as it is
+    /// given, `%~1` and on, whatever it holds, or the spawn is
+    /// `error.InvalidBatchArgument`: for a quote, a newline, a carriage return,
+    /// or a backslash that ends an argument with a space or a special character
+    /// in it. What the script then does with an argument is the script's: one
+    /// that writes `%~1` outside quotes gives an `&` in it its meaning back. The
+    /// line may be 8,191 UTF-16 units long and the script's path 259. A `cwd`
+    /// on a share (`\\server\share`), where `cmd.exe` does not start, is
+    /// `error.BadWorkingDirectory`.
     argv: []const []const u8,
     /// The child's working directory. `null` inherits the parent's.
     cwd: ?[]const u8 = null,
@@ -510,8 +523,9 @@ pub const ResourceLimit = struct {
 /// Where the `PATH` that resolves a bare `argv[0]` comes from.
 ///
 /// On Windows the package resolves `.child_environ` before `CreateProcessW`,
-/// because that call otherwise searches the parent's PATH even when given a
-/// different environment. The other two remain `error.Unsupported` there.
+/// because that call searches the parent's PATH even when given a different
+/// environment, and for `.exe` alone. The other two remain
+/// `error.Unsupported` there.
 pub const PathSearch = enum {
     /// The `PATH` in `SpawnOptions.environ`, or the parent's when that is
     /// `null`. What a shell does: the program is looked for where the child
@@ -537,12 +551,12 @@ pub const SpawnError = error{
     /// Windows only: a name in `argv` or in the environment is not valid
     /// WTF-8, so it has no UTF-16 spelling to pass on.
     InvalidWtf8,
-    /// Windows only: the program is a `.bat` or `.cmd` script. Those are
-    /// parsed by `cmd.exe` with rules no argument serialisation survives, so
-    /// this package refuses rather than offering a way to smuggle a command
-    /// into one. Run `cmd.exe /c script.bat ...` deliberately if that is what
-    /// you want.
-    UnsupportedBatchFile,
+    /// Windows only: the program is a batch file, and one of its arguments, or
+    /// its own path, has no spelling that `cmd.exe` hands to it unchanged
+    /// (`SpawnOptions.argv` says which). Nothing was started. For a script
+    /// known to read such an argument in some spelling of its own, start
+    /// `cmd.exe` with the line it wants.
+    InvalidBatchArgument,
     /// The program was not found, under that path or anywhere on `PATH`.
     FileNotFound,
     /// The program is not executable by this process, or `cwd` cannot be
@@ -552,6 +566,8 @@ pub const SpawnError = error{
     /// A component of the program's path is not a directory.
     NotDir,
     IsDir,
+    /// The program's path, or on Windows the command line, is longer than the
+    /// system takes.
     NameTooLong,
     SymLinkLoop,
     /// The file is not in a format this system can execute.
@@ -591,7 +607,8 @@ pub const SpawnError = error{
     /// process running out of room to start a child at all.
     ResourceLimitsFailed,
     /// `cwd` does not exist or is not a directory, or holds a NUL, which
-    /// would end it early.
+    /// would end it early. Windows: or it is on a share and the program is a
+    /// batch file, which `cmd.exe` would run elsewhere.
     BadWorkingDirectory,
     /// The combination asked for has no meaning on this system: `.stdout`
     /// for standard input or output, `stderr_to` together with `.pty` on

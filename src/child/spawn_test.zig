@@ -3970,11 +3970,71 @@ test "a program at a path that is not there is an error" {
     }));
 }
 
-test "a batch file is refused rather than handed to cmd.exe" {
+/// A batch file that puts its first two arguments in variables and prints
+/// those, which writes them without `cmd.exe` reading them again.
+const saying_script = "@echo off\r\n" ++
+    "set \"conduit_one=%~1\"\r\n" ++
+    "set \"conduit_two=%~2\"\r\n" ++
+    "set conduit_one\r\n" ++
+    "set conduit_two\r\n" ++
+    "exit /b 6\r\n";
+
+test "a batch file is run with the arguments it was given, whatever cmd.exe makes of their characters" {
     if (!is_windows) return error.SkipZigTest;
-    // A name Windows drops the end of is the same script.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "with space & more");
+    try tmp.dir.writeFile(io, .{ .sub_path = "with space & more\\conduit-say.cmd", .data = saying_script });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    const bin = try gpa.print("{s}\\with space & more", .{dir});
+    defer gpa.free(bin);
+    const direct = try gpa.print("{s}\\conduit-say.cmd", .{bin});
+    defer gpa.free(direct);
+
+    var environ = try conduit.environ.inherit(gpa, &.{.{ .name = "PATH", .value = bin }});
+    defer environ.deinit();
+    // By its path, a name Windows drops the end of included, and by its name
+    // alone, which `PATHEXT` completes.
+    const dotted = try gpa.print("{s}.", .{direct});
+    defer gpa.free(dotted);
+    for ([_][]const u8{ direct, dotted, "conduit-say.cmd", "conduit-say" }) |program| {
+        for ([_][2][]const u8{
+            .{ "plain", "C:\\work\\" },
+            .{ "a&calc|b <c> (d) ^e", "100% %PATH% !PATH!" },
+            .{ "%cd:~,%", "a,b;c=d" },
+        }) |arguments| {
+            var output = try conduit.run(gpa, io, .{
+                .argv = &.{ program, arguments[0], arguments[1] },
+                .environ = &environ,
+                .timeout = within_budget,
+            });
+            defer output.deinit();
+            try testing.expectEqual(Child.Term{ .exited = 6 }, output.term());
+            const wanted = try gpa.print("conduit_one={s}\r\nconduit_two={s}\r\n", .{ arguments[0], arguments[1] });
+            defer gpa.free(wanted);
+            try testing.expectEqualStrings(wanted, output.stdout());
+        }
+        // And one no line of `cmd.exe`'s carries is refused, with nothing run.
+        for ([_][]const u8{ "a\"&calc\"", "a\r\nb", "a b\\" }) |argument| {
+            try testing.expectError(error.InvalidBatchArgument, Child.spawn(gpa, io, .{
+                .argv = &.{ program, argument },
+                .environ = &environ,
+                .stdio = .ignore,
+            }));
+        }
+    }
+    try testing.expectError(error.BadWorkingDirectory, Child.spawn(gpa, io, .{
+        .argv = &.{direct},
+        .cwd = "\\\\localhost\\c$",
+        .stdio = .ignore,
+    }));
+}
+
+test "a batch file that is not there is an error, not a cmd.exe that says so" {
+    if (!is_windows) return error.SkipZigTest;
     for ([_][]const u8{ "C:\\conduit-no-such-script.bat", "C:\\conduit-no-such-script.bat ", "conduit-no-such-script.cmd." }) |script_path| {
-        try testing.expectError(error.UnsupportedBatchFile, Child.spawn(gpa, io, .{
+        try testing.expectError(error.FileNotFound, Child.spawn(gpa, io, .{
             .argv = &.{ script_path, "arg" },
             .stdio = .ignore,
         }));

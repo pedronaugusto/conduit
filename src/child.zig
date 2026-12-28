@@ -239,8 +239,9 @@ pub const Child = struct {
     /// Where the `PATH` that resolves a bare `argv[0]` comes from.
     ///
     /// On Windows the package resolves `.child_environ` before `CreateProcessW`,
-    /// because that call otherwise searches the parent's PATH even when given a
-    /// different environment. The other two remain `error.Unsupported` there.
+    /// because that call searches the parent's PATH even when given a different
+    /// environment, and for `.exe` alone. The other two remain
+    /// `error.Unsupported` there.
     pub const PathSearch = contract.PathSearch;
 
     pub const SpawnError = contract.SpawnError;

@@ -11,7 +11,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.target.os.tag == .windows;
-const windows_search = @import("child/windows/search.zig");
 const child_windows = @import("child/windows.zig");
 
 /// What `findProgram` fails with.
@@ -29,9 +28,10 @@ pub const FindProgramError = Allocator.Error || std.Io.Cancelable || error{Syste
 /// which is the same thing unless `cwd` is set.
 ///
 /// **Windows**: the directory of this executable, the current directory, the
-/// system directories, then `PATH`, with `.exe` supplied to a name with no
-/// extension; a name with a separator or a drive is itself if it is a file.
-/// Batch scripts are refused here as they are by spawn.
+/// system directories, then `PATH`. In each, a name with no extension is tried
+/// with those of `PATHEXT` that a process starts from, `.com`, `.exe`, `.bat`
+/// and `.cmd`, in its order. A name with a separator or a drive is itself if it
+/// is a file.
 ///
 /// The path is allocated with `gpa` and is the caller's. A candidate that
 /// cannot be looked at (missing, not a directory on the way, denied, a link
@@ -51,8 +51,7 @@ pub fn findProgram(
         if (!child_windows.isBareProgram(name)) {
             return directWindowsProgram(gpa, io, name);
         }
-        if (windows_search.isBatchFile(name)) return null;
-        const found = try child_windows.findBare(arena_state.allocator(), io, name, environ) orelse return null;
+        const found = try child_windows.findBare(arena_state.allocator(), io, name, .of(environ)) orelse return null;
         const program = try gpa.dupe(u8, found);
         return program;
     }
@@ -83,7 +82,6 @@ pub fn findProgram(
 /// A program that already names a Windows path still has to be a file.
 /// This check uses the Io filesystem, so it is exercised on every host.
 fn directWindowsProgram(gpa: Allocator, io: std.Io, name: []const u8) FindProgramError!?[]u8 {
-    if (windows_search.isBatchFile(name)) return null;
     const stat = std.Io.Dir.cwd().statFile(io, name, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.SystemResources,
@@ -185,7 +183,7 @@ test "a program on PATH is found where the search finds it, and a missing one is
     try testing.expectEqualStrings(expected, direct);
 }
 
-test "on Windows a bare name is found on PATH with .exe supplied, and a directory by that name is passed over" {
+test "on Windows a bare name is found on PATH by the extensions of PATHEXT, and a directory by that name is passed over" {
     // The Windows half of the test above. Which of the places a search goes
     // holds the file is the part only a Windows machine can say; the order
     // of the places is `windows_search`'s, tested everywhere.
@@ -215,6 +213,20 @@ test "on Windows a bare name is found on PATH with .exe supplied, and a director
         try testing.expectEqualStrings(expected, found);
     }
     try testing.expect(try findProgram(testing.allocator, testing.io, &environ, "conduit-no-such-program") == null);
+    // A script beside the program is what the name means where the list says
+    // so first, and not at all where it leaves scripts out.
+    const script_file = try tmp.dir.createFile(testing.io, "late\\conduit-find-probe.cmd", .{});
+    script_file.close(testing.io);
+    for ([_]struct { list: []const u8, extension: []const u8 }{
+        .{ .list = ".CMD;.EXE", .extension = "cmd" },
+        .{ .list = ".EXE;.CMD", .extension = "exe" },
+        .{ .list = ".VBS", .extension = "exe" },
+    }) |case| {
+        try environ.put("PATHEXT", case.list);
+        const found = (try findProgram(testing.allocator, testing.io, &environ, "conduit-find-probe")).?;
+        defer testing.allocator.free(found);
+        try testing.expectEqualStrings(case.extension, found[found.len - 3 ..]);
+    }
     // A name that is a path is itself when it is there, and nothing when not.
     const direct = (try findProgram(testing.allocator, testing.io, &environ, expected)).?;
     defer testing.allocator.free(direct);
@@ -222,7 +234,7 @@ test "on Windows a bare name is found on PATH with .exe supplied, and a director
     try testing.expect(try findProgram(testing.allocator, testing.io, &environ, "C:\\conduit\\no\\such.exe") == null);
 }
 
-test "a Windows program path refuses directories and batch files" {
+test "a Windows program path is a file, a batch file among them, and no directory" {
     const testing = std.testing;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -232,13 +244,13 @@ test "a Windows program path refuses directories and batch files" {
     batch.close(io);
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const directory = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    for ([_][]const u8{ "directory.exe", "program.CMD" }) |name| {
+    for ([_][]const u8{ "directory.exe", "program.CMD" }, [_]bool{ false, true }) |name, expected| {
         const path = try std.Io.Dir.path.join(testing.allocator, &.{ directory, name });
         defer testing.allocator.free(path);
         const found = try directWindowsProgram(testing.allocator, io, path);
         defer if (found) |owned| testing.allocator.free(owned);
-        try testing.expect(found == null);
-        if (is_windows) try testing.expect(try findProgram(testing.allocator, io, &.init(testing.allocator), path) == null);
+        try testing.expectEqual(expected, found != null);
+        if (found) |same| try testing.expectEqualStrings(path, same);
     }
 }
 
