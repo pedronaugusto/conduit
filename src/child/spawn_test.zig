@@ -4267,6 +4267,8 @@ test "a raw command line reaches the program as it is written, and stands alone"
     try testing.expectError(error.InvalidArgv, Case.spawned(&.{"cmd.exe"}, "cmd.exe\x00/c"));
     const long: [32_767]u8 = @splat('a');
     try testing.expectError(error.NameTooLong, Case.spawned(&.{"cmd.exe"}, &long));
+    // A program's name is held to the same length, whatever its line is.
+    try testing.expectError(error.NameTooLong, Case.spawned(&.{&long}, "x"));
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

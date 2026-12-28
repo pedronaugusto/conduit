@@ -781,7 +781,8 @@ Windows-only one: a job object holding a tree, a handle's inheritance flag, a
 console option the system may decline. On Windows the
 program search checks the application directory, the current directory, the
 system directories and `PATH`, and tries a name with no extension with those of
-`PATHEXT` a process starts from: `.com`, `.exe`, `.bat` and `.cmd`. conduit
+`PATHEXT` a process starts from: `.com`, `.exe`, `.bat` and `.cmd`. The current
+directory is left out where `NoDefaultCurrentDirectoryInExePath` is set. conduit
 makes it before `CreateProcessW`, with the environment supplied or this
 process's own.
 

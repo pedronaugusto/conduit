@@ -350,6 +350,8 @@ fn findApplication(sys: door.System, arena: Allocator, io: std.Io, options: Spaw
     // A name with no UTF-16 spelling is refused as such, not as a file that
     // could not be found.
     const wide = try std.unicode.wtf8ToWtf16LeAllocZ(arena, program);
+    // No path is longer, as no line is: Windows counts either in 16 bits.
+    if (wide.len > command_line.line_max) return error.NameTooLong;
     if (!isBareProgram(program)) {
         if (!windows_search.isBatchFile(program)) return .{ .application = wide.ptr };
         return batchApplication(sys, arena, options, wide);
@@ -357,6 +359,8 @@ fn findApplication(sys: door.System, arena: Allocator, io: std.Io, options: Spaw
     const variables: Variables = if (options.environ) |map| .of(map) else .{
         .path = try ownVariable(sys, arena, std.unicode.wtf8ToWtf16LeStringLiteral("PATH")),
         .pathext = try ownVariable(sys, arena, std.unicode.wtf8ToWtf16LeStringLiteral("PATHEXT")),
+        // With no room to write it in, the answer is whether it is there.
+        .without_current_dir = sys.call(win32.GetEnvironmentVariableW, .{ std.unicode.wtf8ToWtf16LeStringLiteral(without_current_dir), null, 0 }) != 0,
     };
     const found = found: {
         // A spawn is no cancelation point: the search runs with cancelation
@@ -436,11 +440,22 @@ fn fullPath(sys: door.System, path: [:0]const u16, buffer: *FullPath) error{ Fil
 pub const Variables = struct {
     path: ?[]const u8,
     pathext: ?[]const u8,
+    /// Whether the current directory is left out of the search, for whoever
+    /// does not want a program to be what the directory they are in holds.
+    without_current_dir: bool,
 
     pub fn of(environment: *const std.process.Environ.Map) Variables {
-        return .{ .path = environment.get("PATH"), .pathext = environment.get("PATHEXT") };
+        return .{
+            .path = environment.get("PATH"),
+            .pathext = environment.get("PATHEXT"),
+            .without_current_dir = environment.contains(without_current_dir),
+        };
     }
 };
+
+/// The variable that has Windows leave the current directory out of a search
+/// for a program, by being there, whatever its value.
+const without_current_dir = "NoDefaultCurrentDirectoryInExePath";
 
 /// A variable of this process's environment, copied, or `null` when it has
 /// none by that name or an empty one.
@@ -462,8 +477,8 @@ fn ownVariable(sys: door.System, arena: Allocator, name: [:0]const u16) Allocato
 }
 
 /// Where a bare program name resolves for a child whose environment has
-/// `variables`: the directory of this executable, the current directory, the
-/// system directories, then its `PATH`, a name with no extension tried with
+/// `variables`: the directory of this executable, the current directory unless
+/// they leave it out, the system directories, then its `PATH`, a name with no extension tried with
 /// those of its `PATHEXT`. `findProgram` asks the same question. A system out
 /// of memory or handles says nothing about where the program is, so that ends
 /// the search with `error.SystemResources` rather than passing a place over.
@@ -482,7 +497,7 @@ pub fn findBare(
         error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.SystemResources,
         else => null,
     };
-    const current_dir: ?[]const u8 = if (std.process.currentPath(io, &path_buffer)) |len|
+    const current_dir: ?[]const u8 = if (variables.without_current_dir) null else if (std.process.currentPath(io, &path_buffer)) |len|
         try arena.dupe(u8, path_buffer[0..len])
     else |err| switch (err) {
         error.Canceled => return error.Canceled,
@@ -501,18 +516,33 @@ pub fn findBare(
         .path = variables.path,
         .extensions = variables.pathext,
     }, program);
-    // Asked through `io`, as `findProgram` asks of a path: a file the
-    // system cannot stat, a name it refuses, is passed over.
-    for (list) |candidate| {
-        const stat = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.SystemResources,
-            else => continue,
-        };
-        if (stat.kind == .directory) continue;
-        return candidate;
-    }
+    for (list) |candidate| if (try isFile(io, candidate)) return candidate;
     return null;
+}
+
+/// Whether there is a file at `path` a process could be started from, asked
+/// through `io`. One the system cannot stat, or a name it refuses, is none.
+///
+/// The path is looked at before what it leads to: an app execution alias, as
+/// the Store's `python.exe` is, is a link that `CreateProcessW` follows and an
+/// open does not, and its kind is `unknown`.
+pub fn isFile(io: std.Io, path: []const u8) (std.Io.Cancelable || error{SystemResources})!bool {
+    // Longer than any path is, and than the standard library has room for.
+    if (path.len > windows_search.path_max) return false;
+    return switch (try kindOf(io, path, false) orelse return false) {
+        .directory => false,
+        .sym_link => if (try kindOf(io, path, true)) |kind| kind != .directory else false,
+        else => true,
+    };
+}
+
+fn kindOf(io: std.Io, path: []const u8, follow: bool) (std.Io.Cancelable || error{SystemResources})!?std.Io.File.Kind {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = follow }) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => error.SystemResources,
+        else => null,
+    };
+    return stat.kind;
 }
 
 /// Whether `program` names a program to search for: see `windows_search`.

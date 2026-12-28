@@ -26,6 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - On Windows a bare name with no extension is looked for with those of `PATHEXT` that a process starts from, `.com`, `.exe`, `.bat` and `.cmd`, in its order, by `Child.spawn`, `conduit.run` and `conduit.findProgram`: `npm` is `npm.cmd`. It was looked for with `.exe` alone. `findProgram` gives the path of a batch file, where it gave null. A spawn with no environment of its own is searched for by conduit too, in the same places as Windows did.
+- On Windows `Child.spawn`, `conduit.run` and `conduit.findProgram` leave the current directory out of the search where `NoDefaultCurrentDirectoryInExePath` is set in the child's environment, and find an app execution alias, as the Store's `python.exe` is. A program's path longer than Windows takes is `error.NameTooLong` from a spawn, and `null` from `findProgram`.
 
 ## [0.13.2] - 2026-12-28
 

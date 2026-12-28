@@ -30,8 +30,9 @@ pub const FindProgramError = Allocator.Error || std.Io.Cancelable || error{Syste
 /// **Windows**: the directory of this executable, the current directory, the
 /// system directories, then `PATH`. In each, a name with no extension is tried
 /// with those of `PATHEXT` that a process starts from, `.com`, `.exe`, `.bat`
-/// and `.cmd`, in its order. A name with a separator or a drive is itself if it
-/// is a file.
+/// and `.cmd`, in its order. With `NoDefaultCurrentDirectoryInExePath` in
+/// `environ` the current directory is left out, unless `PATH` names it. A name
+/// with a separator or a drive is itself if it is a file.
 ///
 /// The path is allocated with `gpa` and is the caller's. A candidate that
 /// cannot be looked at (missing, not a directory on the way, denied, a link
@@ -82,12 +83,7 @@ pub fn findProgram(
 /// A program that already names a Windows path still has to be a file.
 /// This check uses the Io filesystem, so it is exercised on every host.
 fn directWindowsProgram(gpa: Allocator, io: std.Io, name: []const u8) FindProgramError!?[]u8 {
-    const stat = std.Io.Dir.cwd().statFile(io, name, .{}) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.SystemResources,
-        else => return null,
-    };
-    if (stat.kind == .directory) return null;
+    if (!try child_windows.isFile(io, name)) return null;
     const program = try gpa.dupe(u8, name);
     return program;
 }
@@ -252,6 +248,20 @@ test "a Windows program path is a file, a batch file among them, and no director
         try testing.expectEqual(expected, found != null);
         if (found) |same| try testing.expectEqualStrings(path, same);
     }
+    // Past any path there is: more than the 32,767 units Windows counts to.
+    const past: [40_000]u8 = @splat('n');
+    try testing.expectEqual(null, try directWindowsProgram(testing.allocator, io, "C:\\" ++ &past));
+}
+
+test "a Windows search leaves the current directory out where the environment says so" {
+    const testing = std.testing;
+    var environ: std.process.Environ.Map = .init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "C:\\bin");
+    try testing.expect(!child_windows.Variables.of(&environ).without_current_dir);
+    // By being there: its value says nothing.
+    try environ.put("NoDefaultCurrentDirectoryInExePath", "");
+    try testing.expect(child_windows.Variables.of(&environ).without_current_dir);
 }
 
 test "a system out of resources ends the search, on every system, and is not a program that is not there" {

@@ -60,7 +60,7 @@ fn endsWithIgnoringCase(haystack: []const u8, suffix: []const u8) bool {
 pub const Places = struct {
     /// The directory of this executable, when it could be found.
     executable_dir: ?[]const u8,
-    /// The current directory, when it could be found.
+    /// The current directory, when it could be found and is searched.
     current_dir: ?[]const u8,
     /// The system directory, `GetSystemDirectoryW`'s answer.
     system_dir: []const u8,
@@ -77,7 +77,7 @@ const runnable_extensions = [_][]const u8{ ".com", ".exe", ".bat", ".cmd" };
 /// The longest path looked at, in bytes of WTF-8, which are never fewer than
 /// its UTF-16 units. A path has at most 32,767 of those, what the system and
 /// the standard library put before a relative one included.
-const path_max = 32_000;
+pub const path_max = 32_000;
 
 /// The file names a bare `program` is tried by in each directory, in order.
 ///
