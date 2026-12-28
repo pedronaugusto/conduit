@@ -186,12 +186,17 @@ const Cases = struct {
         const term = try r.wait(io);
         if (!is_windows) try testing.expectEqualStrings("KILL", Child.signalName(term).?);
         try testing.expectEqual(term, try child.wait(io));
+        // A simulation counts no processor time and no memory.
+        try testing.expectEqual(@as(?Child.Usage, null), child.usage());
     }
 
     fn unsupported(io: Io) !void {
         const limits = [_]Child.ResourceLimit{.{ .resource = if (is_windows) undefined else .NOFILE, .limit = if (is_windows) undefined else .{ .cur = 64, .max = 64 } }};
         if (!is_windows) try testing.expectError(error.Unsupported, Child.spawn(testing.allocator, io, .{ .argv = &.{"forever"}, .resource_limits = &limits }));
         try testing.expectError(error.FileNotFound, Child.spawn(testing.allocator, io, .{ .argv = &.{"no-such-program"} }));
+        // The program `std.process` starts is `argv[0]`, whatever else is said.
+        try testing.expectError(error.Unsupported, Child.spawn(testing.allocator, io, .{ .argv = &.{"told"}, .program = "forever" }));
+        try testing.expectError(error.Unsupported, Child.spawn(testing.allocator, io, .{ .argv = &.{"forever"}, .raw_command_line = "forever" }));
         // A real pair cannot carry a simulated child.
         var pty = try Pty.open(testing.allocator, testing.io, .{});
         defer pty.close(testing.io);

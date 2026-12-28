@@ -352,7 +352,10 @@ before; Windows asks the handle it still holds. The numbers are the system's
 own, and cover what it counts: on POSIX the child and every descendant that was
 waited for, on Windows the child alone. Processor time is a sum. The peak is not:
 it is the most one process of those held at once. Linux and the BSDs count it in
-KiB and Darwin in bytes; conduit gives bytes. A contained child is reaped by its
+KiB and Darwin in bytes; conduit gives bytes. On Linux a process keeps the peak
+it had before its exec, which is what the parent held as it started it, so a
+child of a large program never reads as smaller than that program; the doc says
+so, since no call takes it away. A contained child is reaped by its
 supervisor, which sends the root's numbers with its status, so the supervisor's
 own are not in them.
 

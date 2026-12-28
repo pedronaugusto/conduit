@@ -17,6 +17,7 @@ const Supervisor = @import("../supervisor.zig").Supervisor;
 /// Whether a contained child runs under a private supervisor here.
 pub const supervised = @import("../supervisor.zig").supported;
 const Tracker = @import("../lineage.zig").Tracker;
+const Usage = @import("usage.zig").Usage;
 const ProcessGroupId = Child.ProcessGroupId;
 const Term = Child.Term;
 
@@ -104,6 +105,9 @@ lineage: if (is_windows) void else ?*Tracker = if (is_windows) {} else null,
 /// be the one that writes it, and a plain read of the field from another task
 /// is then a race on a value that is not a single word.
 term: ?Term,
+/// What the child used, written before `term` by the call that reaps it and
+/// read as `term` is. `null` where the system did not say.
+usage: ?Usage = null,
 /// Whether `term` has been written and may be read.
 ///
 /// Stored with release ordering after `term`, and loaded with acquire

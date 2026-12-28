@@ -60,7 +60,8 @@ pub const Supervisor = struct {
         }
     }
 
-    pub fn result(self: Supervisor) Child.TryWaitError!u32 {
+    /// How the root ended and what it used, once the scope is empty.
+    pub fn result(self: Supervisor) Child.TryWaitError!Result {
         const sys = self.sys;
         var result_record: Result = undefined;
         const bytes = std.mem.asBytes(&result_record);
@@ -72,7 +73,7 @@ pub const Supervisor = struct {
             filled += @intCast(n);
         }
         if (result_record.failed != 0) return error.Unexpected;
-        return result_record.status;
+        return result_record;
     }
 
     pub fn close(self: Supervisor) void {
@@ -82,7 +83,25 @@ pub const Supervisor = struct {
 };
 
 /// What the supervisor writes on its channel once its scope is empty.
-pub const Result = extern struct { status: u32, failed: u32 };
+pub const Result = extern struct {
+    status: u32,
+    failed: u32,
+    /// What the root used, as this process's `wait4` said it.
+    used: libc.Rusage,
+};
+
+/// Reaps the root, which nothing else waits for, and is what the supervisor
+/// answers with. `failed` says the scope was not held to its end.
+fn reapRoot(sys: door.System, root: posix.pid_t, failed: bool) Result {
+    var status: c_int = 0;
+    // No byte of this process's memory is sent that was not written.
+    var used = std.mem.zeroes(libc.Rusage);
+    while (sys.call(libc.wait4, .{ root, &status, 0, &used }) < 0) {
+        if (door.cErrno(@as(c_int, -1)) == .INTR) continue;
+        return .{ .status = @bitCast(status), .failed = 1, .used = used };
+    }
+    return .{ .status = @bitCast(status), .failed = @intFromBool(failed), .used = used };
+}
 
 pub fn channel(sys: door.System) Child.SpawnError![2]posix.fd_t {
     var ends: [2]posix.fd_t = undefined;
@@ -229,13 +248,7 @@ pub fn run(sys: door.System, root: posix.pid_t, commands: posix.fd_t, detached: 
             if (empty_looks == 2) break;
         } else empty_looks = 0;
     }
-    var status: c_int = 0;
-    while (sys.call(c.waitpid, .{ root, &status, 0 }) < 0) {
-        if (door.cErrno(@as(c_int, -1)) == .INTR) continue;
-        failed = true;
-        break;
-    }
-    const answer: Result = .{ .status = @bitCast(status), .failed = @intFromBool(failed) };
+    const answer = reapRoot(sys, root, failed);
     _ = sys.call(linux.sendto, .{ commands, std.mem.asBytes(&answer).ptr, @sizeOf(Result), linux.MSG.NOSIGNAL, null, 0 });
     sys.call(c._exit, .{0});
 }
@@ -360,13 +373,7 @@ pub fn runFreeBsd(sys: door.System, root: posix.pid_t, commands: posix.fd_t, det
             if (empty_looks == 2) break;
         } else empty_looks = 0;
     }
-    var status: c_int = 0;
-    while (sys.call(c.waitpid, .{ root, &status, 0 }) < 0) {
-        if (door.cErrno(@as(c_int, -1)) == .INTR) continue;
-        failed = true;
-        break;
-    }
-    const answer: Result = .{ .status = @bitCast(status), .failed = @intFromBool(failed) };
+    const answer = reapRoot(sys, root, failed);
     _ = sys.call(c.send, .{ commands, std.mem.asBytes(&answer).ptr, @sizeOf(Result), c.MSG.NOSIGNAL });
     sys.call(c._exit, .{0});
 }

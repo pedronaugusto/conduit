@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const contract = @import("contract.zig");
+const Usage = @import("usage.zig").Usage;
 const Allocator = std.mem.Allocator;
 
 /// Everything the child wrote, and how it ended.
@@ -15,6 +16,7 @@ pub const Parts = struct {
     stderr_held: bool,
     term: contract.Term,
     timed_out: bool,
+    usage: ?Usage = null,
 };
 
 /// Owns collected bytes; move before sharing and never copy an owner.
@@ -79,6 +81,12 @@ pub const Output = struct {
     /// How the child ended.
     pub fn term(collected: *const Output) contract.Term {
         return collected.parts.term;
+    }
+
+    /// The processor time the child used and the most memory it held, as
+    /// `Child.usage`.
+    pub fn usage(collected: *const Output) ?Usage {
+        return collected.parts.usage;
     }
 
     /// Whether the child was ended after its execution budget elapsed.

@@ -33,6 +33,25 @@ pub const WaitId = switch (builtin.target.os.tag) {
 /// Waits for a state change of a child, filling `info`.
 pub extern "c" fn waitid(idtype: c_uint, id: WaitId, info: *std.c.siginfo_t, options: c_int) c_int;
 
+/// What `wait4` says a process used. Linux's counts in `long`s whatever the
+/// width of its other times, which `std.c.rusage` has as 64 bits on a 32-bit
+/// Linux too; the systems beside it have std's.
+pub const Rusage = if (builtin.target.os.tag == .linux) extern struct {
+    utime: Span,
+    stime: Span,
+    maxrss: c_long,
+    others: [13]c_long,
+    reserved: [16]c_long,
+
+    pub const Span = extern struct { sec: c_long, usec: c_long };
+} else std.c.rusage;
+
+/// Reaps a child as `waitpid` does, and says what it used.
+pub const wait4 = if (builtin.target.os.tag == .linux) linux_wait4.wait4 else std.c.wait4;
+const linux_wait4 = struct {
+    extern "c" fn wait4(pid: posix.pid_t, status: ?*c_int, options: c_int, used: ?*Rusage) posix.pid_t;
+};
+
 // Descriptors.
 
 /// Closes every descriptor in `[lowfd, highfd]` (Linux 5.9, FreeBSD 12.2).

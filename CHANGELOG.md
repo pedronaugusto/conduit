@@ -15,6 +15,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows `Child.spawn` and `conduit.run` run a `.bat` or `.cmd` file, by the system's `cmd.exe` and with each argument written for its rules, so that none can become a command (CVE-2024-24576).
 - `RunOptions.merge_stderr`: standard error on standard output's pipe, so `conduit.run` returns all a program wrote in the order it wrote it.
 - `Child.SpawnOptions.no_window` and `RunOptions.no_window`: on Windows no console window opens for a console program that a program without a console starts.
+- `Child.usage` and `Child.Output.usage`, with `Child.Usage`: the processor time a child used and the most memory it held, known when it is reaped.
 - `Child.SpawnOptions.program`: what is searched for and run, where the program is told another name in `argv[0]`.
 - `Child.SpawnOptions.raw_command_line`: on Windows the command line as the caller writes it, for a program that splits its line by rules of its own.
 

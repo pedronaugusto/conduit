@@ -5,7 +5,8 @@
 //! input on its standard error once the input has ended, one that never
 //! stops writing, one that writes its number to a file and stays, with
 //! another below it that does the same, one that says whether its console
-//! has a window, or one that says the name it was started by.
+//! has a window, one that says the name it was started by, or one that keeps
+//! a processor busy for a while.
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = std.os.windows;
@@ -25,6 +26,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "flood")) return flood(init.io);
     if (std.mem.eql(u8, args[1], "stay")) return stay(init, args);
     if (std.mem.eql(u8, args[1], "window")) return window(init.io);
+    if (std.mem.eql(u8, args[1], "busy")) return busy(init.io, try std.fmt.parseInt(i64, args[2], 10));
     if (std.mem.eql(u8, args[1], "name")) return std.Io.File.stdout().writeStreamingAll(init.io, args[0]);
     const input = std.Io.File.stdin();
     const output = std.Io.File.stdout();
@@ -77,6 +79,12 @@ fn window(io: std.Io) !void {
         break :shown IsWindowVisible(handle) != .FALSE;
     } else false;
     try std.Io.File.stdout().writeStreamingAll(io, if (shown) "window" else "none");
+}
+
+/// Runs until this process has used `milliseconds` of a processor's time.
+fn busy(io: std.Io, milliseconds: i64) !void {
+    const until = std.Io.Duration.fromMilliseconds(milliseconds).nanoseconds;
+    while (std.Io.Timestamp.now(io, .cpu_process).nanoseconds < until) {}
 }
 
 /// Writes for as long as anything reads, filling the pipe each time.

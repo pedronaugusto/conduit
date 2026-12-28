@@ -37,6 +37,8 @@ const door = @import("door");
 const aegis = @import("aegis");
 const spin = @import("spin.zig");
 const memory_impl = @import("memory.zig");
+const usage_impl = @import("child/usage.zig");
+const libc = @import("libc");
 const posix = std.posix;
 const c = std.c;
 const windows = std.os.windows;
@@ -506,6 +508,18 @@ pub const Child = struct {
         return null;
     }
 
+    /// The processor time a child used and the most memory it held: what the
+    /// numbers cover on each system is said on it.
+    pub const Usage = usage_impl.Usage;
+
+    /// What the child used, once a wait, a `Reaper` or `output` has reaped it.
+    /// Null before that, for a simulated child, and where the system did not
+    /// say. It asks the system nothing: the numbers came with the reap.
+    pub fn usage(child: *const Child) ?Usage {
+        if (child.settled() == null) return null;
+        return child.state.usage;
+    }
+
     pub const WaitError = contract.WaitError;
 
     /// Blocks until the child ends, and returns how.
@@ -864,15 +878,24 @@ pub const Child = struct {
             }
         }
         var status: c_int = undefined;
+        var used: libc.Rusage = undefined;
         while (true) {
-            const rc = sys.?.call(c.waitpid, .{ child.state.spawned.pid(), &status, c.W.NOHANG });
+            const rc = sys.?.call(libc.wait4, .{ child.state.spawned.pid(), &status, c.W.NOHANG, &used });
             if (rc == 0) return null;
             if (rc > 0) {
-                const root_status = if (State.supervised) if (child.state.supervisor) |owner| owner.result() catch |err| {
-                    child.state.identity_retired = true;
-                    return err;
-                } else @as(u32, @bitCast(status)) else @as(u32, @bitCast(status));
+                var root_status: u32 = @bitCast(status);
+                // What was reaped here is the supervisor: the child is what
+                // it reaped, and answers for.
+                if (State.supervised) if (child.state.supervisor) |owner| {
+                    const root = owner.result() catch |err| {
+                        child.state.identity_retired = true;
+                        return err;
+                    };
+                    root_status = root.status;
+                    used = root.used;
+                };
                 child.state.scope_complete = true;
+                child.state.usage = usage_impl.ofRusage(&used);
                 const term = statusToTerm(root_status);
                 if (child.state.lineage) |tracker| if (tracker.failedTracking()) {
                     child.state.identity_retired = true;
@@ -1582,7 +1605,7 @@ pub const Child = struct {
             error.WriteFailed => return error.OutOfMemory,
             else => |e| return e,
         };
-        return collecting.output(gpa, ended);
+        return collecting.output(gpa, ended, child.usage());
     }
 
     /// The writers `output` and `exchange` collect into, growing on `gpa`
@@ -1603,7 +1626,7 @@ pub const Child = struct {
 
         /// What was collected, as the `Output` of a run that ended so, freed
         /// with `gpa`: the writers hold none of it after.
-        fn output(collecting: *Collecting, gpa: Allocator, ended: Ended) Allocator.Error!Output {
+        fn output(collecting: *Collecting, gpa: Allocator, ended: Ended, used: ?Usage) Allocator.Error!Output {
             const stdout_bytes = try collecting.out.toOwnedSlice();
             errdefer gpa.free(stdout_bytes);
             const stderr_bytes = try collecting.err.toOwnedSlice();
@@ -1616,6 +1639,7 @@ pub const Child = struct {
                 .stderr_held = ended.stderr_held,
                 .term = ended.term,
                 .timed_out = ended.timed_out,
+                .usage = used,
             });
         }
 
@@ -1700,7 +1724,7 @@ pub const Child = struct {
             error.WriteFailed => return error.OutOfMemory,
             else => |e| return e,
         };
-        return collecting.output(gpa, ended);
+        return collecting.output(gpa, ended, child.usage());
     }
 
     /// Runs the child to the end with `input` on its standard input, which
@@ -2516,8 +2540,23 @@ pub const Child = struct {
         if (completed == null) return null;
         if (child.state.descendants == .contain or child.state.end_descendants)
             child.state.scope_complete = true;
+        child.state.usage = child.usageWindows();
         child.publish(term);
         return term;
+    }
+
+    /// What the ended child used: its handle is open, so the system still
+    /// has its counts.
+    fn usageWindows(child: *Child) ?Usage {
+        const sys = child.state.sys.?;
+        var created: windows.FILETIME = undefined;
+        var ended: windows.FILETIME = undefined;
+        var kernel: windows.FILETIME = undefined;
+        var user: windows.FILETIME = undefined;
+        if (sys.call(win32.GetProcessTimes, .{ child.state.spawned, &created, &ended, &kernel, &user }) == .FALSE) return null;
+        // glint-ignore: Z026 -- a peak the system does not say is null, and the times stand without it
+        const held: ?memory_impl.Memory = memory_impl.of(sys, child.state.spawned) catch null;
+        return usage_impl.ofProcessTimes(kernel, user, if (held) |memory_held| memory_held.peak else null);
     }
 
     /// Whether the job holds no process now, by its own accounting.
@@ -3143,7 +3182,7 @@ pub fn exchangeWhole(
         error.WriteFailed => return error.OutOfMemory,
         else => |e| return e,
     };
-    return collecting.output(gpa, ended);
+    return collecting.output(gpa, ended, child.usage());
 }
 
 pub const test_access = if (builtin.is_test) struct {
