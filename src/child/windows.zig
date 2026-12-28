@@ -44,8 +44,11 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     const program = try findApplication(sys, arena, io, options);
     const line = if (program.script) |script|
         try command_line.serialiseBatch(arena, script, options.argv[1..])
+    else if (options.raw_command_line) |raw|
+        try std.unicode.wtf8ToWtf16LeAllocZ(arena, raw)
     else
         try command_line.serialise(arena, options.argv);
+    if (line.len > command_line.line_max) return error.NameTooLong;
 
     const cwd = try workingDirectory(sys, arena, options.cwd);
 
@@ -380,6 +383,7 @@ const batch_path_max = 259;
 fn batchApplication(sys: door.System, arena: Allocator, options: SpawnOptions, path: [:0]const u16) SpawnError!Application {
     // A script's `%0` is the path on the line, which is what finds it too.
     if (options.program) |program| if (!std.mem.eql(u8, program, options.argv[0])) return error.Unsupported;
+    if (options.raw_command_line != null) return error.Unsupported;
     // `cmd.exe` starts elsewhere when its directory is on a share or is named
     // past the ordinary paths, and says so only on its output.
     if (options.cwd) |dir| if (dir.len >= 2 and isSeparator(dir[0]) and isSeparator(dir[1])) return error.BadWorkingDirectory;

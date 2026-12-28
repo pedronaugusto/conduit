@@ -288,6 +288,11 @@ pub const Child = struct {
         // arguments after it.
         for (options.argv) |argument| if (std.mem.findScalar(u8, argument, 0) != null) return error.InvalidArgv;
         if (options.program) |program| if (std.mem.findScalar(u8, program, 0) != null) return error.InvalidArgv;
+        // Arguments beside a whole line would be dropped without a word.
+        if (options.raw_command_line) |line| {
+            if (!is_windows) return error.Unsupported;
+            if (options.argv.len != 1 or std.mem.findScalar(u8, line, 0) != null) return error.InvalidArgv;
+        }
         // So are these two: the child would run in another directory, or be
         // told less of a value than was given, with the rest of it a variable
         // of its own on Windows.

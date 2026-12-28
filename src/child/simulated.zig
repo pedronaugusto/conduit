@@ -7,8 +7,9 @@
 //!
 //! What a simulation cannot be is refused, never pretended: credentials,
 //! resource limits, a job object's limits, a parent-death signal, extra
-//! descriptors, a program apart from `argv[0]` and standard error on standard
-//! output's pipe are `error.Unsupported`. A simulated child's group is the
+//! descriptors, a program apart from `argv[0]`, a raw command line and
+//! standard error on standard output's pipe are `error.Unsupported`. A
+//! simulated child's group is the
 //! child alone: a signal reaches it and not what it started.
 const builtin = @import("builtin");
 const std = @import("std");
@@ -25,7 +26,9 @@ const StdIo = std.process.SpawnOptions.StdIo;
 pub fn spawn(io: std.Io, options: contract.SpawnOptions, state: *State) contract.SpawnError!*State {
     if (options.credentials.any() or options.resource_limits.len != 0 or options.job_limits.any() or
         options.parent_death_signal != null or options.extra_fds.len != 0) return error.Unsupported;
-    // `std.process` starts `argv[0]` and nothing apart from it.
+    // `std.process` starts `argv[0]` and nothing apart from it, and gives it
+    // the list and no line.
+    if (options.raw_command_line != null) return error.Unsupported;
     if (options.program) |program| if (!std.mem.eql(u8, program, options.argv[0])) return error.Unsupported;
     // Every stream is set below; standard error may read standard output's first.
     var streams: [3]StdIo = @splat(.inherit);

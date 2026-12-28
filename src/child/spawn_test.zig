@@ -4069,6 +4069,41 @@ test "a batch file is run with the arguments it was given, whatever cmd.exe make
     }));
 }
 
+test "a raw command line reaches the program as it is written, and stands alone" {
+    const Case = struct {
+        fn spawned(argv: []const []const u8, line: []const u8) Child.SpawnError!Child {
+            return Child.spawn(gpa, io, .{
+                .argv = argv,
+                .raw_command_line = line,
+                .stdio = .{ .pipes = .{ .stdin = false } },
+            });
+        }
+    };
+    if (!is_windows) return testing.expectError(error.Unsupported, Case.spawned(&.{"/bin/sh"}, "sh -c true"));
+
+    // A line `cmd.exe` reads by its own rules: both quotes inside the outer
+    // pair are its own, and `echo` prints them.
+    var child = try Case.spawned(&.{"cmd.exe"}, "cmd.exe /d /s /c \"echo \"a  b\" ^& c\"");
+    defer child.deinit(io);
+    var output = try child.output(gpa, io, .{ .timeout = within_budget });
+    defer output.deinit();
+    try testing.expectEqualStrings("\"a  b\" & c\r\n", output.stdout());
+
+    try testing.expectError(error.InvalidArgv, Case.spawned(&.{ "cmd.exe", "/c" }, "cmd.exe"));
+    try testing.expectError(error.InvalidArgv, Case.spawned(&.{"cmd.exe"}, "cmd.exe\x00/c"));
+    const long: [32_767]u8 = @splat('a');
+    try testing.expectError(error.NameTooLong, Case.spawned(&.{"cmd.exe"}, &long));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "conduit-raw.cmd", .data = saying_script });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    const script_path = try gpa.print("{s}\\conduit-raw.cmd", .{dir});
+    defer gpa.free(script_path);
+    try testing.expectError(error.Unsupported, Case.spawned(&.{script_path}, "conduit-raw.cmd a"));
+}
+
 test "a batch file that is not there is an error, not a cmd.exe that says so" {
     if (!is_windows) return error.SkipZigTest;
     for ([_][]const u8{ "C:\\conduit-no-such-script.bat", "C:\\conduit-no-such-script.bat ", "conduit-no-such-script.cmd." }) |script_path| {

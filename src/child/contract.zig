@@ -180,6 +180,20 @@ pub const SpawnOptions = struct {
     /// A batch file on Windows is named by its path and nothing else, so one
     /// with another `argv[0]` is `error.Unsupported`.
     program: ?[]const u8 = null,
+    /// Windows only, and `error.Unsupported` elsewhere: the whole command line,
+    /// the program's name at its head included, given to the program as it is
+    /// written here. For one that splits its line by rules of its own, as
+    /// `cmd.exe` and `msiexec` do. `argv` then holds the program alone: with
+    /// arguments beside it the spawn is `error.InvalidArgv`.
+    ///
+    /// **Its quoting is the caller's own.** Nothing is quoted, escaped or
+    /// checked but for a NUL and its length, 32,766 UTF-16 units. Text from
+    /// outside put into a line for `cmd.exe` can be a command of its own.
+    ///
+    /// A batch file cannot be the program of one, since the line is read by
+    /// `cmd.exe`: `error.Unsupported`. Make `cmd.exe` the program and name the
+    /// script in the line.
+    raw_command_line: ?[]const u8 = null,
     /// The child's working directory. `null` inherits the parent's.
     cwd: ?[]const u8 = null,
     /// The child's environment. `null` inherits the parent's. `environ` in the
@@ -554,7 +568,8 @@ pub const SpawnError = error{
     /// `argv` was empty, or one of its elements or `program` holds a NUL, which
     /// would end it early — or, on Windows, its first element contains a double quote,
     /// which cannot be serialised into a command line without letting
-    /// characters leak into the arguments after it.
+    /// characters leak into the arguments after it, or `raw_command_line` holds
+    /// a NUL or stands beside arguments in `argv`.
     InvalidArgv,
     /// Windows only: a name in `argv` or in the environment is not valid
     /// WTF-8, so it has no UTF-16 spelling to pass on.
@@ -620,12 +635,13 @@ pub const SpawnError = error{
     BadWorkingDirectory,
     /// The combination asked for has no meaning on this system: `.stdout`
     /// for standard input or output, `stderr_to` together with `.pty` on
-    /// Windows, a batch file told another name than its own there, a `channel`
-    /// whose variable no environment can hold, an `environ` with a NUL in a
-    /// value, which none can hold either, a `path_search` other than
-    /// `.child_environ` there, `credentials` or `resource_limits` anywhere on
-    /// Windows, `job_limits` anywhere else, or `parent_death_signal` anywhere
-    /// but Linux. The option that cannot be honoured says so.
+    /// Windows, a batch file told another name than its own or given a
+    /// `raw_command_line` there, a `channel` whose variable no environment can
+    /// hold, an `environ` with a NUL in a value, which none can hold either, a
+    /// `path_search` other than `.child_environ` there, `credentials` or
+    /// `resource_limits` anywhere on Windows, `job_limits` or
+    /// `raw_command_line` anywhere else, or `parent_death_signal` anywhere but
+    /// Linux. The option that cannot be honoured says so.
     Unsupported,
     /// Windows: `job_limits.cpu_rate` was outside its inclusive 1–10,000
     /// range. No child was started.

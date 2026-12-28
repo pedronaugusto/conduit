@@ -182,7 +182,7 @@ it ended: 1 when `killWait` had to terminate it, and otherwise whatever the
 child itself exited with, including the system's control-exit status.
 
 `SpawnOptions`: `argv`, `cwd`, `environ` (a `*const std.process.Environ.Map`),
-`program`, `stdio`, `detach`, `stderr_to`, `path_search`, `credentials`,
+`program`, `raw_command_line`, `stdio`, `detach`, `stderr_to`, `path_search`, `credentials`,
 `resource_limits`, `extra_fds`, `channel`, `job_limits`, `parent_death_signal`, `synchronous_reads`, `descendants`,
 `no_window`.
 
@@ -340,6 +340,11 @@ argument it reads is the script's own.
 `program` is what runs where that is not `argv[0]`, which is then only the name
 the program is told: `.program = "/bin/sh"` with `.argv = &.{"-sh"}` is a login
 shell. It is searched for as `argv[0]` is.
+
+`raw_command_line` is the whole line for a Windows program that splits it by
+rules of its own, `cmd.exe` or `msiexec`: it is given as it is written, `argv`
+holds the program alone, and the quoting is the caller's responsibility. Never
+put text from outside into one for `cmd.exe`. It is `error.Unsupported` elsewhere.
 
 `no_window` keeps Windows from opening a console window for a console program
 that a program without a console starts. The child has a console of its own then,

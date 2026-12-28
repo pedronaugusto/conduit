@@ -87,6 +87,9 @@ pub fn serialise(arena: Allocator, argv: []const []const u8) Error![:0]u16 {
     return std.unicode.wtf8ToWtf16LeAllocZ(arena, buffer.items);
 }
 
+/// The most UTF-16 units of any command line, without its NUL.
+pub const line_max = 32_766;
+
 /// The ways a batch file's line can fail, each of them also a
 /// `Child.SpawnError`.
 pub const BatchError = error{
