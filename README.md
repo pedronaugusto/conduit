@@ -395,12 +395,14 @@ child has gone. The child's half is in `conduit.tty`
 too, for a program that runs no child and links no C library on Linux.
 The Windows half runs in the Windows jobs of CI.
 
-`credentials` is `uid`, `gid` and `umask`, and `resource_limits` a list of
+`credentials` is `uid`, `gid`, `groups` and `umask`, and `resource_limits` a list of
 `std.posix.rlimit_resource` and `std.posix.rlimit` pairs. Both are set in the
 fork child, limits first, so a privileged parent can still raise a hard limit
 for a child it is handing on. POSIX only: either on Windows is
-`error.Unsupported`. Supplementary groups stay the parent's, since `setgroups`
-needs the group database a fork child may not read.
+`error.Unsupported`. `credentials.groups` is the whole list of supplementary
+groups, empty for none, and takes privilege to set. Without it they stay the
+parent's, so give it with a `uid`: which groups a user is in is a question to
+the group database, which a fork child may not read and the caller can.
 
 `priority` is one of `.idle`, `.below_normal`, `.normal`, `.above_normal` and
 `.high`: a priority class on Windows, and on POSIX the nice values 19, 10, 0, -7

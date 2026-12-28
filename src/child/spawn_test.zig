@@ -3622,6 +3622,53 @@ test "a uid and gid this process may take are taken, and one it may not is an er
     }
 }
 
+test "a child whose groups this process may not set does not start with the ones it has" {
+    // Even to have none takes privilege.
+    if (is_windows or std.c.getuid() == 0) return error.SkipZigTest;
+    for ([_][]const std.c.gid_t{ &.{}, &.{ 7, 9 } }) |groups| {
+        try testing.expectError(error.CredentialsFailed, Child.spawn(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "exit 0" },
+            .stdio = .ignore,
+            .credentials = .{ .groups = groups },
+        }));
+    }
+}
+
+test "a child with another user's credentials is in the groups named, and none other" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.getuid() != 0) return if (test_options.require_root) error.TestNotRoot else error.SkipZigTest;
+    const nobody = 65534;
+    const own = std.c.getegid();
+    for ([_]struct { credentials: Child.Credentials, groups: []const u32 }{
+        .{ .credentials = .{ .uid = nobody, .gid = nobody, .groups = &.{ 7, 9 } }, .groups = &.{ 7, 9, nobody } },
+        .{ .credentials = .{ .uid = nobody, .gid = nobody, .groups = &.{} }, .groups = &.{nobody} },
+        // Without a primary group named, it stays this process's.
+        .{ .credentials = .{ .uid = nobody, .groups = &.{} }, .groups = &.{own} },
+    }) |case| {
+        var child = try Child.spawn(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "id -g; id -G" },
+            .cwd = "/",
+            .stdio = .{ .pipes = .{ .stdin = false, .stderr = false } },
+            .credentials = case.credentials,
+        });
+        defer child.deinit(io);
+        var output = try child.output(gpa, io, .{ .timeout = within_budget });
+        defer output.deinit();
+        // The primary group on a line of its own, then all of them, in an
+        // order each system has for itself and the primary among them.
+        var lines = std.mem.tokenizeScalar(u8, output.stdout(), '\n');
+        try testing.expectEqual(@as(u32, case.credentials.gid orelse own), try std.fmt.parseInt(u32, lines.next().?, 10));
+        var found: [8]bool = @splat(false);
+        var listed = std.mem.tokenizeScalar(u8, lines.next().?, ' ');
+        while (listed.next()) |text| {
+            const group = try std.fmt.parseInt(u32, text, 10);
+            const at = std.mem.findScalar(u32, case.groups, group) orelse return error.TestGroupKept;
+            found[at] = true;
+        }
+        for (found[0..case.groups.len]) |seen| try testing.expect(seen);
+    }
+}
+
 test "a resource limit set at spawn is the child's own" {
     // POSIX only: Windows has no `setrlimit`, and the test below this one
     // checks that the option is refused there rather than dropped.

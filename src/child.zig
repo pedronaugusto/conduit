@@ -215,12 +215,11 @@ pub const Child = struct {
     /// this process changing its own user before spawning would change it for
     /// everything else this process goes on to do.
     ///
-    /// **Supplementary groups are the parent's.** Nothing here calls `setgroups`:
-    /// deciding which groups a user should have means reading the group database,
-    /// which is not something a fork child may do. So `uid` alone lowers a child's
-    /// user without lowering the groups that user was in here, and a caller who
-    /// needs those dropped too should start the child through a program that does
-    /// it — `su`, or one of their own.
+    /// **Supplementary groups are the parent's unless `groups` names them.** Which
+    /// groups a user is in is a question to the group database, which a fork child
+    /// may not ask, so conduit takes the list and never makes one. `uid` alone lowers
+    /// a child's user and leaves it every group this process is in: with a `uid`,
+    /// give `groups` too, empty for none.
     pub const Credentials = contract.Credentials;
 
     /// How readily the system gives a child a processor when others want it too.

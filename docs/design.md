@@ -342,7 +342,9 @@ given it, not its supervisor.
 
 **Groups are the caller's to name.** `credentials.groups` is the whole list of
 supplementary groups, and empty is none. It is set before the group and the
-user, while there is still the right to. Which groups a user is in is a question
+user, while there is still the right to. Darwin, DragonFly and FreeBSD before 15
+keep the primary group at the head of the same list, and there it is put at the
+head, so that no named group is taken for it and none is lost to it. Which groups a user is in is a question
 to the group database, which the caller asks before the spawn: a fork child may
 not. With `uid` alone the parent's groups stay, and the doc says so there.
 

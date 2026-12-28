@@ -68,7 +68,7 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     // out allocating.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const exec: Exec = try .prepare(arena_state.allocator(), options);
+    const exec: Exec = try .prepare(sys, arena_state.allocator(), options);
 
     // The descriptors the child will have as 0, 1 and 2, and the ones the
     // parent keeps. `plan` opens nothing the caller owns.
@@ -302,8 +302,10 @@ const Exec = struct {
     /// The descriptors the child gets from 3 upward, as numbers the fork
     /// child may rewrite while it moves one out of another's way.
     extras: []posix.fd_t,
+    /// What `setgroups` is given, or `null` to leave the groups.
+    groups: ?[]const posix.gid_t,
 
-    fn prepare(arena: Allocator, options: SpawnOptions) SpawnError!Exec {
+    fn prepare(sys: door.System, arena: Allocator, options: SpawnOptions) SpawnError!Exec {
         const argv = try arena.allocSentinel(?[*:0]const u8, options.argv.len, null);
         for (options.argv, argv[0..options.argv.len]) |arg, *slot| {
             slot.* = (try arena.dupeSentinel(u8, arg, 0)).ptr;
@@ -343,9 +345,28 @@ const Exec = struct {
             .candidates = candidates,
             .cwd = if (options.cwd) |dir| (try arena.dupeSentinel(u8, dir, 0)).ptr else null,
             .extras = extras,
+            .groups = if (options.credentials.groups) |groups| try groupList(sys, arena, options.credentials.gid, groups) else null,
         };
     }
 };
+
+/// The groups as this system's `setgroups` wants them: after the primary
+/// group where that is the head of the list. Without it there the call would
+/// make the first of the list primary, and `setgid` after it write over that
+/// one; Darwin makes an empty list the group zero.
+fn groupList(sys: door.System, arena: Allocator, gid: ?posix.gid_t, groups: []const posix.gid_t) SpawnError![]const posix.gid_t {
+    // Room for one more in what the call counts with.
+    if (groups.len >= std.math.maxInt(c_int)) return error.CredentialsFailed;
+    const primary_first = switch (builtin.target.os.tag) {
+        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos, .freebsd, .dragonfly => true,
+        else => false,
+    };
+    if (!primary_first) return groups;
+    const list = try arena.alloc(posix.gid_t, groups.len + 1);
+    list[0] = gid orelse sys.call(c.getegid, .{});
+    @memcpy(list[1..], groups);
+    return list;
+}
 
 /// The child `posix_spawn` starts, when it can describe this one: `null`
 /// sends the caller on to the fork.
@@ -672,7 +693,7 @@ fn childMain(
     // place, or on Darwin left to the `Replacement` the program starts with.
     if (comptime !posix_spawn.Replacement.used) report = closeAbove(sys, first_free, report);
 
-    limitAndLower(sys, options, report);
+    limitAndLower(sys, options, exec.groups, report);
     armParentDeathSignal(sys, options, report, parent);
 
     if (exec.cwd) |dir| if (sys.call(c.chdir, .{dir}) != 0) bail(sys, report, .chdir);
@@ -714,7 +735,7 @@ fn detachChild(sys: door.System, options: SpawnOptions, report: posix.fd_t) void
 }
 
 /// The resource limits, then the priority, then the credentials.
-fn limitAndLower(sys: door.System, options: SpawnOptions, report: posix.fd_t) void {
+fn limitAndLower(sys: door.System, options: SpawnOptions, groups: ?[]const posix.gid_t, report: posix.fd_t) void {
     // Before the credentials below: a privileged parent can still raise a hard
     // limit for a child it is about to hand to somebody else, and after
     // `setuid` it could not.
@@ -733,8 +754,12 @@ fn limitAndLower(sys: door.System, options: SpawnOptions, report: posix.fd_t) vo
     // an error rather than a child running somewhere it could not have
     // reached. `umask` returns the old mask and cannot fail.
     if (options.credentials.umask) |mask| _ = sys.call(c.umask, .{mask});
-    // The group before the user: once the user has been lowered there may be
-    // no privilege left to change the group with.
+    // The groups before the user: once the user has been lowered there may be
+    // no privilege left to change them with.
+    if (groups) |list| {
+        // safe: `groupList` refused a longer one
+        if (sys.call(libc.setgroups, .{ @intCast(list.len), list.ptr }) != 0) bail(sys, report, .credentials);
+    }
     if (options.credentials.gid) |gid| {
         if (sys.call(c.setgid, .{gid}) != 0) bail(sys, report, .credentials);
     }

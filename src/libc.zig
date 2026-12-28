@@ -33,6 +33,12 @@ pub const WaitId = switch (builtin.target.os.tag) {
 /// Waits for a state change of a child, filling `info`.
 pub extern "c" fn waitid(idtype: c_uint, id: WaitId, info: *std.c.siginfo_t, options: c_int) c_int;
 
+/// The supplementary groups of the calling process, all of them at once. On
+/// Darwin, FreeBSD before 15 and DragonFly the first is its effective group.
+pub extern "c" fn setgroups(count: GroupCount, groups: [*]const posix.gid_t) c_int;
+/// What `setgroups` counts in.
+pub const GroupCount = if (builtin.target.os.tag == .linux) usize else c_int;
+
 /// The nice value of a process, a group or a user, from -20 to 19. `who` is
 /// an `id_t`, 32 bits on every system here but signed on some; the one value
 /// passed is zero, the calling process.

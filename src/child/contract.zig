@@ -500,12 +500,11 @@ pub fn channelEnviron(
 /// this process changing its own user before spawning would change it for
 /// everything else this process goes on to do.
 ///
-/// **Supplementary groups are the parent's.** Nothing here calls `setgroups`:
-/// deciding which groups a user should have means reading the group database,
-/// which is not something a fork child may do. So `uid` alone lowers a child's
-/// user without lowering the groups that user was in here, and a caller who
-/// needs those dropped too should start the child through a program that does
-/// it — `su`, or one of their own.
+/// **Supplementary groups are the parent's unless `groups` names them.** Which
+/// groups a user is in is a question to the group database, which a fork child
+/// may not ask, so conduit takes the list and never makes one. `uid` alone lowers
+/// a child's user and leaves it every group this process is in: with a `uid`,
+/// give `groups` too, empty for none.
 pub const Credentials = struct {
     /// The user the child runs as. `setuid` in the fork child.
     uid: ?posix.uid_t = null,
@@ -513,15 +512,26 @@ pub const Credentials = struct {
     /// after the user has been lowered there may be no privilege left to
     /// change the group with.
     gid: ?posix.gid_t = null,
+    /// The child's supplementary groups, all of them: empty is none, and `null`
+    /// leaves this process's. `setgroups` in the fork child, before the group
+    /// and the user, which takes privilege whatever the list says. Borrowed
+    /// until `spawn` returns.
+    ///
+    /// Where the system keeps the primary group at the head of the same list
+    /// (Darwin, FreeBSD, DragonFly) it is put there, so the primary group is
+    /// `gid`, or this process's, everywhere. A system holds only so many, 16 on
+    /// Darwin with that one among them: more is `error.CredentialsFailed`.
+    groups: ?[]const posix.gid_t = null,
     /// The mode bits taken away from files the child creates. `umask` in the
     /// fork child, which cannot fail.
     umask: ?posix.mode_t = null,
 
-    /// Whether any of the three asks for a change. `spawn` does nothing at all
+    /// Whether any of these asks for a change. `spawn` does nothing at all
     /// when this is false, which is what keeps the default free.
     pub fn any(credentials: Credentials) bool {
         return credentials.uid != null or
             credentials.gid != null or
+            credentials.groups != null or
             credentials.umask != null;
     }
 };
