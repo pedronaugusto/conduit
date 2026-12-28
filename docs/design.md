@@ -257,12 +257,116 @@ empty strings would read as a program that said nothing. `exchange` does not,
 as a hook whose output goes straight to the caller's streams is a run like any
 other.
 
+**Merged errors are one stream, never two put together.** `Stream.stdout` gives
+standard error the handle standard output has, so what the child writes to both
+is in the order it wrote it. A reader of two pipes sees two orders and has no
+way to make one of them. `run` has the same as `merge_stderr`, and what it
+collects is all in `stdout`.
+
+**On Windows a program is found by the names a shell finds it by.** A bare name
+is looked for in the directory of this executable, the current directory, the
+system directories and the child's `PATH`, as `CreateProcessW` looks. In each,
+a name with no extension is tried with the ones `PATHEXT` lists, in its order,
+as far as they are files a process can be started from: `.com`, `.exe`, `.bat`
+and `.cmd`. A script a package manager puts beside its programs (`npm.cmd`) is
+found by the name people type. Extensions that need another program to open them
+are passed over. conduit makes this search for every bare name, with an
+environment of the child's own or without: two searches with two answers would
+find different programs for one name. `findProgram` is the same search. A name
+with a separator is a path and is used as it is written.
+
+**A batch file is run by `cmd.exe`, with arguments that arrive or not at all.**
+`cmd.exe` does not split its line as other programs do. It expands `%name%`,
+ends the line at a newline and takes `&` and `|` for commands wherever it is not
+inside quotes, and it does not know the backslash as an escape, so a line quoted
+for `CommandLineToArgvW` can carry a command of the argument's own
+(CVE-2024-24576). So the line for a script is made by rules of its own: the
+system's `cmd.exe` by its full path, with command extensions on and delayed
+expansion and AutoRun off; every argument with a character outside a short list
+inside quotes; each `%` followed by an expansion that is always empty, which
+keeps it from opening a variable's name. What no spelling carries is refused
+with `error.InvalidBatchArgument` before anything starts: a NUL, a carriage
+return or a newline; a quote, which arrives doubled or opens the line; and a
+backslash at the end of an argument that needs quotes, which a script reads
+doubled if it is escaped and which swallows the closing quote of the program it
+is passed on to if it is not. Rust's std passes the last two on, right for a
+script that hands `%*` to a program and changed for one that reads `%~1`;
+conduit cannot know which script it has. A caller who does writes the line.
+
+**A raw command line is the caller's own.** `raw_command_line` is given to
+`CreateProcessW` as it is, for a program that splits its line by rules of its
+own, `cmd.exe` and `msiexec` among them. `argv` then holds the program alone, so
+no argument is quietly dropped. A batch file is not started with one: the
+program that reads such a line is `cmd.exe`, and the caller names it. POSIX has
+no such line and refuses the option.
+
+**The program and the name it is given are two things.** `program` is what is
+searched for and run, and `argv[0]` then only what the program is told it is
+called: a login shell's `-sh`, a multi-call binary's applet. Without it
+`argv[0]` is both, as before. A batch file learns its name from its path, so one
+asked to go by another name is refused.
+
+**No window is a choice of the caller.** A console program started by a program
+that has no console gets one of its own, with a window, on Windows.
+`no_window` starts it with a console that has none. It is not the default: such
+a child does not share this process's console, so it cannot write to it, and
+the Ctrl-Break of `.terminate` does not reach it. `kill(.kill)`, which ends the
+job, does. A child on a pseudoconsole has no window to begin with, and no other
+system has the question.
+
+**What ends a child's tree is not weakened by where the child is put.** The
+reach of `kill` rests on the cgroup, the supervisor, the job object and the walk
+of descendants, and on the group a child leads.
+
+- A session of its own (`process_group = .session`) makes the child the leader
+  of a new group too, whose number is its own, so it is all `detach` is and also
+  has no controlling terminal. It holds under `.contain`.
+- A joined group (`process_group = .{ .join = id }`) is not the child's: a
+  signal to it would reach processes conduit did not start. So conduit never
+  signals it, and the child is reached as one that shares its parent's group is:
+  its cgroup, itself and the walk. It is refused with `detach` and with
+  `.contain`, which both ask for a private group.
+- Priority, user and groups change neither the job, the cgroup nor the group. A
+  child that runs as another user can be out of this process's right to signal,
+  as it always could; the cgroup still ends it.
+- On Windows the job holds the child whatever is asked for here, and there are
+  no sessions or groups to join: both are refused.
+
+**Priority is five steps, not a number.** Windows has classes and POSIX has a
+nice value that lowers on one system what it raises in words on another. The
+five are the classes, and the nice values 19, 10, 0, -7 and -14. Real time is
+left out: such a process can starve the ones that would end it. The step is set
+in the fork child before the user is lowered, and one the system refuses is
+`error.PriorityFailed`, never a child that runs at another. Only the child is
+given it, not its supervisor.
+
+**Groups are the caller's to name.** `credentials.groups` is the whole list of
+supplementary groups, and empty is none. It is set before the group and the
+user, while there is still the right to. Which groups a user is in is a question
+to the group database, which the caller asks before the spawn: a fork child may
+not. With `uid` alone the parent's groups stay, and the doc says so there.
+
+**What a child used is read where it is reaped, for nothing more.** `wait4` is
+the reap with the numbers beside it, so POSIX makes the same number of calls as
+before; Windows asks the handle it still holds. The numbers are the system's
+own, and cover what it counts: on POSIX the child and every descendant that was
+waited for, on Windows the child alone. Processor time is a sum. The peak is not:
+it is the most one process of those held at once. Linux and the BSDs count it in
+KiB and Darwin in bytes; conduit gives bytes. A contained child is reaped by its
+supervisor, which sends the root's numbers with its status, so the supervisor's
+own are not in them.
+
+**A quoted line is for reading and for pasting.** `quoted(argv)` writes a
+command as a POSIX shell would take it back, one line whatever is in it, for a
+log or an error message. It is the same on every system, since a log is read
+elsewhere too, and it is never what conduit starts anything with.
+
 **Two ways to start a child on POSIX, and the same child either way.** A spawn
 that needs nothing done between the fork and the exec is handed to
 `posix_spawn`, which does not copy the parent's page tables.
 Everything that can only be done in a fork child sends the spawn back to the
-fork — `credentials`, `resource_limits` and `parent_death_signal`, which a
-process sets on itself; `descendants = .contain` on Linux, where a supervisor
+fork — `credentials`, `resource_limits`, `priority`, `process_group` and
+`parent_death_signal`, which a process sets on itself; `descendants = .contain` on Linux, where a supervisor
 starts the child, and on Darwin, where the child is held until its lineage is
 watched; `cwd` on Linux (Darwin's `posix_spawn_file_actions_addchdir_np` is a file
 action that can be trusted, glibc's has a history), `Stream.close`, a
