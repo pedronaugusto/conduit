@@ -4,8 +4,8 @@
 //! that held some memory and stays until its input ends, one that says its
 //! input on its standard error once the input has ended, one that never
 //! stops writing, one that writes its number to a file and stays, with
-//! another below it that does the same, or one that says whether its console
-//! has a window.
+//! another below it that does the same, one that says whether its console
+//! has a window, or one that says the name it was started by.
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = std.os.windows;
@@ -25,6 +25,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "flood")) return flood(init.io);
     if (std.mem.eql(u8, args[1], "stay")) return stay(init, args);
     if (std.mem.eql(u8, args[1], "window")) return window(init.io);
+    if (std.mem.eql(u8, args[1], "name")) return std.Io.File.stdout().writeStreamingAll(init.io, args[0]);
     const input = std.Io.File.stdin();
     const output = std.Io.File.stdout();
     var buffer: [4096]u8 = undefined;

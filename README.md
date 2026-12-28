@@ -182,7 +182,7 @@ it ended: 1 when `killWait` had to terminate it, and otherwise whatever the
 child itself exited with, including the system's control-exit status.
 
 `SpawnOptions`: `argv`, `cwd`, `environ` (a `*const std.process.Environ.Map`),
-`stdio`, `detach`, `stderr_to`, `path_search`, `credentials`,
+`program`, `stdio`, `detach`, `stderr_to`, `path_search`, `credentials`,
 `resource_limits`, `extra_fds`, `channel`, `job_limits`, `parent_death_signal`, `synchronous_reads`, `descendants`,
 `no_window`.
 
@@ -336,6 +336,10 @@ none can become a command of its own (CVE-2024-24576) and each is the script's
 nothing is started: one with a quote, a newline or a carriage return in it, or
 one that needs quotes and ends in a backslash. What the script does with an
 argument it reads is the script's own.
+
+`program` is what runs where that is not `argv[0]`, which is then only the name
+the program is told: `.program = "/bin/sh"` with `.argv = &.{"-sh"}` is a login
+shell. It is searched for as `argv[0]` is.
 
 `no_window` keeps Windows from opening a console window for a console program
 that a program without a console starts. The child has a console of its own then,

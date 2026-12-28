@@ -338,7 +338,7 @@ const Application = struct {
 /// for here rather than by `CreateProcessW`, whose own search is of this
 /// process's `PATH` whatever the child is given, and for `.exe` alone.
 fn findApplication(sys: door.System, arena: Allocator, io: std.Io, options: SpawnOptions) SpawnError!Application {
-    const program = options.argv[0];
+    const program = options.program orelse options.argv[0];
     // A name with no UTF-16 spelling is refused as such, not as a file that
     // could not be found.
     const wide = try std.unicode.wtf8ToWtf16LeAllocZ(arena, program);
@@ -378,6 +378,8 @@ const batch_path_max = 259;
 /// path, since `cmd.exe` resolves another against the child's directory and
 /// searches `PATH` for a bare one.
 fn batchApplication(sys: door.System, arena: Allocator, options: SpawnOptions, path: [:0]const u16) SpawnError!Application {
+    // A script's `%0` is the path on the line, which is what finds it too.
+    if (options.program) |program| if (!std.mem.eql(u8, program, options.argv[0])) return error.Unsupported;
     // `cmd.exe` starts elsewhere when its directory is on a share or is named
     // past the ordinary paths, and says so only on its output.
     if (options.cwd) |dir| if (dir.len >= 2 and isSeparator(dir[0]) and isSeparator(dir[1])) return error.BadWorkingDirectory;

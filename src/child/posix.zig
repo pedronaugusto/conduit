@@ -296,7 +296,7 @@ fn watchStarted(
 const Exec = struct {
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
-    /// Every path `argv[0]` may name, in the order they are tried.
+    /// Every path the program may be at, in the order they are tried.
     candidates: []const [*:0]const u8,
     cwd: ?[*:0]const u8,
     /// The descriptors the child gets from 3 upward, as numbers the fork
@@ -329,7 +329,7 @@ const Exec = struct {
         };
         const candidates = try searchPath(
             arena,
-            options.argv[0],
+            options.program orelse options.argv[0],
             path_value,
             options.path_search != .none,
         );

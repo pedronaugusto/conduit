@@ -3939,6 +3939,44 @@ test "a working directory that is not there is an error" {
     }));
 }
 
+test "the program that runs is one thing and the name it is told another" {
+    const directory = std.Io.Dir.path.dirname(test_options.tty_fixture).?;
+    var environ = try conduit.environ.inherit(gpa, &.{.{ .name = "PATH", .value = directory }});
+    defer environ.deinit();
+    // By its path, and by a name that is searched for as `argv[0]` would be.
+    for ([_][]const u8{ test_options.tty_fixture, std.Io.Dir.path.basename(test_options.tty_fixture) }) |program| {
+        var child = try Child.spawn(gpa, io, .{
+            .argv = &.{ "-told this", "name" },
+            .program = program,
+            .environ = &environ,
+            .stdio = .{ .pipes = .{ .stdin = false } },
+        });
+        defer child.deinit(io);
+        var output = try child.output(gpa, io, .{ .timeout = within_budget });
+        defer output.deinit();
+        try testing.expectEqualStrings("-told this", output.stdout());
+        try testing.expect(conduit.succeeded(output.term()));
+    }
+    // The name is never what is looked for.
+    try testing.expectError(error.FileNotFound, Child.spawn(gpa, io, .{
+        .argv = &.{ test_options.tty_fixture, "name" },
+        .program = "conduit-no-such-program",
+        .stdio = .ignore,
+    }));
+    try testing.expectError(error.InvalidArgv, Child.spawn(gpa, io, .{
+        .argv = &.{ "told", "name" },
+        .program = "a\x00b",
+        .stdio = .ignore,
+    }));
+    if (!is_windows) return;
+    // A script has one name, and is looked at for it before its file is.
+    try testing.expectError(error.Unsupported, Child.spawn(gpa, io, .{
+        .argv = &.{"told"},
+        .program = "C:\\conduit-no-such-script.cmd",
+        .stdio = .ignore,
+    }));
+}
+
 test "a working directory or a variable with a NUL in it is refused, not cut short" {
     const cut = if (is_windows) "C:\\\x00missing" else "/tmp\x00/missing";
     try testing.expectError(error.BadWorkingDirectory, Child.spawn(gpa, io, .{

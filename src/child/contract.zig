@@ -172,6 +172,14 @@ pub const SpawnOptions = struct {
     /// on a share (`\\server\share`), where `cmd.exe` does not start, is
     /// `error.BadWorkingDirectory`.
     argv: []const []const u8,
+    /// The program, where it is not `argv[0]`: this is then what is searched
+    /// for and run, by the same rules, and `argv[0]` is only the name the
+    /// program is told it goes by. A login shell is `/bin/sh` told `-sh`, and
+    /// one file that holds many programs picks by that name.
+    ///
+    /// A batch file on Windows is named by its path and nothing else, so one
+    /// with another `argv[0]` is `error.Unsupported`.
+    program: ?[]const u8 = null,
     /// The child's working directory. `null` inherits the parent's.
     cwd: ?[]const u8 = null,
     /// The child's environment. `null` inherits the parent's. `environ` in the
@@ -180,7 +188,7 @@ pub const SpawnOptions = struct {
     stdio: Stdio = .inherit,
     /// Which `PATH` a bare program name is looked up in.
     ///
-    /// This only matters when `environ` is set *and* `argv[0]` has no
+    /// This only matters when `environ` is set *and* the program has no
     /// separator, and it is the sort of thing that is a silent surprise either
     /// way round, so it is a decision rather than a default nobody wrote down.
     /// The standard library resolves from the parent's environment always; a
@@ -543,8 +551,8 @@ pub const PathSearch = enum {
 
 pub const SpawnError = error{
     OutOfMemory,
-    /// `argv` was empty, or one of its elements holds a NUL, which would end
-    /// it early — or, on Windows, its first element contains a double quote,
+    /// `argv` was empty, or one of its elements or `program` holds a NUL, which
+    /// would end it early — or, on Windows, its first element contains a double quote,
     /// which cannot be serialised into a command line without letting
     /// characters leak into the arguments after it.
     InvalidArgv,
@@ -612,9 +620,9 @@ pub const SpawnError = error{
     BadWorkingDirectory,
     /// The combination asked for has no meaning on this system: `.stdout`
     /// for standard input or output, `stderr_to` together with `.pty` on
-    /// Windows, a `channel` whose variable no
-    /// environment can hold, an `environ` with a NUL in a value, which none
-    /// can hold either, a `path_search` other than
+    /// Windows, a batch file told another name than its own there, a `channel`
+    /// whose variable no environment can hold, an `environ` with a NUL in a
+    /// value, which none can hold either, a `path_search` other than
     /// `.child_environ` there, `credentials` or `resource_limits` anywhere on
     /// Windows, `job_limits` anywhere else, or `parent_death_signal` anywhere
     /// but Linux. The option that cannot be honoured says so.
