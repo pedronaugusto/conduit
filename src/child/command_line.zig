@@ -116,18 +116,19 @@ const batch_prefix = "cmd.exe /e:ON /v:OFF /d /c \"";
 /// a full path, with `arguments`.
 ///
 /// `cmd.exe` expands `%name%` before anything else and whether or not it is
-/// quoted, ends the command at a newline, drops a carriage return, and takes
-/// `&`, `|`, `<`, `>`, `^` and parentheses for its own outside quotes. A quote
-/// opens or closes a quoted run and nothing escapes one. So each argument
-/// with any character but the few known to mean nothing is quoted, and each
-/// `%` is followed by `%cd:~,%`, a part of a variable that is always there
-/// and always empty: the two percent signs before `cd` cannot name a variable,
-/// and what is left once the empty one has gone is the `%`.
+/// quoted, ends the command at a newline, drops a carriage return, reads a
+/// Ctrl-Z as the end of a line in a script, and takes `&`, `|`, `<`, `>`, `^`
+/// and parentheses for its own outside quotes. A quote opens or closes a
+/// quoted run and nothing escapes one. So each argument with any character but
+/// the few known to mean nothing is quoted, and each `%` is followed by
+/// `%cd:~,%`, a part of a variable that is always there and always empty: the
+/// two percent signs before `cd` cannot name a variable, and what is left once
+/// the empty one has gone is the `%`.
 ///
 /// Refused, as `InvalidBatchArgument`, is what no such spelling carries: a NUL,
-/// a carriage return and a newline; a quote, which would have to be written as
-/// two, and a script reads it so; and a backslash that ends an argument which
-/// needs quotes. Doubled before the closing quote, as the programs that
+/// a carriage return, a newline and a Ctrl-Z; a quote, which would have to be
+/// written as two, and a script reads it so; and a backslash that ends an
+/// argument which needs quotes. Doubled before the closing quote, as the programs that
 /// split a line by `CommandLineToArgvW` want it, a script reads two of them;
 /// written once, it escapes that quote for a program the script hands its
 /// arguments on to. An argument of the plain characters alone ends in one
@@ -153,6 +154,9 @@ pub fn serialiseBatch(arena: Allocator, script: []const u8, arguments: []const [
     return line;
 }
 
+/// What ends a text file in the DOS tradition `cmd.exe` keeps.
+const ctrl_z = 0x1a;
+
 /// One word of a batch file's command, in quotes if `quoted`.
 fn appendBatchWord(arena: Allocator, buffer: *std.ArrayList(u8), word: []const u8, quoted: bool) BatchError!void {
     if (quoted) {
@@ -160,7 +164,7 @@ fn appendBatchWord(arena: Allocator, buffer: *std.ArrayList(u8), word: []const u
         try buffer.append(arena, '"');
     }
     for (word) |byte| switch (byte) {
-        0, '\r', '\n', '"' => return error.InvalidBatchArgument,
+        0, '\r', '\n', ctrl_z, '"' => return error.InvalidBatchArgument,
         '%' => try buffer.appendSlice(arena, "%%cd:~,%"),
         else => try buffer.append(arena, byte),
     };
@@ -432,7 +436,7 @@ test "what cmd.exe would change on the way to a batch file is refused" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    for ([_][]const u8{ "a\x00b", "a\rb", "a\nb", "say \"hi\"", "\"", "a b\\", "&calc\\" }) |argument| {
+    for ([_][]const u8{ "a\x00b", "a\rb", "a\nb", "a\x1ab", "say \"hi\"", "\"", "a b\\", "&calc\\" }) |argument| {
         try testing.expectError(error.InvalidBatchArgument, serialiseBatch(arena, "C:\\go.bat", &.{ "first", argument }));
     }
     for ([_][]const u8{ "C:\\a\"b.bat", "C:\\go.bat\\", "C:\\a\nb.bat" }) |script| {
@@ -464,7 +468,7 @@ test "an argument list survives the line of a batch file, or is refused" {
         /// that are refused by name.
         fn argumentsSurvive(_: void, c: *shakedown.Case) anyerror!void {
             const s = c.source;
-            const pieces = [_][]const u8{ "a", "cd:~,", "PATH", "%", "%%", "\\", "\"", " ", "\t", "&", "|", "<", ">", "^", "(", ")", "!", "=", ",", ";", "\n", "\r", "\x00", "\u{e9}", "\u{1f600}", "\xed\xa0\x80" };
+            const pieces = [_][]const u8{ "a", "cd:~,", "PATH", "%", "%%", "\\", "\"", " ", "\t", "&", "|", "<", ">", "^", "(", ")", "!", "=", ",", ";", "\n", "\r", "\x1a", "\x00", "\u{e9}", "\u{1f600}", "\xed\xa0\x80" };
             var storage: [4][32]u8 = undefined;
             var arguments: [4][]const u8 = undefined;
             const count = gen.intRange(s, usize, 0, arguments.len);
@@ -487,7 +491,7 @@ test "an argument list survives the line of a batch file, or is refused" {
             const line = serialiseBatch(arena, script, wanted) catch |err| switch (err) {
                 error.InvalidBatchArgument => {
                     const refused = for (wanted) |argument| {
-                        if (std.mem.findAny(u8, argument, "\x00\r\n\"") != null) break true;
+                        if (std.mem.findAny(u8, argument, "\x00\r\n\x1a\"") != null) break true;
                         if (std.mem.endsWith(u8, argument, "\\")) break true;
                     } else false;
                     return testing.expect(refused);

@@ -164,13 +164,14 @@ pub const SpawnOptions = struct {
     /// the system's `cmd.exe`, which reads its line by other rules, so
     /// its arguments are written for those. Each reaches the script as it is
     /// given, `%~1` and on, whatever it holds, or the spawn is
-    /// `error.InvalidBatchArgument`: for a quote, a newline, a carriage return,
-    /// or a backslash that ends an argument with a space or a special character
-    /// in it. What the script then does with an argument is the script's: one
+    /// `error.InvalidBatchArgument`: for a quote, a newline, a carriage return, a
+    /// Ctrl-Z, or a backslash that ends an argument with a space or a special
+    /// character in it. What the script then does with an argument is the script's: one
     /// that writes `%~1` outside quotes gives an `&` in it its meaning back. The
-    /// line may be 8,191 UTF-16 units long and the script's path 259. A `cwd`
-    /// on a share (`\\server\share`), where `cmd.exe` does not start, is
-    /// `error.BadWorkingDirectory`.
+    /// line may be 8,191 UTF-16 units long and the script's path 259. A child's
+    /// directory on a share (`\\server\share`), where `cmd.exe` does not start,
+    /// is `error.BadWorkingDirectory`, whether `cwd` names it or it is this
+    /// process's own.
     argv: []const []const u8,
     /// The program, where it is not `argv[0]`: this is then what is searched
     /// for and run, by the same rules, and `argv[0]` is only the name the
@@ -722,8 +723,9 @@ pub const SpawnError = error{
     /// process running out of room to start a child at all.
     ResourceLimitsFailed,
     /// `cwd` does not exist or is not a directory, or holds a NUL, which
-    /// would end it early. Windows: or it is on a share and the program is a
-    /// batch file, which `cmd.exe` would run elsewhere.
+    /// would end it early. Windows: or it, or with none this process's own
+    /// directory, is on a share and the program is a batch file, which
+    /// `cmd.exe` would run elsewhere.
     BadWorkingDirectory,
     /// The combination asked for has no meaning on this system: `.stdout`
     /// for standard input or output, `stderr_to` together with `.pty` on

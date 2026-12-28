@@ -389,21 +389,14 @@ fn batchApplication(sys: door.System, arena: Allocator, options: SpawnOptions, p
     // A script's `%0` is the path on the line, which is what finds it too.
     if (options.program) |program| if (!std.mem.eql(u8, program, options.argv[0])) return error.Unsupported;
     if (options.raw_command_line != null) return error.Unsupported;
-    // `cmd.exe` starts elsewhere when its directory is on a share or is named
-    // past the ordinary paths, and says so only on its output.
-    if (options.cwd) |dir| if (dir.len >= 2 and isSeparator(dir[0]) and isSeparator(dir[1])) return error.BadWorkingDirectory;
+    if (!try startsBatchIn(sys, arena, options.cwd orelse ".")) return error.BadWorkingDirectory;
 
     const attributes = sys.call(win32.GetFileAttributesW, .{path.ptr});
     if (attributes == win32.invalid_file_attributes) return createError(sys);
     if (attributes & win32.file_attribute_directory != 0) return error.IsDir;
 
-    // One more than fits, so a path at the limit is told from one past it.
-    var full: [batch_path_max + 2]u16 = undefined;
-    const bytes = sys.call(windows.ntdll.RtlGetFullPathName_U, .{ path.ptr, @sizeOf(@TypeOf(full)), &full, null });
-    const units = bytes / @sizeOf(u16);
-    if (units == 0) return error.FileNotFound;
-    if (units > batch_path_max) return error.NameTooLong;
-    const script = try std.unicode.wtf16LeToWtf8Alloc(arena, full[0..units]);
+    var buffer: FullPath = undefined;
+    const script = try std.unicode.wtf16LeToWtf8Alloc(arena, try fullPath(sys, path, &buffer));
     // The names past the ordinary paths, `\\?\` and `\\.\`, which `cmd.exe`
     // does not open.
     if (std.mem.startsWith(u8, script, "\\\\?\\") or std.mem.startsWith(u8, script, "\\\\.\\")) return error.InvalidBatchArgument;
@@ -413,8 +406,30 @@ fn batchApplication(sys: door.System, arena: Allocator, options: SpawnOptions, p
     return .{ .application = interpreter.ptr, .script = script };
 }
 
-fn isSeparator(byte: u8) bool {
-    return byte == '\\' or byte == '/';
+/// Whether `cmd.exe` runs in the directory `dir`, this process's own as `.`.
+/// It starts in another when its own is on a share or is named past the
+/// ordinary paths, and says so only on its output.
+fn startsBatchIn(sys: door.System, arena: Allocator, dir: []const u8) SpawnError!bool {
+    const wide = try std.unicode.wtf8ToWtf16LeAllocZ(arena, dir);
+    var buffer: FullPath = undefined;
+    const full = fullPath(sys, wide, &buffer) catch |err| switch (err) {
+        error.FileNotFound, error.NameTooLong => return false,
+    };
+    return !(full.len >= 2 and full[0] == '\\' and full[1] == '\\');
+}
+
+/// Room for one unit more than `cmd.exe` takes, and the NUL, so a path at the
+/// limit is told from one past it.
+const FullPath = [batch_path_max + 2]u16;
+
+/// `path` from its root, written into `buffer`, as Windows works it out from
+/// this process's directory.
+fn fullPath(sys: door.System, path: [:0]const u16, buffer: *FullPath) error{ FileNotFound, NameTooLong }![]const u16 {
+    const bytes = sys.call(windows.ntdll.RtlGetFullPathName_U, .{ path.ptr, @sizeOf(FullPath), buffer, null });
+    const units = bytes / @sizeOf(u16);
+    if (units == 0) return error.FileNotFound;
+    if (units > batch_path_max) return error.NameTooLong;
+    return buffer[0..units];
 }
 
 /// The variables of a child's environment that say where its program is.

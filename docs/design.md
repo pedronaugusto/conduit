@@ -286,12 +286,15 @@ expansion and AutoRun off; every argument with a character outside a short list
 inside quotes; each `%` followed by an expansion that is always empty, which
 keeps it from opening a variable's name. What no spelling carries is refused
 with `error.InvalidBatchArgument` before anything starts: a NUL, a carriage
-return or a newline; a quote, which arrives doubled or opens the line; and a
-backslash at the end of an argument that needs quotes, which a script reads
+return, a newline or a Ctrl-Z; a quote, which arrives doubled or opens the line;
+and a backslash at the end of an argument that needs quotes, which a script reads
 doubled if it is escaped and which swallows the closing quote of the program it
 is passed on to if it is not. Rust's std passes the last two on, right for a
 script that hands `%*` to a program and changed for one that reads `%~1`;
 conduit cannot know which script it has. A caller who does writes the line.
+`cmd.exe` starts in the Windows directory when its own is on a share, and says so
+only on its output, so a script asked to run there, or by a process that is
+there, is refused too (`error.BadWorkingDirectory`).
 
 **A raw command line is the caller's own.** `raw_command_line` is given to
 `CreateProcessW` as it is, for a program that splits its line by rules of its

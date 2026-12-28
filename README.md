@@ -346,8 +346,8 @@ finds `npm.cmd` on `PATH` and runs it. The system's `cmd.exe` runs it, by its
 full path, with the arguments written for the rules `cmd.exe` reads by, so that
 none can become a command of its own (CVE-2024-24576) and each is the script's
 `%~1` and on, unchanged. One that cannot be is `error.InvalidBatchArgument`, and
-nothing is started: one with a quote, a newline or a carriage return in it, or
-one that needs quotes and ends in a backslash. What the script does with an
+nothing is started: one with a quote, a newline, a carriage return or a Ctrl-Z
+in it, or one that needs quotes and ends in a backslash. What the script does with an
 argument it reads is the script's own.
 
 `program` is what runs where that is not `argv[0]`, which is then only the name
