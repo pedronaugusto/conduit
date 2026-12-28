@@ -1,6 +1,6 @@
 .{
     .name = .conduit,
-    .version = "0.13.1",
+    .version = "0.13.2",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0xfdbb5281ef00b2e2,
     .paths = .{
