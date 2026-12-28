@@ -4114,11 +4114,11 @@ test "a working directory that is not there is an error" {
 }
 
 test "the program that runs is one thing and the name it is told another" {
-    const directory = std.Io.Dir.path.dirname(test_options.tty_fixture).?;
+    const directory = std.Io.Dir.path.dirname(test_options.input_fixture).?;
     var environ = try conduit.environ.inherit(gpa, &.{.{ .name = "PATH", .value = directory }});
     defer environ.deinit();
     // By its path, and by a name that is searched for as `argv[0]` would be.
-    for ([_][]const u8{ test_options.tty_fixture, std.Io.Dir.path.basename(test_options.tty_fixture) }) |program| {
+    for ([_][]const u8{ test_options.input_fixture, std.Io.Dir.path.basename(test_options.input_fixture) }) |program| {
         var child = try Child.spawn(gpa, io, .{
             .argv = &.{ "-told this", "name" },
             .program = program,
@@ -4133,7 +4133,7 @@ test "the program that runs is one thing and the name it is told another" {
     }
     // The name is never what is looked for.
     try testing.expectError(error.FileNotFound, Child.spawn(gpa, io, .{
-        .argv = &.{ test_options.tty_fixture, "name" },
+        .argv = &.{ test_options.input_fixture, "name" },
         .program = "conduit-no-such-program",
         .stdio = .ignore,
     }));

@@ -92,10 +92,18 @@ fn priority(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io, said_so);
 }
 
-/// Runs until this process has used `milliseconds` of a processor's time.
+/// Runs until this process has used `milliseconds` of a processor's time,
+/// nearly all of it in its own code: a look at the clock is the system's time,
+/// and a system that counts in ticks could see nothing but those.
 fn busy(io: std.Io, milliseconds: i64) !void {
     const until = std.Io.Duration.fromMilliseconds(milliseconds).nanoseconds;
-    while (std.Io.Timestamp.now(io, .cpu_process).nanoseconds < until) {}
+    var sum: usize = 0;
+    while (std.Io.Timestamp.now(io, .cpu_process).nanoseconds < until) {
+        for (0..100_000) |i| {
+            sum +%= i;
+            std.mem.doNotOptimizeAway(sum);
+        }
+    }
 }
 
 /// Writes for as long as anything reads, filling the pipe each time.
