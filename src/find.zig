@@ -31,8 +31,9 @@ pub const FindProgramError = Allocator.Error || std.Io.Cancelable || error{Syste
 /// system directories, then `PATH`. In each, a name with no extension is tried
 /// with those of `PATHEXT` that a process starts from, `.com`, `.exe`, `.bat`
 /// and `.cmd`, in its order. With `NoDefaultCurrentDirectoryInExePath` in
-/// `environ` the current directory is left out, unless `PATH` names it. A name
-/// with a separator or a drive is itself if it is a file.
+/// `environ` the current directory is left out, unless `PATH` names it, as `.`
+/// does; an empty entry of `PATH` names nothing. A name with a separator or a
+/// drive is itself if it is a file.
 ///
 /// The path is allocated with `gpa` and is the caller's. A candidate that
 /// cannot be looked at (missing, not a directory on the way, denied, a link

@@ -301,8 +301,12 @@ found by the name people type. Extensions that need another program to open them
 are passed over. conduit makes this search for every bare name, with an
 environment of the child's own or without: two searches with two answers would
 find different programs for one name. `NoDefaultCurrentDirectoryInExePath` takes
-the current directory out of it, as it does for Windows. `findProgram` is the
-same search. A name with a separator is a path and is used as it is written.
+the current directory out of it, as it does for Windows. An empty entry of
+`PATH` is no directory there, though it is the current one on POSIX: installers
+leave a semicolon at the end, and nobody who wrote one asked for a search of the
+directory they happen to be in. An entry that means it says `.`. `findProgram`
+is the same search. A name with a separator is a path and is used as it is
+written.
 
 **A batch file is run by `cmd.exe`, with arguments that arrive or not at all.**
 `cmd.exe` does not split its line as other programs do. It expands `%name%`,

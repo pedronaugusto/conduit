@@ -790,7 +790,8 @@ console option the system may decline. On Windows the
 program search checks the application directory, the current directory, the
 system directories and `PATH`, and tries a name with no extension with those of
 `PATHEXT` a process starts from: `.com`, `.exe`, `.bat` and `.cmd`. The current
-directory is left out where `NoDefaultCurrentDirectoryInExePath` is set. conduit
+directory is left out where `NoDefaultCurrentDirectoryInExePath` is set, and an
+empty entry of `PATH` does not bring it back: `.` names it there. conduit
 makes this search before `CreateProcessW`, with the environment supplied or this
 process's own.
 

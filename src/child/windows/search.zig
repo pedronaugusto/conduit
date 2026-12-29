@@ -4,7 +4,9 @@
 //! `Child.spawn` and `findProgram` search in the order `CreateProcessW`
 //! documents: the directory of this executable, the current directory, the
 //! 32-bit system directory, the 16-bit one beside it, the Windows directory,
-//! then each entry of `PATH`. In each, a name with no extension is tried with
+//! then each entry of `PATH` that names a directory: an empty one names none,
+//! as shells and other runtimes read it there, and `.` is the current
+//! directory's name. In each, a name with no extension is tried with
 //! the extensions `PATHEXT` lists, as a shell tries it. Which of those paths
 //! holds a file is the one question that needs a Windows machine; the order
 //! and the spelling do not, so they are worked out here, and tested on every
@@ -113,9 +115,11 @@ fn runnable(extension: []const u8) ?usize {
 }
 
 /// The paths a bare `program` is looked for at, in the order they are tried:
-/// every spelling of it in one directory before the next. A path longer than
-/// any the system opens is left out, and an empty name is nowhere. Every slice
-/// is allocated with `arena`.
+/// every spelling of it in one directory before the next. An entry of `PATH`
+/// that is empty, its quotes taken off, is passed over: a semicolon too many
+/// asks for no directory, and least of all for the current one. A path longer
+/// than any the system opens is left out, and an empty name is nowhere. Every
+/// slice is allocated with `arena`.
 pub fn candidates(arena: Allocator, places: Places, program: []const u8) Allocator.Error![]const []const u8 {
     aegis.assert.invariant(isBareProgram(program), "isBareProgram(program)");
     if (program.len == 0) return &.{};
@@ -129,7 +133,10 @@ pub fn candidates(arena: Allocator, places: Places, program: []const u8) Allocat
     }
     if (places.path) |path| {
         var entries = std.mem.splitScalar(u8, path, ';');
-        while (entries.next()) |entry| try directories.append(arena, std.mem.trim(u8, entry, "\""));
+        while (entries.next()) |entry| {
+            const directory = std.mem.trim(u8, entry, "\"");
+            if (directory.len != 0) try directories.append(arena, directory);
+        }
     }
 
     const names = try spellings(arena, program, places.extensions);
@@ -137,13 +144,13 @@ pub fn candidates(arena: Allocator, places: Places, program: []const u8) Allocat
     for (directories.items) |directory| for (names) |name| {
         // One less for the separator between them.
         if (directory.len >= path_max or name.len >= path_max - directory.len) continue;
-        // An empty entry is the current directory, spelled as the name alone.
-        try list.append(arena, if (directory.len == 0) name else try join(arena, directory, name));
+        try list.append(arena, try join(arena, directory, name));
     };
     return list.items;
 }
 
-/// `directory` and `name` with one Windows separator between them.
+/// `directory`, which is not empty, and `name` with one Windows separator
+/// between them.
 fn join(arena: Allocator, directory: []const u8, name: []const u8) Allocator.Error![]const u8 {
     const ends = directory[directory.len - 1];
     const separator = if (ends == '\\' or ends == '/') "" else "\\";
@@ -171,12 +178,49 @@ test "a bare name is looked for where CreateProcessW looks, in its order" {
         "C:\\bin\\git.exe",
         // Quoted, as an installer writes a directory with a space in it.
         "C:\\Program Files\\Git\\cmd\\git.exe",
-        // An empty entry: the name alone, relative to the current directory.
-        "git.exe",
+        // The empty entry between them is no directory.
         "C:\\last\\git.exe",
     };
     try testing.expectEqual(expected.len, found.len);
     for (expected, found) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "an empty PATH entry is no directory, and a dot is the current one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fixed = 3;
+    for ([_][]const u8{ "C:\\bin;;\"\";", ";C:\\bin", "\"\"\"\";C:\\bin;" }) |path| {
+        const found = try candidates(arena, .{
+            .executable_dir = null,
+            .current_dir = null,
+            .system_dir = "C:\\W\\s",
+            .path = path,
+            .extensions = ".EXE",
+        }, "git");
+        for (found) |candidate| try testing.expect(!isBareProgram(candidate));
+        try testing.expectEqual(@as(usize, fixed + 1), found.len);
+        try testing.expectEqualStrings("C:\\bin\\git.exe", found[fixed]);
+    }
+    for ([_][]const u8{ "", ";", "\"\"" }) |path| {
+        const found = try candidates(arena, .{
+            .executable_dir = null,
+            .current_dir = null,
+            .system_dir = "C:\\W\\s",
+            .path = path,
+            .extensions = ".EXE",
+        }, "git");
+        try testing.expectEqual(@as(usize, fixed), found.len);
+    }
+    const named = try candidates(arena, .{
+        .executable_dir = null,
+        .current_dir = null,
+        .system_dir = "C:\\W\\s",
+        .path = "C:\\bin;.",
+        .extensions = ".EXE",
+    }, "git");
+    try testing.expectEqual(@as(usize, fixed + 2), named.len);
+    try testing.expectEqualStrings(".\\git.exe", named[fixed + 1]);
 }
 
 test "each directory is searched for every spelling of a name before the next" {
@@ -276,9 +320,9 @@ test "every PATH entry becomes one candidate for each spelling, that entry and t
     const draw = @import("../../testing/draw.zig");
     const Property = struct {
         /// The property: after the fixed places, one candidate per entry of `PATH`
-        /// for each spelling of the name, in the order written, each the entry with
-        /// its quotes trimmed, a separator only where the entry does not already end
-        /// in one, and the name as it is spelled. What the fuzzer is for is the
+        /// that is not empty, for each spelling of the name, in the order written, each
+        /// the entry with its quotes trimmed, a separator only where the entry does not
+        /// already end in one, and the name as it is spelled. What the fuzzer is for is the
         /// punctuation an entry can hold: the `;` entries are split on, the quotes an
         /// installer adds, both separators and the dot an extension starts with.
         fn pathEntriesKeepTheirShape(_: void, c: *shakedown.Case) !void {
@@ -315,24 +359,26 @@ test "every PATH entry becomes one candidate for each spelling, that entry and t
 
             const names = try spellings(arena, program, null);
             const fixed = 3 * names.len;
-            try testing.expectEqual(fixed + (std.mem.count(u8, path, ";") + 1) * names.len, found.len);
+            var at: usize = fixed;
             var entries = std.mem.splitScalar(u8, path, ';');
-            var entry: []const u8 = "";
-            for (found[fixed..], 0..) |candidate, i| {
-                if (i % names.len == 0) entry = std.mem.trim(u8, entries.next().?, "\"");
-                const name = names[i % names.len];
-                try testing.expect(std.mem.endsWith(u8, candidate, name));
-                const head = candidate[0 .. candidate.len - name.len];
-                if (entry.len == 0) {
-                    try testing.expectEqualStrings("", head);
-                } else if (entry[entry.len - 1] == '\\' or entry[entry.len - 1] == '/') {
-                    try testing.expectEqualStrings(entry, head);
-                } else {
-                    try testing.expectEqualStrings(entry, head[0 .. head.len - 1]);
-                    try testing.expectEqual(@as(u8, '\\'), head[head.len - 1]);
+            while (entries.next()) |written| {
+                const entry = std.mem.trim(u8, written, "\"");
+                if (entry.len == 0) continue;
+                for (names) |name| {
+                    try testing.expect(at < found.len);
+                    const candidate = found[at];
+                    at += 1;
+                    try testing.expect(std.mem.endsWith(u8, candidate, name));
+                    const head = candidate[0 .. candidate.len - name.len];
+                    if (entry[entry.len - 1] == '\\' or entry[entry.len - 1] == '/') {
+                        try testing.expectEqualStrings(entry, head);
+                    } else {
+                        try testing.expectEqualStrings(entry, head[0 .. head.len - 1]);
+                        try testing.expectEqual(@as(u8, '\\'), head[head.len - 1]);
+                    }
                 }
             }
-            try testing.expect(entries.next() == null);
+            try testing.expectEqual(found.len, at);
         }
     };
     try shakedown.check(testing.allocator, {}, Property.pathEntriesKeepTheirShape, .{});

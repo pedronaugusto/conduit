@@ -67,9 +67,10 @@ pub fn inherit(
 ///
 /// With `Child.SpawnOptions.path_search` left at its default, a missing
 /// `PATH` uses the POSIX default directories; Windows still checks its fixed
-/// program directories. An empty `PATH` searches the child's current directory
-/// on POSIX. `.parent_environ` selects the parent's `PATH` on POSIX, when a
-/// scrubbed environment should still find a program installed there.
+/// program directories, and only those with an empty `PATH`, which on POSIX
+/// searches the child's current directory. `.parent_environ` selects the
+/// parent's `PATH` on POSIX, when a scrubbed environment should still find a
+/// program installed there.
 pub fn only(
     gpa: Allocator,
     variables: []const Override,
