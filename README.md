@@ -83,6 +83,7 @@ interval is a `std.Io.Duration`, and a negative one is none. Each function that 
 
 ### `run`: a program, to its end
 
+<!-- BEGIN GENERATED zig build docs -- run -->
 ```zig
 var result = try conduit.run(gpa, io, .{
     .argv = argv,
@@ -91,6 +92,7 @@ var result = try conduit.run(gpa, io, .{
 });
 defer result.deinit();
 ```
+<!-- END GENERATED -->
 
 `conduit.run(gpa, io, options)` starts a program on pipes, writes its input
 while it reads its output, waits for its end and returns a `Child.Output`.
@@ -435,6 +437,7 @@ machine's processor time, from 1 through 10,000; an out-of-range value is
 `writer.isOpen(io)` takes an uncancelable snapshot of whether input is still
 accepted, even when the backlog is full. A later `queue` checks again.
 
+<!-- BEGIN GENERATED zig build docs -- input -->
 ```zig
 var input = try child.inputWriter(gpa, io, .{ .max_backlog = .literal("1MiB") });
 defer input.deinit(io);
@@ -443,6 +446,7 @@ while (try messages.next(io)) |message| try input.queue(io, message);
 try input.close(io);
 try input.wait(io);
 ```
+<!-- END GENERATED -->
 
 It is for input that is not known at the start. Another task reads the child's
 output meanwhile, so neither pipe waits on the other. Input that is known goes
@@ -532,6 +536,7 @@ A program that is killed ends none of its children by itself. `child.record`
 writes one down, as a line of text, and `Record.end` in a later run of the
 program ends what it can prove is that child's.
 
+<!-- BEGIN GENERATED zig build docs -- record -->
 ```zig
 // Once it is spawned, before it is given work or a Reaper.
 var path: [conduit.Record.path_max]u8 = undefined;
@@ -545,6 +550,7 @@ switch (try kept.end(io, .{})) {
     .unproven => try warn(line),
 }
 ```
+<!-- END GENERATED -->
 
 | `end` answers | |
 |---|---|
@@ -874,12 +880,14 @@ tests.root_module.addImport("conduit.testing", conduit_build.testing(conduit, sh
 tests.root_module.addImport("shakedown", shakedown.module("shakedown"));
 ```
 
+<!-- BEGIN GENERATED zig build docs -- simulated -->
 ```zig
-try sim.programs().register("fake-git", fakeGit, .{});
+try sim.programs().register("git", fakeGit, .{});
 const routed = try @import("conduit.testing").Seam.create(gpa, sim.io());
 defer routed.destroy();
 // Inside sim.run: code under test spawns "git" through conduit on routed.io().
 ```
+<!-- END GENERATED -->
 
 The suite runs conduit's own children, terminals, signals, timed waits and
 `Reaper` this way too, and checks that one seed makes one run.

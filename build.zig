@@ -307,6 +307,23 @@ pub fn dev(b: *std.Build, tools: type) void {
         examples_step.dependOn(&run.step);
         check_step.dependOn(&example.step);
     }
+    // A project's test of its own code over a simulation, built as its build makes it.
+    const simulated = b.addTest(.{
+        .name = "simulated-example",
+        .root_module = b.createModule(.{
+            .root_source_file = p.path("examples/simulated.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = link_libc,
+            .imports = &.{
+                .{ .name = "conduit", .module = module },
+                .{ .name = "conduit.testing", .module = test_module.import_table.get("conduit.testing").? },
+                .{ .name = "shakedown", .module = shakedown.module("shakedown") },
+            },
+        }),
+    });
+    examples_step.dependOn(&b.addRunArtifact(simulated).step);
+    check_step.dependOn(&simulated.step);
     test_step.dependOn(examples_step);
 
     //=====================================================================
@@ -364,6 +381,7 @@ pub fn dev(b: *std.Build, tools: type) void {
 /// directory is not reproducible from the manifest alone.
 const example_sources = [_][]const u8{
     "examples/usage.zig",
+    "examples/children.zig",
 };
 
 /// The options file spawn.zig reads: whether every spawn forks and execs.

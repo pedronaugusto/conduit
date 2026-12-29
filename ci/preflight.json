@@ -9,6 +9,26 @@
       "imports": [
         "conduit"
       ]
+    },
+    "zig build docs -- run": {
+      "source": "examples/children.zig",
+      "region": "run",
+      "imports": []
+    },
+    "zig build docs -- input": {
+      "source": "examples/children.zig",
+      "region": "input",
+      "imports": []
+    },
+    "zig build docs -- record": {
+      "source": "examples/children.zig",
+      "region": "record",
+      "imports": []
+    },
+    "zig build docs -- simulated": {
+      "source": "examples/simulated.zig",
+      "region": "simulated",
+      "imports": []
     }
   },
   "checks": ["check-containment"],
