@@ -27,6 +27,7 @@ const Orphans = @import("../orphans.zig").Orphans;
 const supervisor = @import("../supervisor.zig");
 const lineage = @import("../lineage.zig");
 const signals = @import("signals.zig");
+const spin = @import("../spin.zig");
 const aegis = @import("aegis");
 
 const held = tty.held;
@@ -38,9 +39,11 @@ pub const testing_hook = if (builtin.is_test) struct {
     /// A signal the fork child sends itself, before anything else it does.
     pub var early: std.atomic.Value(u32) = .init(0);
     /// `.lost`: a supervisor's identity cannot be read, for want of a
-    /// descriptor.
+    /// descriptor. `.late`: it is read once the supervisor has ended.
     pub var identity: aegis.Atomic(Identity) = .init(.read);
-    pub const Identity = enum(u8) { read, lost };
+    pub const Identity = enum(u8) { read, lost, late };
+    /// The error number a supervisor cannot prepare its scope for, or zero.
+    pub var unprepared: std.atomic.Value(u32) = .init(0);
 
     fn inChild(sys: door.System) void {
         const number = early.load(.acquire);
@@ -161,11 +164,8 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     held.close(io, report[1]);
     plan.closeChildSide(io);
 
-    var watched = watchStarted(sys, io, options, pid, go, supervised) catch |err| {
-        discard(sys, pid);
-        closePipes(io, report[0..1], go);
-        return err;
-    };
+    var watched = watchStarted(sys, io, options, pid, go, supervised) catch |err|
+        return endUnwatched(sys, io, pid, report[0], go, err);
     errdefer if (watched.tracker) |owned| owned.destroy(io);
 
     const outcome = readReport(sys, report[0], pid);
@@ -278,10 +278,16 @@ const Watched = struct {
     exit_watch: ?reactor.Process,
 };
 
+const WatchError = SpawnError || error{
+    /// The supervisor had ended by the time it was looked at. The report pipe
+    /// says why.
+    SupervisorEnded,
+};
+
 /// The watch, then the word to go on. The reading end of the go pipe is
 /// still open while the byte is written, so the write cannot meet a pipe
 /// with no reader however the child has fared. On an error the caller ends
-/// the child and closes the pipes.
+/// the child and closes the pipes (`endUnwatched`).
 fn watchStarted(
     sys: door.System,
     io: std.Io,
@@ -289,7 +295,7 @@ fn watchStarted(
     pid: posix.pid_t,
     go: ?[2]posix.fd_t,
     supervised: bool,
-) SpawnError!Watched {
+) WatchError!Watched {
     aegis.assert.invariant(pid > 0, "pid > 0");
     var tracker: ?*lineage.Tracker = null;
     if (comptime lineage.supported) if (options.descendants == .contain) {
@@ -309,6 +315,21 @@ fn watchStarted(
         held.close(io, ends[0]);
     }
     return .{ .tracker = tracker, .supervisor = identity, .forks = forks, .exit_watch = exit_watch };
+}
+
+/// Ends the child of a `watchStarted` that failed, closes the pipes, and says
+/// what the spawn returns.
+fn endUnwatched(sys: door.System, io: std.Io, pid: posix.pid_t, report: posix.fd_t, go: ?[2]posix.fd_t, err: WatchError) SpawnError {
+    discard(sys, pid);
+    // With the go pipe closed the root ends too, if there is one, and the
+    // report pipe with it.
+    closePipes(io, &.{}, go);
+    defer held.close(io, report);
+    return switch (err) {
+        // It wrote why before it ended.
+        error.SupervisorEnded => if (readReport(sys, report, pid).failure) |record| record.toError() else error.Unexpected,
+        else => |e| e,
+    };
 }
 
 /// What the fork child execs, built in the parent: between `fork` and
@@ -430,13 +451,10 @@ fn superviseFromForkChild(
     terminal: ?posix.fd_t,
 ) posix.pid_t {
     _ = sys.call(c.close, .{ends[0]});
+    if (builtin.is_test) if (testing_hook.unprepared.load(.monotonic) != 0) unprepared(sys, report, @fromBackingInt(@intCast(testing_hook.unprepared.load(.monotonic))));
     const prepared = switch (if (comptime builtin.target.os.tag == .linux) supervisor.prepare(sys) else supervisor.prepareFreeBsd(sys)) {
         .ready => |prepared| prepared,
-        .failed => |errno| {
-            const record: Failure = .{ .stage = .supervisor, .errno = @backingInt(errno) };
-            _ = sys.call(c.write, .{ report, std.mem.asBytes(&record), @sizeOf(Failure) });
-            sys.call(c._exit, .{127});
-        },
+        .failed => |errno| unprepared(sys, report, errno),
     };
     const root_parent = sys.call(c.getpid, .{});
     // The root runs once this process's copy of its terminal is closed: the
@@ -467,14 +485,25 @@ fn superviseFromForkChild(
     return root_parent;
 }
 
+/// Ends a supervisor that cannot prepare its scope, having said why.
+fn unprepared(sys: door.System, report: posix.fd_t, errno: posix.E) noreturn {
+    const record: Failure = .{ .stage = .supervisor, .errno = @backingInt(errno) };
+    _ = sys.call(c.write, .{ report, std.mem.asBytes(&record), @sizeOf(Failure) });
+    sys.call(c._exit, .{127});
+}
+
 /// The supervisor just started at `pid`.
-fn supervisorIdentity(sys: door.System, pid: posix.pid_t) SpawnError!supervisor.Identity {
-    if (builtin.is_test and testing_hook.identity.load(.monotonic) == .lost) return error.SystemResources;
+fn supervisorIdentity(sys: door.System, pid: posix.pid_t) WatchError!supervisor.Identity {
+    if (builtin.is_test) switch (testing_hook.identity.load(.monotonic)) {
+        .read => {},
+        .lost => return error.SystemResources,
+        .late => while (exit.ask(sys, .of(pid)) == .running) spin.yield(),
+    };
     const start = tree.startTimeOf(sys, pid) catch |err| switch (err) {
         error.Unsupported => return error.Unexpected,
         error.SystemResources => |e| return e,
     };
-    return .{ .pid = pid, .start = start orelse return error.Unexpected };
+    return .{ .pid = pid, .start = start orelse return error.SupervisorEnded };
 }
 
 /// Closes the parent's ends of the report pipe in `report` and both ends of

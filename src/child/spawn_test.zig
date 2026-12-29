@@ -1917,6 +1917,29 @@ fn cgroupExists(path: [:0]const u8) bool {
     return c.access(path, 0) == 0;
 }
 
+test "a contained spawn says why its supervisor could not prepare, however soon that ended" {
+    if (!supervisor.supported) return error.SkipZigTest;
+    const hook = child_posix.testing_hook;
+    defer hook.identity.store(.read, .monotonic);
+    defer hook.unprepared.store(0, .monotonic);
+    for ([_]struct { posix.E, Child.SpawnError }{
+        .{ .MFILE, error.ProcessFdQuotaExceeded },
+        .{ .NOMEM, error.SystemResources },
+        .{ .NOSYS, error.Unsupported },
+    }) |case| for ([_]hook.Identity{ .read, .late }) |identity| {
+        const refused, const said = case;
+        hook.unprepared.store(@backingInt(refused), .monotonic);
+        hook.identity.store(identity, .monotonic);
+        const spawned = Child.spawn(gpa, io, .{ .argv = &.{"/bin/true"}, .stdio = .ignore, .descendants = .contain });
+        if (spawned) |started| {
+            var child = started;
+            defer child.deinit(io);
+            reap(&child, io);
+            return error.TestSpawnSucceeded;
+        } else |err| try testing.expectEqual(said, err);
+    };
+}
+
 test "a contained child whose spawn fails after its fork never runs its program" {
     if (!supervisor.supported) return error.SkipZigTest;
     const identity = &child_posix.testing_hook.identity;
