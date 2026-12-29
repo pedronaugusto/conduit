@@ -952,8 +952,12 @@ const HeldTree = struct {
         var quiet: u8 = 0;
         for (0..looks_max) |_| {
             for (tree.processes.items) |*process| _ = process.signal(.STOP);
-            // glint-ignore: Z026 -- a look without memory for it proves nothing: the tree is left unproven, as one never settled is
-            quiet = if ((tree.look() catch break) == 0) quiet + 1 else 0;
+            const found: ?usize = tree.look() catch |err| switch (err) {
+                error.OutOfMemory => null,
+            };
+            // A look without memory for it proves nothing: the tree stays
+            // unproven, as one that never settles does.
+            quiet = if ((found orelse break) == 0) quiet + 1 else 0;
             if (quiet == 2) return;
         }
         tree.unproven = true;
