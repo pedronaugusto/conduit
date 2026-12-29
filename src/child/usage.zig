@@ -3,6 +3,7 @@
 //! said, and this says it in one unit.
 const std = @import("std");
 const builtin = @import("builtin");
+const aegis = @import("aegis");
 const libc = @import("libc");
 const windows = std.os.windows;
 
@@ -46,8 +47,8 @@ pub fn ofRusage(used: *const libc.Rusage) Usage {
 }
 
 fn ofParts(seconds: i64, microseconds: i64) std.Io.Duration {
-    const whole: std.Io.Duration = .fromSeconds(seconds);
-    return .{ .nanoseconds = whole.nanoseconds + std.Io.Duration.fromMicroseconds(microseconds).nanoseconds };
+    const whole = seconds *| std.time.us_per_s;
+    return aegis.units.Duration(.microsecond, i64).fromRaw(whole +| microseconds).toIoDuration();
 }
 
 /// `ru_maxrss` in bytes: Darwin counts it in them, Linux and the BSDs in KiB.
@@ -69,7 +70,7 @@ pub fn ofProcessTimes(kernel: windows.FILETIME, user: windows.FILETIME, peak_mem
 /// A span Windows counts in steps of 100 nanoseconds, in two halves.
 fn ofTicks(span: windows.FILETIME) std.Io.Duration {
     const ticks = (@as(u64, span.dwHighDateTime) << 32) | span.dwLowDateTime;
-    return .{ .nanoseconds = @as(i96, ticks) * 100 };
+    return aegis.units.Duration(.nanosecond, i96).fromRaw(@as(i96, ticks) * 100).toIoDuration();
 }
 
 test "a peak is in bytes whatever the system counts in" {

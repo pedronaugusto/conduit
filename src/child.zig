@@ -2589,7 +2589,7 @@ pub const Child = struct {
         var kernel: windows.FILETIME = undefined;
         var user: windows.FILETIME = undefined;
         if (sys.call(win32.GetProcessTimes, .{ child.state.spawned, &created, &ended, &kernel, &user }) == .FALSE) return null;
-        // glint-ignore: Z026 -- a peak the system does not say is null, and the times stand without it
+        // A peak the system does not say is null, and the times stand without it.
         const held: ?memory_impl.Memory = memory_impl.of(sys, child.state.spawned) catch null;
         return usage_impl.ofProcessTimes(kernel, user, if (held) |memory_held| memory_held.peak else null);
     }
