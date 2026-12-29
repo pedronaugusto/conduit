@@ -389,6 +389,38 @@ test "a leaderless Linux group keeps the child its leader started" {
     }
 }
 
+test "a captured process is alive until its pidfd says otherwise, whatever interrupts or refuses the question" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Interrupted = struct {
+        var asked: usize = 0;
+        pub fn ready(_: door.System, _: *[1]posix.pollfd) usize {
+            asked += 1;
+            return if (asked == 1) failure(.INTR) else 0;
+        }
+        fn failure(err: linux.E) usize {
+            return @bitCast(-@as(isize, @backingInt(err)));
+        }
+    };
+    const Refused = struct {
+        pub fn ready(_: door.System, _: *[1]posix.pollfd) usize {
+            return Interrupted.failure(.NOMEM);
+        }
+    };
+    const Ended = struct {
+        pub fn ready(_: door.System, fds: *[1]posix.pollfd) usize {
+            fds[0].revents = posix.POLL.IN;
+            return 1;
+        }
+    };
+    Interrupted.asked = 0;
+    const process: access.LinuxProcess = .{ .pid = 1, .pidfd = -1, .sys = leave() };
+    try std.testing.expect(access.aliveWith(&process, Interrupted));
+    try std.testing.expectEqual(@as(usize, 2), Interrupted.asked);
+    try std.testing.expect(access.aliveWith(&process, Refused));
+    try std.testing.expect(!access.aliveWith(&process, Ended));
+}
+
 test "a stat record is of a process that has ended by its state and its count of threads" {
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const Case = struct { state: u8, threads: u8, ended: bool };

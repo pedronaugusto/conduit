@@ -1305,10 +1305,28 @@ const LinuxProcess = struct {
     /// Whether the process has not ended. A pidfd becomes readable when its
     /// process exits, reaped or not.
     pub fn alive(process: *const LinuxProcess) bool {
-        const sys = process.sys;
+        return process.aliveWith(PidfdPoll);
+    }
+
+    const PidfdPoll = struct {
+        fn ready(sys: door.System, fds: *[1]posix.pollfd) usize {
+            return sys.call(std.os.linux.poll, .{ fds, 1, 0 });
+        }
+    };
+
+    fn aliveWith(process: *const LinuxProcess, comptime System: type) bool {
         var fds = [_]posix.pollfd{.{ .fd = process.pidfd, .events = posix.POLL.IN, .revents = 0 }};
-        const rc = sys.call(std.os.linux.poll, .{ &fds, 1, 0 });
-        return door.linuxErrno(rc) == .SUCCESS and rc == 0;
+        while (true) {
+            const rc = System.ready(process.sys, &fds);
+            return switch (door.linuxErrno(rc)) {
+                .SUCCESS => rc == 0,
+                // A signal is waiting for this thread, and says nothing of the
+                // process.
+                .INTR => continue,
+                // Only a readable pidfd says that its process has ended.
+                else => true,
+            };
+        }
     }
 
     pub fn deinit(process: *LinuxProcess) void {
@@ -2221,6 +2239,7 @@ pub const test_access = if (builtin.is_test) struct {
     pub const processRelationLinux = fixtureProcessRelationLinux;
     pub const parseLinuxStat = fixtureParseLinuxStat;
     pub const ended = fixtureEnded;
+    pub const aliveWith = fixtureAliveWith;
     pub const captureStartedProcess = fixtureCaptureStartedProcess;
     pub const killHeld = fixtureKillHeld;
     pub const ProcBsdInfo = FixtureProcBsdInfo;
@@ -2261,6 +2280,7 @@ const FixtureLinuxRelation = LinuxRelation;
 const fixtureProcessRelationLinux = processRelationLinux;
 const fixtureParseLinuxStat = parseLinuxStat;
 const fixtureEnded = LinuxRelation.ended;
+const fixtureAliveWith = LinuxProcess.aliveWith;
 const fixtureCaptureStartedProcess = captureStartedProcess;
 const fixtureKillHeld = killHeld;
 const FixtureProcBsdInfo = ProcBsdInfo;
