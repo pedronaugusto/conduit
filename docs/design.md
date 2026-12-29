@@ -256,6 +256,12 @@ guess. The start time on FreeBSD is counted from the boot: the kernel keeps it
 by the wall clock, and a clock that is set would make a running child look like
 another.
 
+A Linux process has ended when its last thread has. The state in its `stat` is
+the main thread's alone, `Z` too once that one has left with `pthread_exit` and
+the others run on, so the state is read with the count of threads beside it, in
+one place for every reader. Darwin and FreeBSD keep a state of the whole
+process, which needs no such rule.
+
 The text of a record is one line in one form, and the parser takes that form
 alone, with an end mark that says the line is whole. A tolerant reader is wrong
 for something that kills: a cut line that still read as a record would name

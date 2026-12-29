@@ -10,6 +10,7 @@ const posix = std.posix;
 const windows = std.os.windows;
 const win32 = @import("win32");
 const freebsd = @import("freebsd.zig");
+const cgroups = @import("cgroup.zig");
 
 /// What a process holds now and the most it has held since it started, in
 /// bytes, each system's own measure of it:
@@ -60,7 +61,55 @@ fn linuxMemory(sys: door.System, pid: posix.pid_t) Error!Memory {
     const end = prefix.len + std.fmt.printInt(path_buffer[prefix.len..], pid, 10, .lower, .{});
     path_buffer[end..][0..suffix.len].* = suffix.*;
     path_buffer[end + suffix.len] = 0;
-    const path = path_buffer[0 .. end + suffix.len :0];
+    var status = try statusAt(sys, path_buffer[0 .. end + suffix.len :0]);
+    return status.end() catch |err| switch (err) {
+        // The main thread has ended and holds no memory. Others may run on, and
+        // the memory is theirs.
+        error.ProcessEnded => return if (status.threads > 1) otherThreadsMemory(sys, pid) else err,
+        else => return err,
+    };
+}
+
+/// The memory of a process whose main thread has ended, from any thread that
+/// still has it: it is the whole process's in each.
+fn otherThreadsMemory(sys: door.System, pid: posix.pid_t) Error!Memory {
+    var path_buffer: [64]u8 = undefined;
+    const tasks = std.mem.printSentinel(&path_buffer, "/proc/{d}/task", .{pid}, 0) catch return error.Unexpected;
+    const dir = sys.callVariadic(c.open, .{ tasks, std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
+    if (dir < 0) return switch (door.cErrno(@as(c_int, -1))) {
+        .NOENT, .SRCH => error.ProcessEnded,
+        else => error.Unexpected,
+    };
+    defer _ = sys.call(c.close, .{dir});
+    var entries: [1024]u8 align(@alignOf(std.os.linux.dirent64)) = undefined;
+    while (true) {
+        const rc = sys.call(std.os.linux.getdents64, .{ dir, &entries, entries.len });
+        switch (door.linuxErrno(rc)) {
+            .SUCCESS => {},
+            .NOENT, .SRCH => return error.ProcessEnded,
+            else => return error.Unexpected,
+        }
+        if (rc == 0) return error.ProcessEnded;
+        var names: cgroups.Dirents = .{ .bytes = entries[0..rc] };
+        while (names.next()) |name| {
+            const tid = cgroups.pidOf(name) orelse continue;
+            const path = std.mem.printSentinel(&path_buffer, "/proc/{d}/task/{d}/status", .{ pid, tid }, 0) catch return error.Unexpected;
+            return threadMemory(sys, path) catch |err| switch (err) {
+                // This thread has ended too.
+                error.ProcessEnded => continue,
+                else => return err,
+            };
+        }
+    }
+}
+
+fn threadMemory(sys: door.System, path: [:0]const u8) Error!Memory {
+    var status = try statusAt(sys, path);
+    return status.end();
+}
+
+/// The status file at `path`, read to its end.
+fn statusAt(sys: door.System, path: [:0]const u8) Error!LinuxStatus {
     const fd = sys.callVariadic(c.open, .{ path, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
     if (fd < 0) return switch (door.cErrno(fd)) {
         .NOENT, .SRCH => error.ProcessEnded,
@@ -77,16 +126,19 @@ fn linuxMemory(sys: door.System, pid: posix.pid_t) Error!Memory {
             if (door.cErrno(n) == .INTR) continue;
             return if (door.cErrno(n) == .SRCH) error.ProcessEnded else error.Unexpected;
         }
-        if (n == 0) return status.end();
+        if (n == 0) return status;
         try status.take(text[0..@intCast(n)]);
     }
 }
 
 /// The two lines of a Linux `/proc/<pid>/status`, in KiB, from its text in
-/// pieces cut anywhere. A zombie's status has neither: its memory is gone.
+/// pieces cut anywhere. The status of a thread that has ended has neither: it
+/// holds no memory any more.
 pub const LinuxStatus = struct {
     current: ?u64 = null,
     peak: ?u64 = null,
+    /// How many threads the process has.
+    threads: u64 = 1,
     /// The start of the line being read: all of either line wanted, whose
     /// longest is a name, a number and a unit. Of a longer line the rest is
     /// dropped as it comes.
@@ -118,6 +170,10 @@ pub const LinuxStatus = struct {
     fn endLine(status: *LinuxStatus) Error!void {
         const line = status.line[0..status.len];
         status.len = 0;
+        if (std.mem.cutPrefix(u8, line, "Threads:")) |number| {
+            status.threads = std.fmt.parseInt(u64, std.mem.trim(u8, number, " \t"), 10) catch return error.Unexpected;
+            return;
+        }
         const slot = if (std.mem.startsWith(u8, line, "VmRSS:")) &status.current else if (std.mem.startsWith(u8, line, "VmHWM:")) &status.peak else return;
         var fields = std.mem.tokenizeAny(u8, line[6..], " \t");
         const kib = std.fmt.parseInt(u64, fields.next() orelse return error.Unexpected, 10) catch return error.Unexpected;

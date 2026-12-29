@@ -520,8 +520,25 @@ const LinuxRelation = struct {
     ppid: posix.pid_t,
     pgrp: posix.pid_t,
     session: posix.pid_t,
+    /// Field 20: how many threads the process has, those that have ended and
+    /// are not yet gone among them; null in a record that stops short of it.
+    threads: ?u64 = null,
     /// Field 22: when the process started, in clock ticks after boot.
     start: ?u64 = null,
+
+    /// Whether the process has ended: the one rule for every reader of the
+    /// record, and what a pidfd says too. The state is the main thread's alone.
+    /// `X` and `x` are a process being taken down after its reap. `Z` is a main
+    /// thread that has ended, and with it the process only where it is the
+    /// last: one that left with `pthread_exit` stays `Z` while the others run
+    /// on.
+    fn ended(relation: LinuxRelation) bool {
+        return switch (relation.state) {
+            'X', 'x' => true,
+            'Z' => (relation.threads orelse 1) <= 1,
+            else => false,
+        };
+    }
 };
 
 fn processRelationLinux(sys: door.System, pid: posix.pid_t) ?LinuxRelation {
@@ -554,13 +571,16 @@ fn parseLinuxStat(text: []const u8) ?LinuxRelation {
     const ppid = std.fmt.parseInt(posix.pid_t, fields.next() orelse return null, 10) catch return null;
     const pgrp = std.fmt.parseInt(posix.pid_t, fields.next() orelse return null, 10) catch return null;
     const session = std.fmt.parseInt(posix.pid_t, fields.next() orelse return null, 10) catch return null;
-    // Fields 7 to 21, then 22, the start time. A record that stops short of
-    // it still names the process's relations.
+    // Fields 7 to 21, the count of threads among them, then 22, the start
+    // time. A record that stops short of them still names the process's
+    // relations.
+    var threads: ?u64 = null;
     var start: ?u64 = null;
-    for (7..22) |_| {
-        if (fields.next() == null) break;
+    for (7..22) |number| {
+        const field = fields.next() orelse break;
+        if (number == 20) threads = std.fmt.parseInt(u64, field, 10) catch null;
     } else start = std.fmt.parseInt(u64, fields.next() orelse "", 10) catch null;
-    return .{ .state = state[0], .ppid = ppid, .pgrp = pgrp, .session = session, .start = start };
+    return .{ .state = state[0], .ppid = ppid, .pgrp = pgrp, .session = session, .threads = threads, .start = start };
 }
 
 /// An adopted process as it was when it was taken in.
@@ -604,7 +624,8 @@ pub const StartTimeError = error{
 /// clock moves both.
 ///
 /// `null` when there is no such process, or it has ended and waits to be
-/// reaped: a zombie runs nothing. `error.Unsupported` on every other system,
+/// reaped: a zombie runs nothing. One whose main thread has ended while others
+/// run on has not. `error.Unsupported` on every other system,
 /// where there is no cheap way to ask.
 pub const startTime = if (builtin.target.os.tag != .windows) startTimeImpl else @compileError("startTime is POSIX-only");
 
@@ -632,7 +653,7 @@ pub fn startOf(sys: door.System, pid: posix.pid_t) StartTimeError!?Start {
     switch (builtin.target.os.tag) {
         .linux => {
             const relation = (relationLinux(sys, pid) catch return error.SystemResources) orelse return null;
-            return .{ .time = relation.start orelse return null, .ended = relation.state == 'Z' or relation.state == 'X' };
+            return .{ .time = relation.start orelse return null, .ended = relation.ended() };
         },
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
             const entry = (try DarwinEntry.of(sys, pid)) orelse return null;
@@ -1070,7 +1091,7 @@ pub fn signalGroupByNumber(sys: door.System, group: posix.pid_t, leader: posix.p
             defer process.deinit();
             const relation = (try relationLinux(sys, pid)) orelse continue;
             if (relation.pgrp != group or relation.start == null or relation.start.? < since or
-                relation.state == 'Z' or relation.state == 'X') continue;
+                relation.ended()) continue;
             // The proc path could now name a successor. The pidfd cannot:
             // an ended capture refuses the signal instead of reaching it.
             if (process.signal(sig)) reached += 1;
@@ -2029,8 +2050,7 @@ fn membersLinux(sys: door.System, pgid: posix.pid_t, leader: posix.pid_t) Member
             const pid = pidOf(name) orelse continue;
             if (pid == leader) continue;
             const relation = processRelationLinux(sys, pid) orelse continue;
-            // `Z` has ended and waits for its parent; `X` is being torn down.
-            if (relation.pgrp == pgid and relation.state != 'Z' and relation.state != 'X') return .others;
+            if (relation.pgrp == pgid and !relation.ended()) return .others;
         }
     }
 }
@@ -2200,6 +2220,7 @@ pub const test_access = if (builtin.is_test) struct {
     pub const LinuxRelation = FixtureLinuxRelation;
     pub const processRelationLinux = fixtureProcessRelationLinux;
     pub const parseLinuxStat = fixtureParseLinuxStat;
+    pub const ended = fixtureEnded;
     pub const captureStartedProcess = fixtureCaptureStartedProcess;
     pub const killHeld = fixtureKillHeld;
     pub const ProcBsdInfo = FixtureProcBsdInfo;
@@ -2239,6 +2260,7 @@ const fixtureCollectLinux = collectLinux;
 const FixtureLinuxRelation = LinuxRelation;
 const fixtureProcessRelationLinux = processRelationLinux;
 const fixtureParseLinuxStat = parseLinuxStat;
+const fixtureEnded = LinuxRelation.ended;
 const fixtureCaptureStartedProcess = captureStartedProcess;
 const fixtureKillHeld = killHeld;
 const FixtureProcBsdInfo = ProcBsdInfo;

@@ -389,6 +389,65 @@ test "a leaderless Linux group keeps the child its leader started" {
     }
 }
 
+test "a stat record is of a process that has ended by its state and its count of threads" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const Case = struct { state: u8, threads: u8, ended: bool };
+    for ([_]Case{
+        .{ .state = 'S', .threads = 1, .ended = false },
+        .{ .state = 'Z', .threads = 1, .ended = true },
+        .{ .state = 'Z', .threads = 0, .ended = true },
+        // The main thread has ended, and another runs on.
+        .{ .state = 'Z', .threads = 2, .ended = false },
+        .{ .state = 'X', .threads = 0, .ended = true },
+        .{ .state = 'x', .threads = 0, .ended = true },
+    }) |case| {
+        var text: [128]u8 = undefined;
+        const relation = parseLinuxStat(try std.mem.print(&text, "12 (a) {c} 7 9 9 0 -1 4194560 100 0 0 0 3 1 0 0 20 0 {d} 0 987654 4096", .{ case.state, case.threads })).?;
+        try std.testing.expectEqual(@as(?u64, 987654), relation.start);
+        try std.testing.expectEqual(case.ended, access.ended(relation));
+    }
+    // A record that stops at the session.
+    try std.testing.expect(access.ended(parseLinuxStat("12 (a) Z 7 9 9").?));
+}
+
+test "a process whose main thread has ended runs until its last thread does, by every word for it" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const Child = @import("child.zig").Child;
+    for ([_]bool{ false, true }) |recorded| {
+        var child = try Child.spawn(testing.allocator, io, .{
+            .argv = &.{ test_options.tree_fixture, "--main-thread-ends" },
+            .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
+            .detach = true,
+        });
+        defer child.deinit(io);
+        defer reap(&child, io);
+        const pid = child.state.spawned.pid();
+        var buffer: [32]u8 = undefined;
+        var output = child.stdoutFile().?.reader(io, &buffer);
+        try testing.expectEqualStrings("running", (try output.interface.takeDelimiter('\n')).?);
+        const deadline: Deadline = .in(io, .fromSeconds(5));
+        while (access.processRelationLinux(leave(), pid).?.state != 'Z') {
+            if (deadline.remainingMs(io) == 0) return error.TestMainThreadDidNotEnd;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+
+        const since = (try startTime(io, pid)) orelse return error.TestProcessTakenForEnded;
+        try testing.expectEqual(Members.others, members(leave(), pid, 0));
+        try testing.expect((try child.memory()).current > 0);
+        if (recorded) {
+            try testing.expectEqual(EndedStarted.ended, try endStarted(io, leave(), pid, since, .literal("20ms")));
+            _ = try child.wait(io);
+        } else {
+            try testing.expectEqual(@as(usize, 1), try signalGroupByNumber(leave(), pid, 0, since, .CONT));
+            child.closeStdin(io);
+            try testing.expectEqual(Child.Term{ .exited = 7 }, try child.wait(io));
+        }
+        try testing.expectEqual(@as(?u64, null), try startTime(io, pid));
+    }
+}
+
 test "a captured process keeps its identity across exec" {
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;

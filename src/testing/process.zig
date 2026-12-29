@@ -16,6 +16,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const args = try init.minimal.args.toSlice(gpa);
     if (args.len > 1 and std.mem.eql(u8, args[1], "--daemon")) return daemonTree(init, args);
+    if (builtin.target.os.tag == .linux and args.len > 1 and std.mem.eql(u8, args[1], "--main-thread-ends")) return mainThreadEnds();
     if (builtin.target.os.tag != .windows) return posixTree(init, args.len > 1 and std.mem.eql(u8, args[1], "--fail-report"));
     if (args.len > 1 and std.mem.eql(u8, args[1], "--middle")) {
         const id = try daemonWindows(init, args[0], false);
@@ -56,6 +57,23 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [64]u8 = undefined;
     const report = try std.mem.print(&buffer, "pid {d}.\n", .{process.dwProcessId});
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
+}
+
+/// Goes on in a second thread, which says so and ends the process with 7 when
+/// its input ends, and ends the first by itself, as `pthread_exit` does.
+fn mainThreadEnds() !void {
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run() void {
+            const c = std.c;
+            _ = c.write(1, "running\n", 8);
+            var byte: [1]u8 = undefined;
+            while (c.read(0, &byte, 1) < 0) {}
+            c._exit(7);
+        }
+    }.run, .{});
+    thread.detach();
+    // The system call, which ends this thread and no other.
+    std.os.linux.exit(0);
 }
 
 fn posixTree(init: std.process.Init, fail_report: bool) !void {
