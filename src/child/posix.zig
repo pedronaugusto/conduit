@@ -37,6 +37,10 @@ pub const testing_hook = if (builtin.is_test) struct {
     pub var forks: std.atomic.Value(u32) = .init(0);
     /// A signal the fork child sends itself, before anything else it does.
     pub var early: std.atomic.Value(u32) = .init(0);
+    /// `.lost`: a supervisor's identity cannot be read, for want of a
+    /// descriptor.
+    pub var identity: aegis.Atomic(Identity) = .init(.read);
+    pub const Identity = enum(u8) { read, lost };
 
     fn inChild(sys: door.System) void {
         const number = early.load(.acquire);
@@ -292,7 +296,7 @@ fn watchStarted(
         tracker = try lineage.Tracker.start(io, sys, pid);
     };
     errdefer if (tracker) |owned| owned.destroy(io);
-    const identity: ?supervisor.Identity = if (supervised) supervisorIdentity(sys, pid) orelse return error.Unexpected else null;
+    const identity: ?supervisor.Identity = if (supervised) try supervisorIdentity(sys, pid) else null;
     var exit_watch = exit.open(io, .of(pid));
     errdefer if (exit_watch) |*watch| watch.close(io);
     var forks: tree.Forks = .none;
@@ -463,13 +467,14 @@ fn superviseFromForkChild(
     return root_parent;
 }
 
-/// The supervisor just started at `pid`; `null` when its start cannot be
-/// read.
-fn supervisorIdentity(sys: door.System, pid: posix.pid_t) ?supervisor.Identity {
-    return .{
-        .pid = pid,
-        .start = (tree.startTimeOf(sys, pid) catch null) orelse return null,
+/// The supervisor just started at `pid`.
+fn supervisorIdentity(sys: door.System, pid: posix.pid_t) SpawnError!supervisor.Identity {
+    if (builtin.is_test and testing_hook.identity.load(.monotonic) == .lost) return error.SystemResources;
+    const start = tree.startTimeOf(sys, pid) catch |err| switch (err) {
+        error.Unsupported => return error.Unexpected,
+        error.SystemResources => |e| return e,
     };
+    return .{ .pid = pid, .start = start orelse return error.Unexpected };
 }
 
 /// Closes the parent's ends of the report pipe in `report` and both ends of
@@ -684,11 +689,13 @@ fn childMain(
     // Before the descriptors are placed, which may write over a low one, and
     // after the work above, which gives the parent the time it needs: the
     // byte is usually there by now. End of file is a parent that is gone,
-    // and the child goes on as it would have without a watch.
+    // and the child goes on as it would have without a watch. The root of a
+    // supervised child does not: its spawn has failed, or nobody is left to
+    // answer for it, and it ends before its program is run.
     if (go) |ends| {
-        var byte: [1]u8 = undefined;
-        while (sys.call(c.read, .{ ends[0], &byte, 1 }) < 0 and door.cErrno(@as(c_int, -1)) == .INTR) {}
+        const told = readGo(sys, ends[0]);
         _ = sys.call(c.close, .{ends[0]});
+        if (comptime supervisor.supported) if (options.descendants == .contain and !told) sys.call(c._exit, .{127});
     }
 
     if (!placeDescriptors(sys, plan, exec.extras)) bail(sys, report, .descriptors);
@@ -722,6 +729,16 @@ fn childMain(
     if (exec.cwd) |dir| if (sys.call(c.chdir, .{dir}) != 0) bail(sys, report, .chdir);
 
     execCandidates(sys, exec, report, replacement);
+}
+
+/// Waits for the parent's word to go on: false at the end of the pipe instead.
+fn readGo(sys: door.System, fd: posix.fd_t) bool {
+    var byte: [1]u8 = undefined;
+    while (true) {
+        const n = sys.call(c.read, .{ fd, &byte, 1 });
+        if (n < 0 and door.cErrno(@as(c_int, -1)) == .INTR) continue;
+        return n == 1;
+    }
 }
 
 /// The signal a contained child or one given `parent_death_signal` gets when

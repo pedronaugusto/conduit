@@ -393,6 +393,12 @@ so, since no call takes it away. A contained child is reaped by its
 supervisor, which sends the root's numbers with its status, so the supervisor's
 own are not in them.
 
+**A contained program runs only for a spawn that got that far.** The root waits
+on a pipe for this process's word, and where the pipe ends instead, since the
+spawn failed after the fork or this process is gone, the root ends too. A
+supervisor that cannot begin writes why before it ends, and the spawn returns
+that, whether or not it was still there to be looked at.
+
 **A quoted line is for reading and for pasting.** `quoted(argv)` writes a
 command as a POSIX shell would take it back, one line whatever is in it, for a
 log or an error message. It is the same on every system, since a log is read

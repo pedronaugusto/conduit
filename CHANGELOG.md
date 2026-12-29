@@ -44,6 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux a process whose main thread has ended while others run on, as after `pthread_exit`, is running: `startTime` and `captureStarted` find it, `Record.end` ends it, its group is not empty, and `Child.memory` gives its memory.
 - On Linux a signal that is waiting for the calling thread no longer makes `CapturedPid.alive` false for a process that runs, and `Record.end` and `Child.kill` no longer pass one over for it.
 - On Linux a process group whose members could not be read for want of a descriptor is not taken for an empty one: `Reaper` with `end_tree` keeps to its grace, and `Record.end` does not say that the group is gone.
+- On Linux and FreeBSD a program spawned with `.descendants = .contain` never runs when `Child.spawn` returns an error, and a shortage met as its supervisor is recorded is `error.SystemResources`.
 
 ## [0.13.2] - 2026-12-28
 

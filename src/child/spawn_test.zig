@@ -50,6 +50,7 @@ const windows = std.os.windows;
 const placeMasterForTest = @import("../pty.zig").placeMasterForTest;
 const spawn_path = @import("posix/spawn.zig");
 const child_posix = @import("posix.zig");
+const supervisor = @import("../supervisor.zig");
 const child_windows = @import("windows.zig");
 
 /// How long any one test will wait for a child to say or do something before
@@ -1914,6 +1915,34 @@ fn expectGone(pid: posix.pid_t) !void {
 
 fn cgroupExists(path: [:0]const u8) bool {
     return c.access(path, 0) == 0;
+}
+
+test "a contained child whose spawn fails after its fork never runs its program" {
+    if (!supervisor.supported) return error.SkipZigTest;
+    const identity = &child_posix.testing_hook.identity;
+    identity.store(.lost, .monotonic);
+    defer identity.store(.read, .monotonic);
+    const ends = try conduit.pipe(io, .{});
+    defer _ = c.close(ends[0]);
+    const spawned = Child.spawn(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "echo ran" },
+        .stdio = .{ .streams = .{
+            .stdin = .ignore,
+            .stdout = .{ .file = .of(.{ .handle = ends[1], .flags = .{ .nonblocking = false } }) },
+            .stderr = .ignore,
+        } },
+        .descendants = .contain,
+    });
+    _ = c.close(ends[1]);
+    if (spawned) |started| {
+        var child = started;
+        defer child.deinit(io);
+        reap(&child, io);
+        return error.TestSpawnSucceeded;
+    } else |err| try testing.expectEqual(error.SystemResources, err);
+    // Its end is the end of this pipe, and nothing was written before it.
+    var said: [8]u8 = undefined;
+    try testing.expectEqual(@as(isize, 0), c.read(ends[0], &said, said.len));
 }
 
 test "a child with a cgroup of its own is born in it, with no fork, where the C library can say so" {
