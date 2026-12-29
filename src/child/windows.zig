@@ -68,7 +68,8 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
         break :map try Child.channelEnviron(arena, options.environ, end, tty.Channel.valueOf(&text, handle));
     } else null;
     const environment: ?[*:0]const u16 = if (if (with_channel) |*map| map else options.environ) |map| env: {
-        const block = try map.createWindowsBlock(arena, .{});
+        const ordered = try inSystemOrder(arena, map);
+        const block = try ordered.createWindowsBlock(arena, .{});
         break :env block.slice.ptr;
     } else null;
 
@@ -128,6 +129,69 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
 
     plan.closeChildSide(io);
     return started(sys, state, options, information, job, &plan);
+}
+
+/// `map` with its variables in the order the system keeps an environment in,
+/// and which a block given to `CreateProcessW` has to be in: by name, whatever
+/// its case, in Unicode's order.
+fn inSystemOrder(arena: Allocator, map: *const std.process.Environ.Map) Allocator.Error!std.process.Environ.Map {
+    var ordered = try map.clone(arena);
+    ordered.array_hash_map.sort(ByName{ .names = ordered.array_hash_map.keys() });
+    return ordered;
+}
+
+const ByName = struct {
+    names: []const []const u8,
+
+    pub fn lessThan(by: ByName, a: usize, b: usize) bool {
+        return nameOrder(by.names[a], by.names[b]) == .lt;
+    }
+};
+
+/// How two names stand to each other in WTF-16, each unit upper-cased as the
+/// system compares names.
+fn nameOrder(a: []const u8, b: []const u8) std.math.Order {
+    var left = std.unicode.Wtf8View.initUnchecked(a).iterator();
+    var right = std.unicode.Wtf8View.initUnchecked(b).iterator();
+    while (true) {
+        const x = left.nextCodepoint() orelse return if (right.nextCodepoint() == null) .eq else .lt;
+        const y = right.nextCodepoint() orelse return .gt;
+        const order = std.math.order(unitsOf(x), unitsOf(y));
+        if (order != .eq) return order;
+    }
+}
+
+/// A code point's one or two WTF-16 units as a number that orders as they do.
+fn unitsOf(codepoint: u21) u32 {
+    if (std.math.cast(u16, codepoint)) |unit| return @as(u32, windows.toUpperWtf16(unit)) << 16;
+    const past = codepoint - 0x10000;
+    return ((0xD800 + @as(u32, past >> 10)) << 16) | (0xDC00 + @as(u32, past & 0x3FF));
+}
+
+test "a child's environment is in the system's order: by name, whatever its case" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var map: std.process.Environ.Map = .init(arena);
+    for ([_][]const u8{ "windir", "_LAST", "Path", "b", "PATHEXT", "ComSpec", "A" }) |name| try map.put(name, name);
+    const ordered = try inSystemOrder(arena, &map);
+    const expected = [_][]const u8{ "A", "b", "ComSpec", "Path", "PATHEXT", "windir", "_LAST" };
+    try testing.expectEqual(expected.len, ordered.count());
+    for (expected, ordered.keys(), ordered.values()) |want, name, value| {
+        try testing.expectEqualStrings(want, name);
+        try testing.expectEqualStrings(want, value);
+    }
+    // Found by name as before, and the caller's is as it was.
+    try testing.expectEqualStrings("Path", ordered.get("Path").?);
+    try testing.expectEqualStrings("windir", map.keys()[0]);
+
+    // A drive's current directory comes first.
+    try testing.expectEqual(.lt, nameOrder("=C:", "A"));
+    try testing.expectEqual(.eq, nameOrder("\u{e9}t\u{e9}", "\u{c9}T\u{c9}"));
+    // Two units, which begin below the last of the ones that are one.
+    try testing.expectEqual(.lt, nameOrder("\u{10000}", "\u{ff21}"));
+    try testing.expectEqual(.lt, nameOrder("\u{10000}", "\u{10001}"));
 }
 
 /// What `CreateProcessW` is told about the child besides its streams and its
