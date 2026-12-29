@@ -117,6 +117,8 @@ pub fn environ() [*:null]const ?[*:0]const u8 {
 const no_variables: [0:null]?[*:0]const u8 = .{};
 /// The system directory (Windows), read from the process's shared data.
 pub const systemDirectory = std.os.windows.getSystemDirectoryWtf16Le;
+/// A WTF-16 unit in upper case, as the system compares names (Windows).
+pub const upperUnit = std.os.windows.toUpperWtf16;
 
 /// The type of parameter `n` of the binding's function `function`: what a
 /// `callVariadic` argument in a fixed place is written as.

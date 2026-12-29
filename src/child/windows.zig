@@ -163,7 +163,7 @@ fn nameOrder(a: []const u8, b: []const u8) std.math.Order {
 
 /// A code point's one or two WTF-16 units as a number that orders as they do.
 fn unitsOf(codepoint: u21) u32 {
-    if (std.math.cast(u16, codepoint)) |unit| return @as(u32, windows.toUpperWtf16(unit)) << 16;
+    if (std.math.cast(u16, codepoint)) |unit| return @as(u32, door.upperUnit(unit)) << 16;
     const past = codepoint - 0x10000;
     return ((0xD800 + @as(u32, past >> 10)) << 16) | (0xDC00 + @as(u32, past & 0x3FF));
 }
