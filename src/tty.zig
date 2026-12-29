@@ -237,8 +237,16 @@ pub fn rawMode(io: std.Io, handle: Handle) RawModeError!Saved {
 /// layout, which is smaller than glibc's `struct termios`, and the C
 /// library's `tcgetattr` would write past the end of it.
 fn getTermios(sys: door.System, handle: Handle) posix.TermiosGetError!posix.termios {
-    if (!is_linux) return sys.call(posix.tcgetattr, .{handle});
     var term = std.mem.zeroes(posix.termios);
+    if (!is_linux) while (true) {
+        switch (door.cErrno(sys.call(system.tcgetattr, .{ handle, &term }))) {
+            .SUCCESS => return term,
+            .INTR => continue,
+            // A device that is no terminal answers as its driver does: Darwin's /dev/null with NODEV.
+            .NOTTY, .BADF, .NODEV, .NXIO, .INVAL => return error.NotATerminal,
+            else => |err| return door.unexpectedErrno(err),
+        }
+    };
     while (true) {
         switch (door.linuxErrno(sys.callVariadic(std.os.linux.ioctl, .{ handle, std.os.linux.T.CGETS, @intFromPtr(&term) }))) { // safe: the address of a local termios the ioctl writes, alive across it
             .SUCCESS => return term,
