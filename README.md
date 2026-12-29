@@ -11,7 +11,7 @@ it.
 Requires Zig 0.17.1.
 
 ```sh
-zig fetch --save "git+https://github.com/pedronaugusto/conduit#v0.13.2"
+zig fetch --save "git+https://github.com/pedronaugusto/conduit#v0.14.0"
 ```
 
 ```zig

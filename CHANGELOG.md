@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
 ### Breaking
 
 - `Child.SpawnError` has `InvalidBatchArgument` and `PriorityFailed` and no longer `UnsupportedBatchFile`, and with it `Child.spawn`, `conduit.run`, `conduit.RunError`, `conduit.spawnShell`, `conduit.SpawnShellError`, `Shell.SpawnError` and `Child.execError`: a batch file is run now, and what is refused is an argument that cannot reach it unchanged. Migration: a switch on one of them names the new ones, and a program that looked for the old one to run `cmd.exe` itself gives the script as `argv[0]`.
@@ -29,7 +31,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - On Windows a bare name with no extension is looked for with those of `PATHEXT` that a process starts from, `.com`, `.exe`, `.bat` and `.cmd`, in its order, by `Child.spawn`, `conduit.run` and `conduit.findProgram`: `npm` is `npm.cmd`. It was looked for with `.exe` alone. `findProgram` gives the path of a batch file, where it gave null. A spawn with no environment of its own is searched for by conduit too, in the same places as Windows did.
 - On Windows `Child.spawn`, `conduit.run` and `conduit.findProgram` leave the current directory out of the search where `NoDefaultCurrentDirectoryInExePath` is set in the child's environment, and find an app execution alias, as the Store's `python.exe` is. A program's path longer than Windows takes is `error.NameTooLong` from a spawn, and `null` from `findProgram`.
-- Pins reactor 0.12.0: on Windows a task of its runtime has a stack of 2 MiB, and the search for a program, asked on the task itself where the runtime has no threads for blocking calls, fits it in a Debug build.
 - On Windows a task of reactor's runtime has a stack of 2 MiB, and the search for a program, asked on the task itself where the runtime has no threads for blocking calls, fits it in a Debug build.
 - Pins aegis 0.7.0 and reactor 0.13.0.
 - On Windows an empty entry of `PATH` is no directory to `Child.spawn`, `conduit.run` and `conduit.findProgram`. The current directory is searched before `PATH` as before, and with `NoDefaultCurrentDirectoryInExePath` set only where an entry names it, as `.` does.
@@ -1393,7 +1394,8 @@ First release. Requires Zig 0.16.0. POSIX only: Linux, macOS, the BSDs.
   terminal ioctls on a descriptor, for either end of a pair or for the
   program's own standard input.
 
-[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.11.2...HEAD
+[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/pedronaugusto/conduit/compare/v0.13.2...v0.14.0
 [0.11.2]: https://github.com/pedronaugusto/conduit/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/pedronaugusto/conduit/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/pedronaugusto/conduit/compare/v0.10.6...v0.11.0
