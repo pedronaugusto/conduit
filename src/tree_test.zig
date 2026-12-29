@@ -6,6 +6,7 @@ fn leave() door.System {
     return door.of(std.testing.io).?;
 }
 const reap = @import("testing/support.zig").reap;
+const Descriptors = @import("testing/support.zig").Descriptors;
 const builtin = @import("builtin");
 const posix = std.posix;
 const c = std.c;
@@ -419,6 +420,25 @@ test "a captured process is alive until its pidfd says otherwise, whatever inter
     try std.testing.expectEqual(@as(usize, 2), Interrupted.asked);
     try std.testing.expect(access.aliveWith(&process, Refused));
     try std.testing.expect(!access.aliveWith(&process, Ended));
+}
+
+test "a group that cannot be read for want of a descriptor is not taken for empty" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+    const Child = @import("child.zig").Child;
+    var child = try Child.spawn(testing.allocator, testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "read x" },
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .ignore, .stderr = .ignore } },
+        .detach = true,
+    });
+    defer child.deinit(testing.io);
+    defer reap(&child, testing.io);
+    // One for `/proc`, and none for what is in it.
+    const descriptors: Descriptors = try .leave(1);
+    const found = members(leave(), child.state.pgid.?, 0);
+    descriptors.restore();
+    try testing.expectEqual(Members.unknown, found);
+    try testing.expectEqual(Members.others, members(leave(), child.state.pgid.?, 0));
 }
 
 test "a stat record is of a process that has ended by its state and its count of threads" {

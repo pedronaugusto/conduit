@@ -2067,7 +2067,7 @@ fn membersLinux(sys: door.System, pgid: posix.pid_t, leader: posix.pid_t) Member
         while (names.next()) |name| {
             const pid = pidOf(name) orelse continue;
             if (pid == leader) continue;
-            const relation = processRelationLinux(sys, pid) orelse continue;
+            const relation = (relationLinux(sys, pid) catch return .unknown) orelse continue;
             if (relation.pgrp == pgid and !relation.ended()) return .others;
         }
     }
