@@ -165,11 +165,11 @@ test "input the terminal no longer takes ends the input alone, and what the chil
         .{ .at = .{ .nth = .{ .call = .file_write_streaming, .n = 1 } }, .fault = .{ .fail = error.InputOutput } },
     } });
     defer refused.deinit();
-    // The child is told once that write has been made, however slow the
+    // The child is told once that write has been refused, however slow the
     // machine, and beside the plan.
     const Teller = struct {
-        fn tell(plain: std.Io, faults: *const shakedown.FaultIo, master: std.Io.File) std.Io.Cancelable!void {
-            while (faults.count(.file_write_streaming) == 0) try std.Io.sleep(plain, .fromMilliseconds(1), .awake);
+        fn tell(plain: std.Io, faults: *shakedown.FaultIo, master: std.Io.File) std.Io.Cancelable!void {
+            while (faults.fired().len == 0) try std.Io.sleep(plain, .fromMilliseconds(1), .awake);
             handles.writeStreamingAll(plain, master, "now\n") catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => std.log.err("the child could not be told to speak: {t}", .{err}),
