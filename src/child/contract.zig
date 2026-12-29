@@ -953,6 +953,10 @@ pub const OutputOptions = struct {
     /// was read of it kept: nothing was dropped, and it is not truncated. It
     /// starts at the child's end, however fast the grandchild writes; what the
     /// child had written by then is read even when it is zero.
+    ///
+    /// A Windows pseudoconsole is the exception: the console host writes what
+    /// a program put on its screen in its own time, which may be after the
+    /// program has ended, so a drain of zero there may lose the last of it.
     drain: std.Io.Duration = .fromSeconds(1),
 };
 
