@@ -29,6 +29,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows `Child.spawn`, `conduit.run` and `conduit.findProgram` leave the current directory out of the search where `NoDefaultCurrentDirectoryInExePath` is set in the child's environment, and find an app execution alias, as the Store's `python.exe` is. A program's path longer than Windows takes is `error.NameTooLong` from a spawn, and `null` from `findProgram`.
 - Pins reactor 0.12.0: on Windows a task of its runtime has a stack of 2 MiB, and the search for a program, asked on the task itself where the runtime has no threads for blocking calls, fits it in a Debug build.
 
+### Fixed
+
+- On Windows `rawMode` and `restore` throw away keys typed and not read, on the console's input handle, as they do on POSIX.
+
 ## [0.13.2] - 2026-12-28
 
 ### Changed

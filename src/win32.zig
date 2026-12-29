@@ -475,6 +475,9 @@ pub const disable_newline_auto_return: windows.DWORD = 0x0008;
 pub extern "kernel32" fn PeekConsoleInputW(handle: windows.HANDLE, buffer: *anyopaque, capacity: windows.DWORD, read_count: *windows.DWORD) callconv(.winapi) windows.BOOL;
 pub extern "kernel32" fn ReadConsoleInputW(handle: windows.HANDLE, buffer: *anyopaque, capacity: windows.DWORD, read_count: *windows.DWORD) callconv(.winapi) windows.BOOL;
 
+/// Throws away every record of an input buffer that nobody has read.
+pub extern "kernel32" fn FlushConsoleInputBuffer(hConsoleInput: windows.HANDLE) callconv(.winapi) windows.BOOL;
+
 pub extern "kernel32" fn GetConsoleMode(
     hConsoleHandle: windows.HANDLE,
     lpMode: *windows.DWORD,

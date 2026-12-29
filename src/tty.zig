@@ -196,6 +196,9 @@ pub const RawModeError = error{
 ///   `DISABLE_NEWLINE_AUTO_RETURN`, so what a child writes through a
 ///   pseudoconsole is rendered rather than printed.
 ///
+/// Input nobody read is thrown away first, on Windows when the handle is the
+/// input one: what was typed before the call was meant for what came before.
+///
 /// The change applies to the terminal, not to the handle, so it outlives the
 /// process unless `restore` is called. Callers should pair the two with
 /// `defer`.
@@ -277,16 +280,16 @@ pub const RestoreError = RawModeError;
 
 /// Puts back the attributes `rawMode` captured, at once.
 ///
-/// On POSIX pending input is discarded first, so a key pressed while the
-/// terminal was raw, or a late answer to a question, is not delivered to the
-/// program that follows; the output is not waited for, so a terminal that has
+/// Pending input is discarded first, on Windows with the input handle, so a
+/// key pressed while the terminal was raw, or a late answer to a question, is
+/// not delivered to the program that follows; the output is not waited for, so a terminal that has
 /// stopped reading cannot hold the caller here. What was written is already
 /// queued and goes either way. Allocates nothing, which makes it safe on a
-/// panic's way out. Windows has no equivalent flush, and the mode change
-/// takes effect on the next read.
+/// panic's way out. On Windows the mode change takes effect on the next read.
 pub fn restore(io: std.Io, handle: Handle, saved: Saved) RestoreError!void {
     const sys = door.of(io) orelse return error.Unsupported;
     if (is_windows) {
+        if (saved.kind == .input) discardInput(sys, handle);
         if (sys.call(win32.SetConsoleMode, .{ handle, saved.mode }) == .FALSE) return consoleError(sys, RestoreError);
         return;
     }
@@ -295,8 +298,14 @@ pub fn restore(io: std.Io, handle: Handle, saved: Saved) RestoreError!void {
 }
 
 /// Throws away what the terminal sent that nobody read, without waiting on
-/// the output. POSIX only; a handle that is not a terminal is left alone.
+/// the output. On Windows `handle` is the console's input one. A handle that
+/// is not a terminal is left alone, and a terminal that will not do it is no
+/// reason to keep its mode: the callers go on.
 fn discardInput(sys: door.System, handle: Handle) void {
+    if (is_windows) {
+        _ = sys.call(win32.FlushConsoleInputBuffer, .{handle});
+        return;
+    }
     const sys_t = posix.T;
     if (@hasDecl(sys_t, "CFLSH")) {
         // TCIFLUSH, which is zero on every Linux architecture.
@@ -737,6 +746,7 @@ fn rawModeWindows(sys: door.System, handle: Handle) RawModeError!Saved {
             win32.enable_quick_edit_mode)) |
             win32.enable_virtual_terminal_input | win32.enable_extended_flags;
 
+    if (!is_screen_buffer) discardInput(sys, handle);
     if (sys.call(win32.SetConsoleMode, .{ handle, raw }) == .FALSE) return consoleError(sys, RawModeError);
     return .{
         .mode = mode,
