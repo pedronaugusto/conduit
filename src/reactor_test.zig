@@ -9,6 +9,7 @@ const reap = support.reap;
 const Watchdog = support.Watchdog;
 const reactor = @import("reactor");
 const conduit = @import("conduit.zig");
+const test_options = @import("conduit_test_options");
 const Deadline = @import("deadline.zig").Deadline;
 
 const is_windows = builtin.target.os.tag == .windows;
@@ -390,4 +391,69 @@ test "a terminal end closed before its output is read holds up no task of a runt
     defer host.deinit();
     try host.run(unreadThenRead);
     try host.run(unreadThenClosed);
+}
+
+/// A console whose client never stops writing, its output unread until the
+/// pipe is full and the console's host waits.
+fn flooded(io: std.Io, pty: *Pty) !Child {
+    var child = try Child.spawn(std.testing.allocator, io, .{
+        .argv = &.{ test_options.input_fixture, "flood" },
+        .stdio = .{ .pty = pty },
+    });
+    errdefer child.deinit(io);
+    errdefer reap(&child, io);
+    try io.sleep(.fromSeconds(1), .awake);
+    return child;
+}
+
+fn closedFull(io: std.Io) !void {
+    var pty = try Pty.open(std.testing.allocator, io, .{});
+    defer pty.close(io);
+    var child = try flooded(io, &pty);
+    defer child.deinit(io);
+    defer reap(&child, io);
+    pty.close(io);
+}
+
+test "a pseudoconsole with its output unread closes on a runtime with one thread" {
+    if (!is_windows) return error.SkipZigTest;
+    var watchdog: Watchdog = .init(@src(), 20_000);
+    try watchdog.start(std.testing.io);
+    defer watchdog.deinit(std.testing.io);
+    // With threads for the calls that wait, and with none at all.
+    for ([_]reactor.Runtime.Options{ .{ .workers = 0 }, .{ .workers = 0, .offload = .none } }) |options| {
+        const host = try Host.startWith(options);
+        defer host.deinit();
+        try host.run(closedFull);
+    }
+}
+
+fn readToEnd(io: std.Io, file: std.Io.File) void {
+    var buffer: [4096]u8 = undefined;
+    while (true) _ = file.readStreaming(io, &.{&buffer}) catch return;
+}
+
+fn readBeside(io: std.Io) !void {
+    var pty = try Pty.open(std.testing.allocator, io, .{});
+    defer pty.close(io);
+    var child = try flooded(io, &pty);
+    defer child.deinit(io);
+    defer reap(&child, io);
+    // It has not run yet: only what waits below can let it.
+    var reading = try io.concurrent(readToEnd, .{ io, pty.readFile() });
+    defer reading.cancel(io);
+    try pty.resize(io, .{ .rows = 50, .cols = 160 });
+    try std.testing.expectEqual(50, (try pty.size(io)).rows);
+    pty.closeSlave(io);
+    reading.await(io);
+}
+
+test "a task reads a pseudoconsole while another resizes and closes it, on a runtime with one thread" {
+    if (!is_windows) return error.SkipZigTest;
+    var watchdog: Watchdog = .init(@src(), 20_000);
+    try watchdog.start(std.testing.io);
+    defer watchdog.deinit(std.testing.io);
+    const host = try Host.startWith(.{ .workers = 0 });
+    defer host.deinit();
+    try host.run(readBeside);
 }

@@ -69,12 +69,12 @@ On Linux the output stays until it is read.
 **On Windows the master has to be read.** The console host writes into a pipe
 this process holds the other end of, and both `ResizePseudoConsole` and
 `ClosePseudoConsole` wait for the host, so a program that has stopped reading
-can block in either. The pipes have room for a repaint of a large window, and
-`Pty.close` reads the master itself: a drain on a task of its own, started
-before the console is closed and joined after, which the host's exit ends. The
-terminal end goes first either way; only a `std.Io` with no task to give drops
-the master ends first instead, so that the host's last write fails rather than
-waits.
+can block in either. The pipes have room for a repaint of a large window. Both
+calls go through `reactor.blocking`, so on a runtime the task that reads the
+master goes on while another waits in one. `Pty.close` needs no reader: it drops
+the master ends first, so that the host's last write fails rather than waits.
+A drain on a task of its own would need a thread free to run it, and there may
+be none.
 
 **Stop a reader before closing what it reads.** A task reading the master or a
 child's pipe is cancelled, or reads to the end, and is joined before

@@ -34,6 +34,7 @@ const std = @import("std");
 const door = @import("door");
 const libc = @import("libc");
 const aegis = @import("aegis");
+const reactor = @import("reactor");
 const posix = std.posix;
 const c = std.c;
 const windows = std.os.windows;
@@ -251,7 +252,8 @@ pub const Pty = struct {
     /// through the console API it already uses; there is no signal to miss. The
     /// console host repaints its viewport into the output pipe as part of it, so
     /// **a program that has stopped reading the master can block here**: a resize
-    /// is not a small write, and a pipe nobody drains fills up.
+    /// is not a small write, and a pipe nobody drains fills up. A task that reads
+    /// it goes on meanwhile, as beside `closeSlave`.
     ///
     /// Safe to call from another task while the master is being read or written.
     /// That is what makes window-size forwarding possible at all — see `Proxy`.
@@ -272,9 +274,7 @@ pub const Pty = struct {
             defer accepted.deinit(io);
             const slave = pty.slave orelse return error.Unexpected;
             const sys = pty.sys orelse return error.Unexpected;
-            if (sys.call(win32.ResizePseudoConsole, .{ slave, new_size.toCoord() }) != win32.ok) {
-                return error.Unexpected;
-            }
+            if (try besideTasks(io, resizeConsole, .{ sys, slave, new_size }) != win32.ok) return error.Unexpected;
             accepted.value().* = new_size;
             return;
         }
@@ -353,73 +353,29 @@ pub const Pty = struct {
     /// Idempotent, and correct after `closeSlave` or `closeMaster`: a closed end
     /// is `null` and is not closed twice.
     ///
-    /// The terminal end goes first on both systems, which is the order that lets a
+    /// On POSIX the terminal end goes first, which is the order that lets a
     /// reader of the master see the stream finish.
     ///
-    /// On Windows that order needs something the caller should not have to supply.
-    /// `ClosePseudoConsole` does not return until the console host has gone, and
-    /// the host does not go until it has flushed what the client last wrote into a
-    /// pipe this process holds the reading end of — so if nothing is reading, the
-    /// host waits on a write that cannot complete and this call waits on the host.
-    /// It has no deadline of its own; a run of this package's own suite met it
-    /// about one time in two.
-    ///
-    /// So `close` reads the master itself: a drain that throws away what it gets,
-    /// started before the console is closed and joined after, which the host's own
-    /// exit ends by closing its end of the pipe.
+    /// On Windows a pseudoconsole's master goes first. `ClosePseudoConsole` does
+    /// not return until the console host has gone, and the host does not go until
+    /// it has flushed what the client last wrote into a pipe this process holds
+    /// the reading end of: with that end open and nobody reading it, the host
+    /// waits on a write that cannot complete, this call waits on the host, and
+    /// neither wait has a deadline. With the end closed the host's write fails,
+    /// and it goes. What nobody read is thrown away.
     ///
     /// A reader of the caller's is stopped and joined before this, not left
     /// running across it: see `closeMaster`. A caller that wants the last of the
     /// output reads until it has it — on POSIX, `closeSlave` first and read to the
     /// end — and then stops its reader and calls this.
     pub fn close(pty: *Pty, io: std.Io) void {
-        if (is_windows and !pty.simulated) return pty.closeWindows(io);
-        pty.closeSlave(io);
-        pty.closeMaster(io);
-    }
-
-    fn closeWindows(pty: *Pty, io: std.Io) void {
-        const read_handle = pty.read;
-        if (pty.slave == null or read_handle == null) {
-            // Nothing to drain, or nothing to drain it with.
+        if (is_windows and !pty.simulated) {
             pty.closeMaster(io);
             pty.closeSlave(io);
             return;
         }
-
-        var drain: std.Io.Group = .init;
-        drain.concurrent(io, drainMaster, .{ io, pty.readEnd(read_handle.?) }) catch {
-            // No task to be had. Dropping the master ends first is then the only
-            // way the host's last write can fail rather than wait, and a `std.Io`
-            // with no concurrency to offer would have nowhere to put a reader
-            // either.
-            pty.closeMaster(io);
-            pty.closeSlave(io);
-            return;
-        };
         pty.closeSlave(io);
-        // The host has gone, so its end of the pipe is closed and the drain has
-        // finished; this joins it.
-        drain.cancel(io);
         pty.closeMaster(io);
-    }
-
-    /// Reads the master and throws it away, so the console host has somewhere to
-    /// put what it flushes on its way out.
-    fn drainMaster(io: std.Io, f: std.Io.File) std.Io.Cancelable!void {
-        var buffer: [4096]u8 = undefined;
-        while (true) {
-            _ = handles.readStreaming(io, f, &.{&buffer}) catch |err| switch (err) {
-                // `close` joins the drain by cancelling it.
-                error.Canceled => return error.Canceled,
-                // The host has gone and its end with it: nothing is left to drain.
-                error.EndOfStream => return,
-                // Any other failure ends the drain as the host's going does:
-                // the close it serves goes on, and a read that failed has
-                // nothing left to take.
-                else => return,
-            };
-        }
     }
 
     /// Closes the terminal end only.
@@ -457,9 +413,12 @@ pub const Pty = struct {
     /// the console host has flushed what it last wrote, and the host flushes into
     /// a pipe this process holds the reading end of. So a program that has stopped
     /// reading waits for a write that cannot complete, and a program whose child
-    /// is still running waits for the child. `close` supplies the reading itself
-    /// and is the call to prefer; the child is the caller's, and `Child.killWait`
-    /// is how it is done.
+    /// is still running waits for the child. `close` lets go of the reading end
+    /// first and is the call to prefer; the child is the caller's, and
+    /// `Child.killWait` is how it is done. On a reactor runtime the call is made
+    /// on a thread for such calls, so the task that reads goes on meanwhile; a
+    /// runtime with neither those (`offload = .none`) nor workers has nothing to
+    /// read with until it returns.
     pub fn closeSlave(pty: *Pty, io: std.Io) void {
         defer if (is_windows) pty.releaseGeometry();
         if (pty.simulated_slave) |handle| {
@@ -469,7 +428,13 @@ pub const Pty = struct {
         const slave = pty.slave orelse return;
         pty.slave = null;
         if (is_windows) {
-            if (pty.sys) |sys| sys.call(win32.ClosePseudoConsole, .{slave});
+            const sys = pty.sys orelse return;
+            // The console is let go of whether or not the caller is canceled.
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            besideTasks(io, closeConsole, .{ sys, slave }) catch |err| switch (err) {
+                error.Canceled => unreachable, // unreachable: a cancel is held back meanwhile
+            };
             return;
         }
         // A pair whose master is gone has nothing left to read: its close waits for nobody.
@@ -478,6 +443,29 @@ pub const Pty = struct {
             if (pty.closing != null) return;
         };
         held.close(io, slave);
+    }
+
+    fn closeConsole(sys: door.System, console: Slave) void {
+        sys.call(win32.ClosePseudoConsole, .{console});
+    }
+
+    fn resizeConsole(sys: door.System, console: Slave, new_size: Size) win32.Hresult {
+        return sys.call(win32.ResizePseudoConsole, .{ console, new_size.toCoord() });
+    }
+
+    /// A call that waits for the console host, which may itself wait for a task
+    /// of this process to read the master: made where it holds up no task, on a
+    /// reactor runtime's thread for calls that wait, and on the caller's own
+    /// thread on any other `Io`. `error.Canceled` only when it was not made.
+    fn besideTasks(io: std.Io, function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) std.Io.Cancelable!@typeInfo(@TypeOf(function)).@"fn".return_type.? {
+        while (true) return reactor.blocking(io, .wait, function, args) catch |err| switch (err) {
+            error.Canceled => error.Canceled,
+            // Every such thread is taken: the call was not made, and is once one is free.
+            error.ConcurrencyUnavailable => {
+                try io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+        };
     }
 
     /// Private: the terminal end closed here, at once, for a child that has it
@@ -562,8 +550,8 @@ pub const Pty = struct {
     /// reports it as a race on the descriptor. Cancel the task and join it, or let
     /// its read end and join it — on POSIX a read of the master ends once
     /// `closeSlave` has been called and every process on the terminal is gone —
-    /// and close afterwards. On Windows `close` reads the master itself while the
-    /// console host goes, so no reader of the caller's has to stay for it.
+    /// and close afterwards. On Windows `close` needs no reader for the console
+    /// host to go.
     pub fn closeMaster(pty: *Pty, io: std.Io) void {
         defer if (is_windows) pty.releaseGeometry();
         // The same handle twice on POSIX, so it is closed once.
@@ -852,8 +840,7 @@ pub const Pty = struct {
         var pty = try Pty.open(std.testing.allocator, std.testing.io, .{ .rows = 30, .cols = 100 });
         defer pty.close(io);
         // Registered after the close, so it runs before it: the reader is stopped
-        // before the file it reads is closed (see `closeMaster`), and `close`
-        // reads the master itself on Windows while the console host goes.
+        // before the file it reads is closed (see `closeMaster`).
         var drain: Drain = .{};
         defer drain.deinit(io);
         try drain.start(io, pty.readFile());
