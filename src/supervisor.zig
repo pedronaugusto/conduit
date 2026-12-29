@@ -19,6 +19,7 @@ const linux = std.os.linux;
 const Child = @import("child/contract.zig");
 const builtin = @import("builtin");
 const freebsd = @import("freebsd.zig");
+const signals = @import("child/signals.zig");
 
 /// Whether a contained child is started under a supervisor here.
 pub const supported = builtin.target.os.tag == .linux or freebsd.supported;
@@ -134,28 +135,24 @@ pub fn prepare(sys: door.System) Preparation {
     // Leave the application's signal group before starting anything it owns.
     const session_error = door.linuxErrno(sys.call(linux.setsid, .{}));
     if (session_error != .SUCCESS) return .{ .failed = session_error };
+    // A supervisor never execs, so the handlers it inherited go here, while
+    // every signal is still held back from the fork; and what came before it
+    // left the application's group was not for this scope.
+    signals.reset(sys, .dropped);
     // Every catchable asynchronous stop is consumed through signalfd. Keep
     // harmless notifications at their default disposition; KILL and STOP
-    // cannot be caught. This mask is installed before resetting handlers.
+    // cannot be caught.
     var mask = door.linuxSigfillset();
     inline for (.{ linux.SIG.KILL, linux.SIG.STOP, linux.SIG.CONT, linux.SIG.WINCH, linux.SIG.URG }) |sig| door.linuxSigdelset(&mask, sig);
     const mask_error = door.linuxErrno(sys.call(linux.sigprocmask, .{ linux.SIG.SETMASK, &mask, null }));
     if (mask_error != .SUCCESS) return .{ .failed = mask_error };
-    // A supervisor never execs: inherited handlers must be reset here too.
-    var number: u32 = 1;
-    while (number < linux.NSIG) : (number += 1) {
-        const sig: posix.SIG = @fromBackingInt(@intCast(number));
-        if (sig == .KILL or sig == .STOP) continue;
-        const action: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = door.sigemptyset(), .flags = 0 };
-        _ = sys.call(c.sigaction, .{ sig, &action, null });
-    }
     const attribute_error = door.linuxErrno(sys.call(linux.prctl, .{ @backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0 }));
     if (attribute_error != .SUCCESS) return .{ .failed = attribute_error };
-    const signals = sys.call(linux.signalfd, .{ -1, &mask, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK });
-    if (door.linuxErrno(signals) != .SUCCESS) return .{ .failed = door.linuxErrno(signals) };
+    const wakes = sys.call(linux.signalfd, .{ -1, &mask, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK });
+    if (door.linuxErrno(wakes) != .SUCCESS) return .{ .failed = door.linuxErrno(wakes) };
     const children = sys.callVariadic(c.open, .{ "/proc/thread-self/children", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
     if (children < 0) return .{ .failed = door.cErrno(@as(c_int, -1)) };
-    return .{ .ready = .{ .signals = @intCast(signals), .children = children } };
+    return .{ .ready = .{ .signals = @intCast(wakes), .children = children } };
 }
 
 /// Retain only this scope's channels. No caller stream or unrelated child
@@ -253,29 +250,23 @@ pub fn run(sys: door.System, root: posix.pid_t, commands: posix.fd_t, detached: 
     sys.call(c._exit, .{0});
 }
 
-/// FreeBSD's `prepare`: the session, the mask and handlers as on Linux, then
+/// FreeBSD's `prepare`: the session, the handlers and mask as on Linux, then
 /// the reaper, and a kqueue that every catchable signal wakes (SIGCHLD among
 /// them): a kqueue records a signal sent to a process that blocks it. The
 /// kqueue is `signals`; FreeBSD has no `children` file.
 pub fn prepareFreeBsd(sys: door.System) Preparation {
     if (sys.call(c.setsid, .{}) < 0) return .{ .failed = door.cErrno(@as(c_int, -1)) };
+    signals.reset(sys, .dropped);
     var mask = door.sigfillset();
     inline for (.{ posix.SIG.KILL, posix.SIG.STOP, posix.SIG.CONT, posix.SIG.WINCH, posix.SIG.URG }) |sig| door.sigdelset(&mask, sig);
     if (sys.call(c.sigprocmask, .{ c.SIG.SETMASK, &mask, null }) != 0) return .{ .failed = door.cErrno(@as(c_int, -1)) };
-    var number: u32 = 1;
-    while (number < 128) : (number += 1) {
-        const sig: posix.SIG = @fromBackingInt(@intCast(number));
-        if (sig == .KILL or sig == .STOP) continue;
-        const action: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = door.sigemptyset(), .flags = 0 };
-        _ = sys.call(c.sigaction, .{ sig, &action, null });
-    }
     const reaper_error = freebsd.acquireReaper(sys);
     if (reaper_error != .SUCCESS) return .{ .failed = reaper_error };
     const queue = sys.call(c.kqueue, .{});
     if (queue < 0) return .{ .failed = door.cErrno(@as(c_int, -1)) };
     var changes: [31]c.Kevent = undefined;
     var count: usize = 0;
-    number = 1;
+    var number: u32 = 1;
     while (number < 32) : (number += 1) {
         const sig: posix.SIG = @fromBackingInt(@intCast(number));
         if (sig == .KILL or sig == .STOP or sig == .CONT or sig == .WINCH or sig == .URG) continue;

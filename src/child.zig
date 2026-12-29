@@ -307,7 +307,9 @@ pub const Child = struct {
     /// at its default action. `execve` on its own resets neither a blocked signal
     /// nor an ignored one, so without this a program started from, say, a shell's
     /// background job would inherit an ignored `SIGINT` and be deaf to Ctrl-C on
-    /// its own terminal.
+    /// its own terminal. No signal handler of this process's runs in the child: a
+    /// signal that reaches it before the program does acts by default, and one
+    /// for this process's group is not a `detach`ed child's.
     pub fn spawn(gpa: Allocator, io: std.Io, options: SpawnOptions) SpawnError!Child {
         if (options.argv.len == 0) return error.InvalidArgv;
         // An argument is passed on as a string that ends at a NUL: the child

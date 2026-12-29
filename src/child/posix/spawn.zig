@@ -341,10 +341,8 @@ fn describe(sys: door.System, attr: *Attr, options: SpawnOptions, session: bool,
     if (sys.call(libc.posix_spawnattr_setflags, .{ attr, @bitCast(flags) }) != 0) return error.Unexpected;
 
     // The same clean slate the fork child is given, said as two attributes.
-    // Every signal back at its default action rather than only the ignored
-    // ones, which comes to the same thing: `execve` resets a signal the parent
-    // had a handler for, and leaves an ignored one ignored. The two that
-    // cannot be caught cannot be reset either.
+    // Every signal back at its default action, an ignored one among them. The
+    // two that cannot be caught cannot be reset either.
     var defaults = door.sigfillset();
     door.sigdelset(&defaults, .KILL);
     door.sigdelset(&defaults, .STOP);

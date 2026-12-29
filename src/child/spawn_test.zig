@@ -5363,6 +5363,50 @@ test "a fork spawn resets an ignored real-time signal in the child" {
     try testing.expectEqual(Child.Term{ .signal = signal }, try waitWithin(&child));
 }
 
+test "a signal between the fork and the program is the program's own, and none of this process's handlers sees it" {
+    if (is_windows) return error.SkipZigTest;
+    const Handler = struct {
+        var seen: std.atomic.Value(u32) = .init(0);
+        fn see(_: posix.SIG) callconv(.c) void {
+            _ = seen.fetchAdd(1, .monotonic);
+        }
+    };
+    Handler.seen.store(0, .monotonic);
+    const handled: posix.Sigaction = .{ .handler = .{ .handler = Handler.see }, .mask = posix.sigemptyset(), .flags = 0 };
+    var saved: posix.Sigaction = undefined;
+    posix.sigaction(.USR1, &handled, &saved);
+    defer posix.sigaction(.USR1, &saved, null);
+    const fork_path: ForkPath = .take();
+    defer fork_path.deinit();
+    const early = &child_posix.testing_hook.early;
+    defer early.store(0, .release);
+
+    // In this process's group the signal is the child's as much as this
+    // process's; one with a group of its own had not left this one yet.
+    for ([_]Child.SpawnOptions{
+        .{ .argv = &.{ "/bin/sh", "-c", "exit 7" }, .stdio = .ignore },
+        .{ .argv = &.{ "/bin/sh", "-c", "exit 7" }, .stdio = .ignore, .detach = true },
+        .{ .argv = &.{ "/bin/sh", "-c", "exit 7" }, .stdio = .ignore, .detach = true, .descendants = .contain },
+    }) |options| {
+        early.store(@backingInt(posix.SIG.USR1), .release);
+        var child = Child.spawn(gpa, io, options) catch |err| switch (err) {
+            // Where nothing can hold the child's descendants.
+            error.Unsupported => if (options.descendants == .contain) continue else return err,
+            else => return err,
+        };
+        early.store(0, .release);
+        defer child.deinit(io);
+        errdefer reap(&child, io);
+        const want: Child.Term = if (options.detach) .{ .exited = 7 } else .{ .signal = .USR1 };
+        try testing.expectEqual(want, try waitWithin(&child));
+    }
+
+    // And this process hears its own again.
+    try testing.expectEqual(0, Handler.seen.load(.monotonic));
+    try posix.raise(.USR1);
+    try testing.expectEqual(1, Handler.seen.load(.monotonic));
+}
+
 test "a fork spawn reports exec failure even when all standard descriptors were closed" {
     if (is_windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});

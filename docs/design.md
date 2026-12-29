@@ -12,9 +12,13 @@ Credentials and resource limits sit there for the same reason: a process can
 only set them on itself.
 
 **The child gets a clean slate before `execve`.** An empty signal mask, and
-every ignored signal back at its default action. `execve` resets neither, so a
-program started from a shell's background job would otherwise inherit an
-ignored `SIGINT` and be deaf to Ctrl-C on its own terminal.
+every signal back at its default action. `execve` clears no mask and leaves an
+ignored signal ignored, so a program started from a shell's background job would
+otherwise inherit an ignored `SIGINT` and be deaf to Ctrl-C on its own terminal.
+Every signal is held back around a `fork` until the child has done this, so no
+handler of the calling process runs there: a Ctrl-C between the `fork` and the
+`execve` ends the child, as it would have ended the program. A child with a
+group of its own drops it instead, since it was for the group it left.
 
 **No signal handler is installed, ever**, and no disposition in the calling
 process is touched: a `SIGWINCH` or `SIGCHLD` handler is process-wide state

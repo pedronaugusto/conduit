@@ -26,6 +26,7 @@ const cgroup = @import("../cgroup.zig");
 const Orphans = @import("../orphans.zig").Orphans;
 const supervisor = @import("../supervisor.zig");
 const lineage = @import("../lineage.zig");
+const signals = @import("signals.zig");
 const aegis = @import("aegis");
 
 const held = tty.held;
@@ -34,6 +35,13 @@ const held = tty.held;
 pub const testing_hook = if (builtin.is_test) struct {
     /// Spawns that took the fork, from this process's start.
     pub var forks: std.atomic.Value(u32) = .init(0);
+    /// A signal the fork child sends itself, before anything else it does.
+    pub var early: std.atomic.Value(u32) = .init(0);
+
+    fn inChild(sys: door.System) void {
+        const number = early.load(.acquire);
+        if (number != 0) _ = sys.call(c.kill, .{ sys.call(c.getpid, .{}), @as(posix.SIG, @fromBackingInt(@intCast(number))) });
+    }
 } else struct {};
 
 const SpawnError = Child.SpawnError;
@@ -235,10 +243,13 @@ fn forkChild(sys: door.System, options: SpawnOptions, plan: Plan, exec: Exec, en
 }
 
 /// `fork`, and `childMain` in the child, which never returns: only the parent
-/// comes back from here, with what `fork` said.
+/// comes back from here, with what `fork` said. The child starts with every
+/// signal held back, and lets them through once each has its default action.
 fn forkRunning(sys: door.System, options: SpawnOptions, plan: Plan, exec: Exec, ends: ForkEnds, parent: posix.pid_t, replacement: *const posix_spawn.Replacement) posix.pid_t {
+    const held_back: signals.Held = .take(sys);
     const pid = sys.call(c.fork, .{});
     if (pid == 0) {
+        if (builtin.is_test) testing_hook.inChild(sys);
         const root_parent = if (comptime supervisor.supported) if (ends.channel) |channel|
             superviseFromForkChild(sys, channel, ends.report, options.detach, ends.scope_kill, if (takesTerminal(options)) options.stdio.pty.slaveHandle() else null)
         else
@@ -247,6 +258,7 @@ fn forkRunning(sys: door.System, options: SpawnOptions, plan: Plan, exec: Exec, 
         // it is not touch it: it runs a handful of system calls and execs.
         childMain(sys, options, plan, exec, ends.report, root_parent, ends.go, ends.join, replacement);
     }
+    held_back.restore(sys);
     return pid;
 }
 
@@ -409,7 +421,6 @@ fn superviseFromForkChild(
     terminal: ?posix.fd_t,
 ) posix.pid_t {
     _ = sys.call(c.close, .{ends[0]});
-    clearSignals(sys);
     const prepared = switch (if (comptime builtin.target.os.tag == .linux) supervisor.prepare(sys) else supervisor.prepareFreeBsd(sys)) {
         .ready => |prepared| prepared,
         .failed => |errno| {
@@ -655,12 +666,15 @@ fn childMain(
     // descriptor is close-on-exec and goes with the `execve`.
     if (join >= 0 and !cgroup.join(sys, join)) note(sys, report, .containment);
 
-    clearSignals(sys);
     if (options.detach) detachChild(sys, options, report);
     switch (options.process_group) {
         .join => |group| if (sys.call(c.setpgid, .{ 0, group }) != 0) bail(sys, report, .detach),
         .inherit, .session => {},
     }
+    // A signal of the group the child was forked in, a Ctrl-C at the parent's
+    // terminal among them, is not for one that has left it for its own.
+    signals.reset(sys, if (options.detach) .dropped else .kept);
+    signals.unblock(sys);
 
     // Before the descriptors are placed, which may write over a low one, and
     // after the work above, which gives the parent the time it needs: the
@@ -797,55 +811,6 @@ fn execCandidates(sys: door.System, exec: Exec, report: posix.fd_t, replacement:
     const record: Failure = .{ .stage = .exec, .errno = @backingInt(best) };
     _ = sys.call(c.write, .{ report, std.mem.asBytes(&record), @sizeOf(Failure) });
     sys.call(c._exit, .{127});
-}
-
-/// The clean slate the child is given before `execve`.
-fn clearSignals(sys: door.System) void {
-    // A fork child inherits the parent's signal mask, and `execve` keeps it.
-    // A program started here must not begin life unable to receive the signals
-    // its terminal generates -- a child whose `SIGINT` is blocked ignores
-    // Ctrl-C no matter how correctly the pseudo-terminal is wired -- so the
-    // mask is emptied first.
-    const no_signals_blocked = door.sigemptyset();
-    sys.call(posix.sigprocmask, .{ posix.SIG.SETMASK, &no_signals_blocked, null });
-
-    // `execve` resets a signal the parent had a handler for, but a signal the
-    // parent set to "ignore" stays ignored in the new program. A shell that
-    // starts a background job ignores `SIGINT` and `SIGQUIT` in it, so a child
-    // spawned from one would be deaf to the Ctrl-C on its own terminal -- the
-    // one thing a pseudo-terminal exists to deliver. Every ignored signal goes
-    // back to its default action here, which is what a shell does when it puts
-    // a job in the foreground.
-    clearDispositions(sys, SpawnSignals);
-}
-
-/// What `clearDispositions` asks of the system: the signal type, the
-/// action ignoring one and the default action, `sigaction`, and how many
-/// signals there are.
-const SpawnSignals = struct {
-    const Signal = posix.SIG;
-    const ignored = posix.SIG.IGN;
-    const default_action = posix.SIG.DFL;
-    const Sigaction = posix.Sigaction;
-    const sigaction = c.sigaction;
-    const limit = if (@hasDecl(c.SIG, "RTMAX")) @max(c.NSIG, c.SIG.RTMAX + 1) else c.NSIG;
-};
-
-fn clearDispositions(sys: door.System, comptime system: type) void {
-    var number: u32 = 1;
-    while (number < system.limit) : (number += 1) {
-        const signal: system.Signal = @fromBackingInt(@intCast(number));
-        // The two that cannot be caught cannot be reset either.
-        if (signal == .KILL or signal == .STOP) continue;
-        var current: system.Sigaction = undefined;
-        // Reserved numbers cannot carry a caller's disposition. In
-        // particular, libc refuses its threading signals on Linux.
-        if (sys.call(system.sigaction, .{ signal, null, &current }) != 0) continue;
-        if (current.handler.handler != system.ignored) continue;
-        current.handler = .{ .handler = system.default_action };
-        current.flags = 0;
-        _ = sys.call(system.sigaction, .{ signal, &current, null });
-    }
 }
 
 /// Puts the descriptors the child was given at 0, 1 and 2, and `extras` at 3
@@ -1143,48 +1108,6 @@ test "the supervisor's root record is read in whatever order it arrives" {
         try std.testing.expectEqual(case.unjoined, outcome.unjoined);
         try std.testing.expectEqual(case.failure, if (outcome.failure) |record| record.stage else null);
     }
-}
-
-test "fork signal defaults include ignored real-time signals and leave reserved numbers alone" {
-    const sys = door.of(std.testing.io).?;
-    const System = struct {
-        const Handler = enum { default, ignored, caught };
-        const Signal = enum(u32) {
-            KILL = 9,
-            STOP = 19,
-            _,
-        };
-        const ignored: Handler = .ignored;
-        const default_action: Handler = .default;
-        const Sigaction = struct {
-            handler: union(enum) { handler: Handler },
-            flags: u32 = 0,
-        };
-        const limit = 65;
-        var actions: [limit]Sigaction = undefined;
-        var reserved_writes: usize = 0;
-
-        fn sigaction(signal: Signal, action: ?*const Sigaction, previous: ?*Sigaction) c_int {
-            const number = @backingInt(signal);
-            if (number == 32 or number == 33) {
-                if (action != null) reserved_writes += 1;
-                return -1;
-            }
-            if (previous) |old| old.* = actions[number];
-            if (action) |new| actions[number] = new.*;
-            return 0;
-        }
-    };
-    System.actions = @splat(.{ .handler = .{ .handler = .default } });
-    System.reserved_writes = 0;
-    System.actions[2].handler = .{ .handler = .ignored };
-    System.actions[64].handler = .{ .handler = .ignored };
-    System.actions[32].handler = .{ .handler = .caught };
-    clearDispositions(sys, System);
-    try std.testing.expectEqual(System.Handler.default, System.actions[2].handler.handler);
-    try std.testing.expectEqual(System.Handler.default, System.actions[64].handler.handler);
-    try std.testing.expectEqual(System.Handler.caught, System.actions[32].handler.handler);
-    try std.testing.expectEqual(@as(usize, 0), System.reserved_writes);
 }
 
 test "searchPath returns the program itself when it is a path" {

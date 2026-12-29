@@ -58,6 +58,7 @@ test {
     _ = @import("child/spawn_test.zig");
     _ = @import("child/descendants_test.zig");
     _ = @import("child/windows/completion.zig");
+    if (comptime !is_windows) _ = @import("child/signals.zig");
     if (@import("supervisor.zig").supported) _ = @import("supervisor_test.zig");
     _ = @import("lineage.zig");
 }
