@@ -55,7 +55,9 @@ called when the program is done. `spawnShell` absorbs that.
 **A terminal's last close throws its output away on the BSDs and Darwin.** It
 waits for the output to be read first, 1 s on FreeBSD and 0.6 s on Darwin, so a
 last close on the task that reads next waits for itself. `Pty.closeSlave` makes
-it on a task of its own there, which `Pty.closeMaster` joins. A session leader
+it on a task of its own there, which `Pty.closeMaster` ends. That task looks at
+what is unread and sleeps between two looks: `tcdrain` would hold a thread until
+somebody reads, and on a runtime with one thread that is the reader's. A session leader
 that exits goes further: the kernel takes the terminal from everyone, and
 FreeBSD throws away what is unread at once if a descriptor besides the leader's
 is still open. So a child spawned with `detach` is given the terminal end: this

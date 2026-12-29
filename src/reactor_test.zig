@@ -4,13 +4,16 @@
 //! slices between short waits used to bound.
 const builtin = @import("builtin");
 const std = @import("std");
-const reap = @import("testing/support.zig").reap;
+const support = @import("testing/support.zig");
+const reap = support.reap;
+const Watchdog = support.Watchdog;
 const reactor = @import("reactor");
 const conduit = @import("conduit.zig");
 const Deadline = @import("deadline.zig").Deadline;
 
 const is_windows = builtin.target.os.tag == .windows;
 const Child = conduit.Child;
+const Pty = conduit.Pty;
 const Reaper = conduit.Reaper;
 const Term = conduit.Term;
 
@@ -41,10 +44,14 @@ const Host = struct {
     runtime: reactor.Runtime = undefined,
 
     fn start() !*Host {
+        return startWith(.{ .workers = if (is_windows) 2 else 0, .offload = .none });
+    }
+
+    fn startWith(options: reactor.Runtime.Options) !*Host {
         const host = try std.heap.page_allocator.create(Host);
         errdefer std.heap.page_allocator.destroy(host);
         host.* = .{};
-        host.runtime.init(std.heap.page_allocator, .{ .workers = if (is_windows) 2 else 0, .offload = .none }) catch |err| switch (err) {
+        host.runtime.init(std.heap.page_allocator, options) catch |err| switch (err) {
             // No evented backend on this system.
             error.BackendUnavailable => return error.SkipZigTest,
             else => |e| return e,
@@ -333,4 +340,54 @@ test "a job's emptying is heard on a runtime" {
     const host = try Host.start();
     defer host.deinit();
     try host.run(jobEmptied);
+}
+
+/// A pair whose child has ended, with a byte on it nobody has read, and its
+/// terminal end closed.
+fn closedUnread(io: std.Io) !Pty {
+    var pty = try Pty.open(std.testing.allocator, io, .{});
+    errdefer pty.close(io);
+    // No `detach`: no session holds the terminal, and it stays open for its output.
+    var child = try Child.spawn(std.testing.allocator, io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf 'x'" },
+        .stdio = .{ .pty = &pty },
+    });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    try std.testing.expectEqual(Term{ .exited = 0 }, try child.wait(io));
+    pty.closeSlave(io);
+    // The runtime's one thread goes to whatever the close left waiting.
+    try io.sleep(.fromMilliseconds(30), .awake);
+    return pty;
+}
+
+fn unreadThenRead(io: std.Io) !void {
+    var pty = try closedUnread(io);
+    defer pty.close(io);
+    var read: [16]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        len += pty.readFile().readStreaming(io, &.{read[len..]}) catch |err| switch (err) {
+            // The end of a terminal's stream: Linux says it as an error.
+            error.EndOfStream, error.InputOutput => break,
+            else => return err,
+        };
+    }
+    try std.testing.expectEqualStrings("x", read[0..len]);
+}
+
+fn unreadThenClosed(io: std.Io) !void {
+    var pty = try closedUnread(io);
+    pty.close(io);
+}
+
+test "a terminal end closed before its output is read holds up no task of a runtime with one thread" {
+    if (is_windows) return error.SkipZigTest;
+    var watchdog: Watchdog = .init(@src(), 20_000);
+    try watchdog.start(std.testing.io);
+    defer watchdog.deinit(std.testing.io);
+    const host = try Host.start();
+    defer host.deinit();
+    try host.run(unreadThenRead);
+    try host.run(unreadThenClosed);
 }

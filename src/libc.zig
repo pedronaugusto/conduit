@@ -84,8 +84,6 @@ pub extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
 /// The session whose controlling terminal this is, asked of either end of a
 /// pair; -1 and `ENOTTY` where it is no session's.
 pub extern "c" fn tcgetsid(fd: posix.fd_t) posix.pid_t;
-/// Waits until everything written to the terminal has been read.
-pub extern "c" fn tcdrain(fd: posix.fd_t) c_int;
 /// The POSIX 98 pseudo-terminal interface.
 pub extern "c" fn posix_openpt(oflag: std.c.O) posix.fd_t;
 pub extern "c" fn grantpt(fd: posix.fd_t) c_int;

@@ -504,17 +504,40 @@ pub const Pty = struct {
         return if (door.cErrno(@as(c_int, -1)) == .NOTTY) .until_read else .as_the_system;
     }
 
+    /// The longest `closeRead` goes without a look at what is unread, in
+    /// milliseconds, and so the longest the end of the stream follows the last
+    /// read by.
+    const longest_pause = 16;
+
     /// Closes the terminal end, once what was written to it has been read
-    /// where `hold` says so. The master's close ends either wait.
+    /// where `hold` says so. The master's close ends the wait, by a cancel.
+    ///
+    /// It looks at what is unread and sleeps between two looks, on the `Io`:
+    /// `tcdrain` would hold a thread for as long as nobody reads, which may be
+    /// the thread of the task that is to read.
     fn closeRead(io: std.Io, sys: door.System, slave: posix.fd_t, hold: Hold) void {
         defer held.close(io, slave);
         if (hold == .as_the_system) return;
-        while (sys.call(libc.tcdrain, .{slave}) != 0) switch (door.cErrno(@as(c_int, -1))) {
-            // FreeBSD's drain gives up after `kern.tty_drainwait`, five minutes.
-            .INTR, .AGAIN => continue,
-            // The master has gone, and what it had not read with it.
-            else => return,
-        };
+        var pause: u8 = 1;
+        var left = unreadOutput(sys, slave) orelse return;
+        while (left != 0) {
+            io.sleep(.fromMilliseconds(pause), .awake) catch |err| switch (err) {
+                // The master has gone, and what it had not read with it.
+                error.Canceled => return,
+            };
+            const now = unreadOutput(sys, slave) orelse return;
+            // A reader at work is about to finish; one that is not may be long.
+            pause = if (now == left) @min(pause * 2, longest_pause) else 1;
+            left = now;
+        }
+    }
+
+    /// The bytes written to the terminal end that the master has not read, or
+    /// null where the terminal no longer says: its master has gone.
+    fn unreadOutput(sys: door.System, slave: posix.fd_t) ?c_int {
+        var count: c_int = 0;
+        const rc = sys.callVariadic(c.ioctl, .{ slave, @as(door.Param(c.ioctl, 1), @bitCast(tty.ioctl_request.count_unread_output)), &count });
+        return if (rc == 0) count else null;
     }
 
     /// Closes both master ends.
@@ -553,9 +576,9 @@ pub const Pty = struct {
             if (!same) held.close(io, handle);
             pty.write = null;
         }
-        // Closing the master ended whatever this still waited for.
+        // With the master gone nobody is left to read what this waits for.
         if (last_close_waits) if (pty.closing) |*closing| {
-            closing.await(io);
+            closing.cancel(io);
             pty.closing = null;
         };
     }

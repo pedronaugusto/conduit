@@ -789,20 +789,22 @@ fn request(v: anytype) IoctlRequest {
 }
 
 /// The ioctl request numbers this package issues: `TIOCGWINSZ`,
-/// `TIOCSWINSZ` and `TIOCSCTTY`.
+/// `TIOCSWINSZ`, `TIOCSCTTY` and `TIOCOUTQ`.
 ///
 /// The Darwin table in the standard library stops at `TIOCGWINSZ`, so the
-/// Darwin branch spells all three out from `<sys/ttycom.h>`.
+/// Darwin branch spells all four out from `<sys/ttycom.h>`.
 pub const ioctl_request = switch (builtin.target.os.tag) {
     .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => struct {
         pub const get_window_size: u32 = 0x40087468;
         pub const set_window_size: u32 = 0x80087467;
         pub const set_controlling_terminal: u32 = 0x20007461;
+        pub const count_unread_output: u32 = 0x40047473;
     },
     .windows => struct {},
     else => struct {
         pub const get_window_size: u32 = posix.T.IOCGWINSZ;
         pub const set_window_size: u32 = posix.T.IOCSWINSZ;
         pub const set_controlling_terminal: u32 = posix.T.IOCSCTTY;
+        pub const count_unread_output: u32 = posix.T.IOCOUTQ;
     },
 };

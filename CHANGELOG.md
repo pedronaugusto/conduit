@@ -32,6 +32,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - On Windows `rawMode` and `restore` throw away keys typed and not read, on the console's input handle, as they do on POSIX.
+- On the BSDs and Darwin `Pty.closeSlave` holds no thread while the terminal's output waits to be read: on a reactor runtime of one thread the task that reads it runs, and `Pty.closeMaster` ends the wait.
 
 ## [0.13.2] - 2026-12-28
 
