@@ -14,9 +14,11 @@
 //!
 //! * `.kill` writes `1` to `cgroup.kill` (Linux 5.14), which the kernel makes
 //!   safe against a fork in the cgroup while it is being delivered.
-//! * `.terminate` and `.interrupt` read `cgroup.procs` and signal each member
-//!   through a pidfd, the member confirmed still in the cgroup after its pidfd
-//!   was opened, so a pid given to someone else meanwhile is not signalled.
+//! * `.terminate` and `.interrupt` read `cgroup.procs`, of the cgroup and of
+//!   every one below it, and signal each member through a pidfd, the member
+//!   confirmed still in one of them after its pidfd was opened, so a pid given
+//!   to someone else meanwhile is not signalled. A process may make cgroups
+//!   below its own, and is in the child's tree there too.
 //! * `cgroup.events` says whether anything in it is still running, which is
 //!   how `Reaper.Options.end_tree` knows the tree has gone. A process that has
 //!   ended and waits to be reaped is not counted, which is what lets the
@@ -90,6 +92,49 @@ test "a /proc name is a process id or none" {
     try std.testing.expectEqual(@as(?posix.pid_t, null), pidOf(""));
     try std.testing.expectEqual(@as(?posix.pid_t, null), pidOf("99999999999999999999"));
     try std.testing.expectEqual(@as(?posix.pid_t, null), pidOf("-1"));
+}
+
+/// The names in what `getdents64` wrote, read from its bytes rather than cast
+/// out of them: a record that would run past them, or that does not hold a
+/// name, ends the walk instead of being read.
+pub const Dirents = struct {
+    bytes: []const u8,
+    offset: usize = 0,
+    /// What the name `next` gave last is, a `DT` value: `DT.UNKNOWN` where the
+    /// file system does not say.
+    kind: u8 = std.os.linux.DT.UNKNOWN,
+
+    const reclen_at = @offsetOf(std.os.linux.dirent64, "reclen");
+    const type_at = @offsetOf(std.os.linux.dirent64, "type");
+    const name_at = @offsetOf(std.os.linux.dirent64, "name");
+
+    pub fn next(names: *Dirents) ?[:0]const u8 {
+        const rest = names.bytes[names.offset..];
+        if (rest.len <= name_at) return null;
+        const reclen = std.mem.readInt(u16, rest[reclen_at..][0..2], builtin.target.cpu.arch.endian());
+        if (reclen <= name_at or reclen > rest.len) return null;
+        const end = std.mem.findScalar(u8, rest[name_at..reclen], 0) orelse return null;
+        names.offset += reclen;
+        names.kind = rest[type_at];
+        return rest[name_at..][0..end :0];
+    }
+};
+
+test "a getdents64 record that would run past what was read, or holds no name, ends the walk" {
+    const endian = builtin.target.cpu.arch.endian();
+    var bytes: [64]u8 = @splat(0);
+    // One record of 24 bytes named "12", then one that claims 200.
+    std.mem.writeInt(u16, bytes[Dirents.reclen_at..][0..2], 24, endian);
+    @memcpy(bytes[Dirents.name_at..][0..2], "12");
+    std.mem.writeInt(u16, bytes[24 + Dirents.reclen_at ..][0..2], 200, endian);
+    var names: Dirents = .{ .bytes = &bytes };
+    try std.testing.expectEqualStrings("12", names.next().?);
+    try std.testing.expectEqual(null, names.next());
+
+    // A record length of zero would never move the walk on.
+    std.mem.writeInt(u16, bytes[Dirents.reclen_at..][0..2], 0, endian);
+    names = .{ .bytes = &bytes };
+    try std.testing.expectEqual(null, names.next());
 }
 
 /// This boot's identity: a UUID on Linux, macOS and 64-bit FreeBSD, null
@@ -1041,12 +1086,13 @@ const MemberOps = struct {
         return sys.call(c.write, .{ fd, "1", 1 }) == 1;
     }
 
-    /// Sends `sig` to every member but `leader` and those in the process
-    /// group `in_group` (the caller signals those itself), each through a
-    /// pidfd opened before the member is confirmed still in the cgroup. How
-    /// many it reached, or `null` when the members could not be read and the
-    /// caller has the walk. `error.OutOfMemory` when they could not all be
-    /// held, with nobody signalled.
+    /// Sends `sig` to every member of the cgroup and of those below it but
+    /// `leader` and those in the process group `in_group` (the caller signals
+    /// those itself), each through a pidfd opened before the member is
+    /// confirmed still in one of them. How many it reached, or `null` when the
+    /// members could not be read and the caller has the walk.
+    /// `error.OutOfMemory` when they could not all be held or listed, a cgroup
+    /// past the bounds of `Below` among them, with nobody signalled.
     pub fn signalMembers(
         cgroup: *const MemberOps,
         sig: posix.SIG,
@@ -1085,8 +1131,9 @@ const MemberOps = struct {
         if (captured.items.len == 0) return 0;
 
         // A pidfd names the process that had the pid when it was opened. That
-        // process is in the cgroup if the pid is listed now and the process is
-        // still there when signalled: it held the number all along.
+        // process is in the cgroup, or below it, if the pid is listed now and
+        // the process is still there when signalled: it held the number all
+        // along.
         named.clearRetainingCapacity();
         if (!try cgroup.readMembers(gpa, &named)) return null;
         std.mem.sort(posix.pid_t, named.items, {}, std.sort.asc(posix.pid_t));
@@ -1105,21 +1152,55 @@ const MemberOps = struct {
         return std.math.order(key, item);
     }
 
-    /// `cgroup.procs`, every pid in it. `false` if it cannot be read.
+    /// Every pid in the cgroup and in those below it. `false` if they cannot
+    /// be read, `error.OutOfMemory` if they cannot all be listed.
     fn readMembers(
         cgroup: *const MemberOps,
         gpa: std.mem.Allocator,
         into: *std.ArrayList(posix.pid_t),
     ) std.mem.Allocator.Error!bool {
         const sys = cgroup.sys orelse return false;
-        const fd = sys.callVariadic(c.openat, .{ cgroup.dir, "cgroup.procs", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
-        if (fd < 0) return false;
+        // A cgroup that is threaded itself has its processes listed above it,
+        // among others that are none of this one's.
+        if (try readProcs(sys, cgroup.dir, gpa, into) != .read) return false;
+        var below: Below = undefined;
+        below.start(sys, cgroup.dir) catch |err| return unlisted(err);
+        defer below.deinit();
+        while (below.next() catch |err| return unlisted(err)) |found| {
+            switch (try readProcs(sys, found.dir, gpa, into)) {
+                // The processes of a threaded cgroup are listed in the one it
+                // takes its threads from, which is above it and read too.
+                .read, .gone, .threaded => {},
+                .unread => return false,
+            }
+        }
+        return true;
+    }
+
+    fn unlisted(err: Below.Error) std.mem.Allocator.Error!bool {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Unlisted => false,
+        };
+    }
+
+    const Procs = enum { read, gone, threaded, unread };
+
+    /// `cgroup.procs` of the cgroup open at `dir`, every pid in it.
+    fn readProcs(
+        sys: door.System,
+        dir: posix.fd_t,
+        gpa: std.mem.Allocator,
+        into: *std.ArrayList(posix.pid_t),
+    ) std.mem.Allocator.Error!Procs {
+        const fd = sys.callVariadic(c.openat, .{ dir, "cgroup.procs", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
+        if (fd < 0) return notRead(door.cErrno(@as(c_int, -1)));
         defer _ = sys.call(c.close, .{fd});
         var window: [4096]u8 = undefined;
         var held: usize = 0;
         while (true) {
             const n = sys.call(c.read, .{ fd, window[held..].ptr, window.len - held });
-            if (n < 0) return false;
+            if (n < 0) return notRead(door.cErrno(n));
             held += @intCast(n);
             // Whole lines only; a number cut by the end of a read waits for
             // the next one.
@@ -1134,8 +1215,17 @@ const MemberOps = struct {
             aegis.assert.invariant(held <= window.len, "held <= window.len");
             @memmove(window[0 .. held - complete], window[complete..held]);
             held -= complete;
-            if (n == 0) return true;
+            if (n == 0) return .read;
         }
+    }
+
+    fn notRead(err: posix.E) std.mem.Allocator.Error!Procs {
+        if (door.isShortage(err)) return error.OutOfMemory;
+        return switch (err) {
+            .NOENT, .NODEV => .gone,
+            .OPNOTSUPP => .threaded,
+            else => .unread,
+        };
     }
 
     /// Whether anything is still running in the cgroup, from
@@ -1206,6 +1296,131 @@ const MemberOps = struct {
         }
     }
 };
+
+/// The cgroups below a held one, each after every one below it: the order they
+/// can be removed in. A process in a cgroup may make more below it, as this
+/// package does for the children of a child of its own.
+///
+/// Read through the held directory's descriptor and never by a path, which may
+/// name another cgroup by now. One that goes while this reads is passed over,
+/// and one made meanwhile may be missed. At most `depth_max` levels and
+/// `count_max` cgroups are read: past either it is `error.OutOfMemory`, as with
+/// no descriptor to spare, and never a list cut short in silence. It holds one
+/// descriptor a level.
+///
+/// It holds pointers into itself: it stays where `start` found it.
+const Below = struct {
+    sys: door.System,
+    levels: [depth_max + 1]Level,
+    /// How many of `levels` are open, the held cgroup's own among them.
+    open: usize,
+    seen: usize,
+    /// The directory `next` gave last, open until it is asked again.
+    given: posix.fd_t,
+
+    const Level = struct {
+        dir: posix.fd_t,
+        /// The cgroup's name, in the bytes of the level above.
+        name: [:0]const u8,
+        names: Dirents,
+        bytes: [1024]u8,
+    };
+
+    const count_max = 4096;
+
+    /// `Unlisted`: the system does not let this process read one of them.
+    const Error = error{ OutOfMemory, Unlisted };
+
+    /// A cgroup below the held one: its own directory and the one it is in,
+    /// both the walk's, good until `next` is called again.
+    const Found = struct { parent: posix.fd_t, name: [:0]const u8, dir: posix.fd_t };
+
+    /// Begins below the cgroup open at `top`, which stays the caller's.
+    fn start(below: *Below, sys: door.System, top: posix.fd_t) Error!void {
+        below.sys = sys;
+        below.open = 0;
+        below.seen = 0;
+        below.given = -1;
+        // `top` may be open for its path alone, which lists nothing.
+        if (try below.list(top, ".")) |dir| below.enter(dir, ".");
+    }
+
+    fn deinit(below: *Below) void {
+        below.done();
+        for (below.levels[0..below.open]) |level| _ = below.sys.call(c.close, .{level.dir});
+        below.* = undefined;
+    }
+
+    fn next(below: *Below) Error!?Found {
+        below.done();
+        while (below.open > 0) {
+            const level = &below.levels[below.open - 1];
+            if (level.names.next()) |name| {
+                const linux = std.os.linux;
+                if (level.names.kind != linux.DT.DIR and level.names.kind != linux.DT.UNKNOWN) continue;
+                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                const dir = (try below.list(level.dir, name)) orelse continue;
+                if (below.open == below.levels.len or below.seen == count_max) {
+                    _ = below.sys.call(c.close, .{dir});
+                    return error.OutOfMemory;
+                }
+                below.seen += 1;
+                below.enter(dir, name);
+                continue;
+            }
+            if (try below.more(level)) continue;
+            below.open -= 1;
+            below.given = level.dir;
+            if (below.open == 0) return null;
+            return .{ .parent = below.levels[below.open - 1].dir, .name = level.name, .dir = level.dir };
+        }
+        return null;
+    }
+
+    fn enter(below: *Below, dir: posix.fd_t, name: [:0]const u8) void {
+        const level = &below.levels[below.open];
+        level.dir = dir;
+        level.name = name;
+        level.names = .{ .bytes = &.{} };
+        below.open += 1;
+    }
+
+    fn done(below: *Below) void {
+        if (below.given >= 0) _ = below.sys.call(c.close, .{below.given});
+        below.given = -1;
+    }
+
+    /// The directory `name` in `parent`, open to be listed; null where there is
+    /// none by now, or it is no directory.
+    fn list(below: *Below, parent: posix.fd_t, name: [:0]const u8) Error!?posix.fd_t {
+        const dir = below.sys.callVariadic(c.openat, .{ parent, name, std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true } });
+        if (dir >= 0) return dir;
+        const err = door.cErrno(@as(c_int, -1));
+        if (door.isShortage(err)) return error.OutOfMemory;
+        return switch (err) {
+            .NOENT, .NODEV, .NOTDIR, .LOOP => null,
+            else => error.Unlisted,
+        };
+    }
+
+    /// Reads on in `level`'s directory; false at its end, or when it has gone.
+    fn more(below: *Below, level: *Level) Error!bool {
+        const rc = below.sys.call(std.os.linux.getdents64, .{ level.dir, &level.bytes, level.bytes.len });
+        const err = door.linuxErrno(rc);
+        if (door.isShortage(err)) return error.OutOfMemory;
+        switch (err) {
+            .SUCCESS => {},
+            .NOENT, .NODEV => return false,
+            else => return error.Unlisted,
+        }
+        level.names = .{ .bytes = level.bytes[0..rc] };
+        return rc != 0;
+    }
+};
+
+/// How many levels of cgroups below a child's own its members are looked for
+/// in. Past it, `signalMembers` is `error.OutOfMemory`.
+pub const depth_max = 16;
 
 /// The inode of `name` in `dir` (`""` with `AT.EMPTY_PATH`: `dir` itself), by
 /// `statx`; null where it fails or names no inode.

@@ -59,25 +59,9 @@ var before_token_delivery: if (builtin.is_test) aegis.Atomic(?*const fn () void)
 /// The process a test slips into a snapshot; no process has id 0.
 const Witness = enum(posix.pid_t) { none = 0, _ };
 
-/// The names in what `getdents64` wrote, read from its bytes rather than cast
-/// out of them: a record that would run past them, or that does not hold a
-/// name, ends the walk instead of being read.
-pub const Dirents = struct {
-    bytes: []const u8,
-    offset: usize = 0,
-
-    const reclen_at = @offsetOf(std.os.linux.dirent64, "reclen");
-    const name_at = @offsetOf(std.os.linux.dirent64, "name");
-
-    pub fn next(names: *Dirents) ?[]const u8 {
-        const rest = names.bytes[names.offset..];
-        if (rest.len <= name_at) return null;
-        const reclen = std.mem.readInt(u16, rest[reclen_at..][0..2], builtin.target.cpu.arch.endian());
-        if (reclen <= name_at or reclen > rest.len) return null;
-        names.offset += reclen;
-        return std.mem.sliceTo(rest[name_at..reclen], 0);
-    }
-};
+/// The names in what `getdents64` wrote: `cgroup.zig`'s, which reads the
+/// directories below a cgroup with it.
+pub const Dirents = cgroups.Dirents;
 
 /// The process id a name in `/proc` spells, or null: `cgroup.zig`'s, which
 /// reads the same names in `cgroup.procs`.
@@ -104,23 +88,6 @@ test "a thread's children file is named from its id" {
     var buffer: [children_path_max + 1]u8 = undefined;
     try std.testing.expectEqualStrings("4012/children", childrenPath(&buffer, 4012));
     try std.testing.expectEqualStrings("-2147483648/children", childrenPath(&buffer, std.math.minInt(posix.pid_t)));
-}
-
-test "a getdents64 record that would run past what was read, or holds no name, ends the walk" {
-    const endian = builtin.target.cpu.arch.endian();
-    var bytes: [64]u8 = @splat(0);
-    // One record of 24 bytes named "12", then one that claims 200.
-    std.mem.writeInt(u16, bytes[Dirents.reclen_at..][0..2], 24, endian);
-    @memcpy(bytes[Dirents.name_at..][0..2], "12");
-    std.mem.writeInt(u16, bytes[24 + Dirents.reclen_at ..][0..2], 200, endian);
-    var names: Dirents = .{ .bytes = &bytes };
-    try std.testing.expectEqualStrings("12", names.next().?);
-    try std.testing.expectEqual(null, names.next());
-
-    // A record length of zero would never move the walk on.
-    std.mem.writeInt(u16, bytes[Dirents.reclen_at..][0..2], 0, endian);
-    names = .{ .bytes = &bytes };
-    try std.testing.expectEqual(null, names.next());
 }
 
 /// Sends `sig` to every descendant of `root`, deepest first, and returns how

@@ -136,6 +136,12 @@ it does anything else, so nothing the child ever starts is outside it. `kill(.ki
 is being delivered; `.terminate` and `.interrupt` go to each member through a
 pidfd, the member confirmed still in the cgroup after the pidfd was opened. A
 grandchild that forked twice and called `setsid` is reached like any other.
+A process in the cgroup may make more below it, as conduit in a child does for
+that child's own children, and those are the tree too: the members are read
+through the held directory's descriptor, down every cgroup below it, sixteen
+levels and 4096 cgroups at most, and past either bound the request is
+`error.OutOfMemory` with no member signalled. A threaded cgroup does not list
+its processes; the one above it that it shares them with does, and is read.
 Whether this process may is found out at the first spawn, from
 `/proc/self/cgroup`, `/proc/self/mountinfo` and the first `mkdir`, never
 assumed; a refusal (a read-only cgroup mount, as in a default container; a

@@ -2076,6 +2076,137 @@ test "a child whose cgroup has more members than can be held is asked to end all
     }
 }
 
+/// Ordinary directories laid out as cgroups are, for what is read of a cgroup
+/// through its files and needs no kernel behind them. `held` is the one opened.
+const Laid = struct {
+    tmp: std.testing.TmpDir,
+
+    fn init(populated: []const u8) !Laid {
+        var laid: Laid = .{ .tmp = testing.tmpDir(.{}) };
+        errdefer laid.tmp.cleanup();
+        try laid.tmp.dir.createDir(io, "held", .default_dir);
+        try laid.write("held/cgroup.events", populated);
+        try laid.write("held/cgroup.procs", "");
+        return laid;
+    }
+
+    fn deinit(laid: *Laid) void {
+        laid.tmp.cleanup();
+    }
+
+    fn write(laid: *Laid, path: []const u8, data: []const u8) !void {
+        try laid.tmp.dir.writeFile(io, .{ .sub_path = path, .data = data });
+    }
+
+    fn open(laid: *Laid) !cgroup.Cgroup.Recorded {
+        const path = try laid.tmp.dir.realPathFileAlloc(io, "held", gpa);
+        defer gpa.free(path);
+        const stat = try laid.tmp.dir.statFile(io, "held", .{});
+        return cgroup.Cgroup.openRecorded(io, path, stat.inode) orelse error.TestDirectoryNotOpened;
+    }
+};
+
+/// A shell that says it was asked to end, once `ready` has come from it.
+const asked_to_end = [_][]const u8{ "/bin/sh", "-c", "trap 'echo asked; exit 7' TERM; echo ready; while :; do sleep 1; done" };
+
+/// Starts `asked_to_end` and waits until it would answer.
+fn spawnAsked() !Child {
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &asked_to_end,
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .ignore } },
+    });
+    errdefer {
+        reap(&child, io);
+        child.deinit(io);
+    }
+    var sink: Sink = .{};
+    defer sink.deinit();
+    try sink.start(child.stdoutFile().?);
+    try sink.expect("ready");
+    return child;
+}
+
+test "the members of every cgroup below a held one are signalled with its own" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var own = try spawnAsked();
+    defer own.deinit(io);
+    defer reap(&own, io);
+    var nested = try spawnAsked();
+    defer nested.deinit(io);
+    defer reap(&nested, io);
+
+    var laid: Laid = try .init("populated 1\n");
+    defer laid.deinit();
+    var text: [32]u8 = undefined;
+    try laid.write("held/cgroup.procs", try std.mem.print(&text, "{d}\n", .{own.state.spawned.pid()}));
+    try laid.tmp.dir.createDirPath(io, "held/empty");
+    try laid.write("held/empty/cgroup.procs", "");
+    try laid.tmp.dir.createDirPath(io, "held/a/b");
+    try laid.write("held/a/cgroup.procs", "");
+    try laid.write("held/a/b/cgroup.procs", try std.mem.print(&text, "{d}\n", .{nested.state.spawned.pid()}));
+
+    var held = try laid.open();
+    defer held.close();
+    try testing.expectEqual(@as(?usize, 2), try held.signalMembers(.TERM, 0, null));
+    try testing.expectEqual(Child.Term{ .exited = 7 }, try waitWithin(&own));
+    try testing.expectEqual(Child.Term{ .exited = 7 }, try waitWithin(&nested));
+}
+
+test "cgroups nested deeper than are read are an error, with no member signalled" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var own = try spawnAsked();
+    defer own.deinit(io);
+    defer reap(&own, io);
+    var laid: Laid = try .init("populated 1\n");
+    defer laid.deinit();
+    var text: [32]u8 = undefined;
+    try laid.write("held/cgroup.procs", try std.mem.print(&text, "{d}\n", .{own.state.spawned.pid()}));
+    const deepest = comptime deepest: {
+        var path: []const u8 = "held";
+        for (0..cgroup.depth_max) |_| path = path ++ "/n";
+        break :deepest path;
+    };
+    try laid.tmp.dir.createDirPath(io, deepest);
+    var held = try laid.open();
+    defer held.close();
+    // As deep as is read: a list like any other. `CONT` leaves the child as it
+    // is.
+    try testing.expectEqual(@as(?usize, 1), try held.signalMembers(.CONT, 0, null));
+    try laid.tmp.dir.createDirPath(io, deepest ++ "/n");
+    try testing.expectError(error.OutOfMemory, held.signalMembers(.KILL, 0, null));
+    try testing.expectEqual(@as(?Child.Term, null), try own.tryWait(io));
+}
+
+/// A leader that makes a cgroup `in` below the one named on its input and has
+/// a shell move there, which prints its pid and then says it was asked to end.
+/// With `threaded`, a threaded one, whose own `cgroup.procs` cannot be read.
+const member_below = "read d; mkdir \"$d/in\" || exit 9; " ++
+    "if [ \"$1\" = threaded ]; then echo threaded > \"$d/in/cgroup.type\" || exit 9; fi; " ++
+    "sh -c 'echo $$ > \"$0/in/cgroup.procs\" || exit 9; trap \"echo asked; exit 0\" TERM; echo \"pid $$.\"; while :; do sleep 1; done' \"$d\" & wait";
+
+test "a member in a cgroup below the child's own is asked to end with the tree" {
+    if (is_windows or !try cgroupsHere()) return error.SkipZigTest;
+    for ([_][]const u8{ "domain", "threaded" }) |kind| {
+        var child = try Child.spawn(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", member_below, "sh", kind },
+            .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
+        });
+        defer child.deinit(io);
+        defer reap(&child, io);
+        var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
+        try child.stdinFile().?.writeStreamingAll(io, child.state.cgroup.path(&where).?);
+        try child.stdinFile().?.writeStreamingAll(io, "\n");
+        var sink: Sink = .{};
+        defer sink.deinit();
+        try sink.start(child.stdoutFile().?);
+        const below = try readPid(&sink);
+        try child.kill(io, .terminate);
+        try expectKilled(try waitWithin(&child), .TERM);
+        try sink.expect("asked");
+        try expectGone(below);
+    }
+}
+
 test "a grandchild that double-forks and setsid()s away is still ended with the tree, in the child's cgroup" {
     // A system where this process may not make one: the walk, which does
     // not reach this grandchild, and nothing here to show.
