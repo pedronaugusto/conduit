@@ -38,6 +38,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows `Pty.open`, `Channel.open`, `Child.spawn` and `conduit.run` return `error.SystemResources` where a quota, the kernel's memory or the commit limit has no room for what they make, not `error.Unexpected`.
 - On Linux `Child.kill` with `.terminate` or `.interrupt`, `Reaper` with `end_tree` and `Record.end` ask every process of the child's tree to end, one in a cgroup that the tree made below the child's own too. Where the tree nests them more than sixteen deep, `Child.kill` asks the child alone and is `error.OutOfMemory`, and the other two end the tree without asking it.
 - On Linux `Child.deinit` and `Record.end` remove the empty cgroups that a child's processes made below its own, and then the child's.
+- On Linux a `Child.spawn` that fails while `Orphans` runs does not hold up a reactor runtime of one thread: nothing it closes through its `Io`, and no line of the program's log, waits while other spawns and looks are kept out.
 
 ## [0.13.2] - 2026-12-28
 

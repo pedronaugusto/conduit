@@ -97,6 +97,7 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     // that are conduit's own, so that where `Orphans` runs, its look never
     // takes a child started here for one it adopted; and a look after, since
     // a spawn is one of the moments it has. Nothing where it does not run.
+    // Until `finish` nothing here goes through `io` (`Orphans.Spawn`).
     var adoption: Orphans.Spawn = .begin();
     defer adoption.finish(io);
 
@@ -127,6 +128,7 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
     };
     const report = try controlPipe(sys);
     const go = goPipe(sys, options, supervised) catch |err| {
+        adoption.finish(io);
         closePipes(io, &report, null);
         return err;
     };
@@ -137,11 +139,13 @@ pub fn spawn(sys: door.System, gpa: Allocator, io: std.Io, options: SpawnOptions
         .scope_kill = scope_kill,
         .join = if (contained) |pending| pending.joinDescriptor() else -1,
     }) catch |err| {
+        adoption.finish(io);
         closePipes(io, &report, go);
         return err;
     };
     adoption.started(pid) catch |err| {
         discard(sys, pid);
+        adoption.finish(io);
         closePipes(io, &report, go);
         return err;
     };
@@ -395,11 +399,12 @@ fn spawnWithoutFork(
     const into: ?posix.fd_t = if (!posix_spawn.into_cgroup) null else if (contained) |pending| pending.intoDescriptor() else null;
     const child = try tty.ForkGap.hold(posix_spawn.spawn, .{ io, sys, plan.child, exec.extras, exec.candidates, exec.argv, exec.envp, exec.cwd, options, into }) orelse return null;
     adoption.started(child.pid) catch |err| {
+        discard(sys, child.pid);
+        adoption.finish(io);
         var forks = child.forks;
         forks.close();
         var exit_watch = child.exit_watch;
         if (exit_watch) |*watch| watch.close(io);
-        discard(sys, child.pid);
         return err;
     };
     adoption.finish(io);

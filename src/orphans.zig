@@ -219,17 +219,20 @@ pub const Orphans = struct {
         const sys = door.of(io) orelse return error.Unsupported;
         try probe(sys);
 
+        // `start` returns its own error. A flag that cannot be put back leaves
+        // orphans reparenting to this process, with nothing to reap them, and
+        // goes to the program's log; the next start reads the flag again.
+        var not_restored: ?std.Io.UnexpectedError = null;
+        defer if (not_restored) |err| logNotRestored(err);
         gate.lock();
         defer gate.unlock();
         if (current != null) return error.AlreadyStarted;
 
         orphans.was_subreaper = subreaper(sys);
         if (!orphans.was_subreaper) try setSubreaper(sys, true);
-        // `start` returns its own error. A flag that cannot be put back leaves
-        // orphans reparenting to this process, with nothing to reap them, and
-        // goes to the program's log; the next start reads the flag again.
-        errdefer if (!orphans.was_subreaper) setSubreaper(sys, false) catch |err|
-            log.warn("the subreaper flag could not be put back ({t}): orphans still come to this process", .{err});
+        errdefer if (!orphans.was_subreaper) setSubreaper(sys, false) catch |err| {
+            not_restored = err;
+        };
 
         // Whatever this process has now was started before the contract: it is
         // somebody's, and not an orphan's.
@@ -421,17 +424,28 @@ pub const Orphans = struct {
     pub fn deinit(orphans: *Orphans) void {
         orphans.pin.check(orphans);
         if ((comptime supported) and orphans.running) {
-            gate.lock();
-            defer gate.unlock();
-            orphans.lock.lock();
-            defer orphans.lock.unlock();
             // `stop` is the call that reports a scope that would not end;
             // `deinit` has no caller to tell, so the program's log is.
-            if (!orphans.was_subreaper) setSubreaper(orphans.sys.?, false) catch |err|
-                log.warn("the subreaper flag could not be put back ({t}): orphans still come to this process", .{err});
-            orphans.release();
+            if (orphans.endUnasked()) |err| logNotRestored(err);
         }
         orphans.* = undefined;
+    }
+
+    /// Ends the scope whatever is left in it: why the process attribute could
+    /// not be put back, or null.
+    fn endUnasked(orphans: *Orphans) ?std.Io.UnexpectedError {
+        gate.lock();
+        defer gate.unlock();
+        orphans.lock.lock();
+        defer orphans.lock.unlock();
+        defer orphans.release();
+        if (orphans.was_subreaper) return null;
+        setSubreaper(orphans.sys.?, false) catch |err| return err;
+        return null;
+    }
+
+    fn logNotRestored(err: std.Io.UnexpectedError) void {
+        log.warn("the subreaper flag could not be put back ({t}): orphans still come to this process", .{err});
     }
 
     //======================================================================
@@ -443,7 +457,24 @@ pub const Orphans = struct {
     /// process's children or turns adoption on or off. A lock of atomics and
     /// nothing else, because a spawn as it begins and `deinit` have no `std.Io`
     /// to wait with.
+    ///
+    /// Whoever wants it spins, so its holder never parks its task: on a runtime
+    /// of one thread the thread would go to a task that spins for the gate, and
+    /// the holder would not run again. While it is held, or `lock` is, there
+    /// are system calls made as they are, this owner's allocator, and the
+    /// pulse's wake, which waits for nothing; no close, read, sleep or wait
+    /// goes through an `Io`, and nothing goes to the program's log. A spawn
+    /// that fails calls `Spawn.finish` before it closes its pipes. The one wait
+    /// is for a child just sent `KILL`, which is reaped before the gate opens
+    /// so that no look takes it for an orphan.
     var gate: GateLock = .{};
+
+    /// Test builds only: whether a spawn or a look holds the gate now.
+    pub fn gateHeld() bool {
+        comptime aegis.assert.invariant(builtin.is_test, "builtin.is_test");
+        return GateLock.bitsOf(gate.state.load(.monotonic)) & (GateLock.writing | GateLock.readers) != 0;
+    }
+
     /// The `Orphans` running in this process, if one is. Read and written
     /// holding `gate`.
     var current: ?*Orphans = null;
@@ -461,16 +492,19 @@ pub const Orphans = struct {
     /// ended among the adopted is reaped. One atomic load when none runs.
     pub fn event(io: std.Io) void {
         if (!supported or active.load(.acquire) == .idle) return;
-        gate.lock();
-        defer gate.unlock();
-        const orphans = current orelse return;
-        orphans.lock.lock();
-        defer orphans.lock.unlock();
+        const looked: LookError!void = looked: {
+            gate.lock();
+            defer gate.unlock();
+            const orphans = current orelse return;
+            orphans.lock.lock();
+            defer orphans.lock.unlock();
+            defer orphans.reapEnded(orphans.sys.?);
+            break :looked orphans.look(io);
+        };
         // An event has no caller to tell, and what this look missed the next
         // one, or `count` or `killAll`, finds and reports. It goes to the
         // program's log, at debug.
-        orphans.look(io) catch |err| log.debug("orphans: a look after an event failed ({t}); the next one looks again", .{err});
-        orphans.reapEnded(orphans.sys.?);
+        looked catch |err| log.debug("orphans: a look after an event failed ({t}); the next one looks again", .{err});
     }
 
     pub const OwnError = error{
@@ -480,6 +514,8 @@ pub const Orphans = struct {
         SystemResources,
     } || std.Io.UnexpectedError;
 
+    /// A spawn's hold on the gate, from `begin` to `finish`. What its holder may
+    /// do in between is what `gate` says: nothing that goes through an `Io`.
     pub const Spawn = struct {
         /// Private: the running `Orphans` the spawn registers with, if any.
         orphans: ?*Orphans,
@@ -501,8 +537,9 @@ pub const Orphans = struct {
         }
 
         /// Puts the child just started on the list of conduit's own. On an error
-        /// the child is not on it, and the caller ends and reaps it: a child
-        /// conduit cannot tell from an orphan is not one to hand back.
+        /// the child is not on it, and the caller ends and reaps it before
+        /// `finish`: a child conduit cannot tell from an orphan is not one to
+        /// hand back.
         /// Unexpected after successful registration or finish; failed registration may retry.
         pub fn started(spawn: *Spawn, pid: posix.pid_t) Orphans.OwnError!void {
             const state = spawn;

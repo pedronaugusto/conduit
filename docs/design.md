@@ -509,7 +509,11 @@ its list of conduit's own children is reached by a look under one of them held
 alone, and by a spawn under that one shared and a second; and a spawn as it
 begins and `deinit` take them with no `std.Io` to wait with. So these are locks of one aegis cell whose waiters give
 the processor back between tries (`src/spin.zig`, and the gate in
-`src/orphans.zig`).
+`src/orphans.zig`). Whoever holds one of `Orphans`' never parks its task: on a
+reactor runtime of one thread the thread would go to a task that spins for the
+lock. So while the gate is held a spawn makes system calls as they are, and one
+that fails ends the child, opens the gate and only then closes its pipes
+through its `Io`; a line for the program's log waits until then too.
 
 ## Expect: literal patterns, or the caller's matcher
 

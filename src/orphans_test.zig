@@ -4,6 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const daemon = @import("testing/daemon.zig");
 const reap = @import("testing/support.zig").reap;
+const Descriptors = @import("testing/support.zig").Descriptors;
+const shakedown = @import("shakedown");
 const Child = @import("child.zig").Child;
 const Reaper = @import("reaper.zig").Reaper;
 const Orphans = @import("orphans.zig").Orphans;
@@ -133,6 +135,53 @@ test "one Orphans runs at a time, and stopping it restores the process attribute
     try testing.expect(try subreaperNow());
     try other.stop(io);
     try testing.expectEqual(before, try subreaperNow());
+}
+
+/// Counts the closes that go through an `Io`, and those among them made while
+/// a spawn or a look holds the gate.
+const Closes = struct {
+    const Observer = shakedown.Layer(@This(), .{ .fileClose = close });
+    all: usize = 0,
+    held: usize = 0,
+
+    fn close(userdata: ?*anyopaque, files: []const std.Io.File) void {
+        const observer = Observer.of(userdata);
+        observer.state.all += 1;
+        if (Orphans.gateHeld()) observer.state.held += 1;
+        for (files) |file| file.close(observer.base);
+    }
+};
+
+test "a spawn that fails while Orphans runs closes nothing through its Io before looks may run again" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    var orphans: Orphans = .init(gpa);
+    try orphans.start(io);
+    defer end(&orphans);
+    var closes: Closes.Observer = .init(io, .{});
+    const observed = closes.io();
+    var failed: usize = 0;
+    // Short at each open of the spawn in its turn, by both ways to start one.
+    for ([_]Child.Descendants{ .survive, .contain }) |descendants| for (0..16) |free| {
+        const descriptors: Descriptors = try .leave(free);
+        const spawned = Child.spawn(gpa, observed, .{
+            .argv = &.{"/bin/true"},
+            .stdio = .ignore,
+            .detach = descendants == .contain,
+            .descendants = descendants,
+        });
+        descriptors.restore();
+        var child = spawned catch {
+            failed += 1;
+            continue;
+        };
+        defer child.deinit(io);
+        reap(&child, io);
+    };
+    try testing.expect(failed > 0);
+    try testing.expect(closes.state.all > 0);
+    try testing.expectEqual(@as(usize, 0), closes.state.held);
 }
 
 test "Orphans are unsupported off Linux" {
