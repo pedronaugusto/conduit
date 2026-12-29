@@ -8,7 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
-- `Child.SpawnError` has `InvalidBatchArgument` and `PriorityFailed` and no longer `UnsupportedBatchFile`, and with it `Child.spawn`, `conduit.run`, `conduit.RunError`, `conduit.spawnShell`, `conduit.SpawnShellError` and `Shell.SpawnError`: a batch file is run now, and what is refused is an argument that cannot reach it unchanged. Migration: a switch on one of them names the new ones, and a program that looked for the old one to run `cmd.exe` itself gives the script as `argv[0]`.
+- `Child.SpawnError` has `InvalidBatchArgument` and `PriorityFailed` and no longer `UnsupportedBatchFile`, and with it `Child.spawn`, `conduit.run`, `conduit.RunError`, `conduit.spawnShell`, `conduit.SpawnShellError`, `Shell.SpawnError` and `Child.execError`: a batch file is run now, and what is refused is an argument that cannot reach it unchanged. Migration: a switch on one of them names the new ones, and a program that looked for the old one to run `cmd.exe` itself gives the script as `argv[0]`.
 
 ### Added
 
