@@ -69,6 +69,7 @@ test {
     _ = @import("exit_test.zig");
     _ = @import("reactor_test.zig");
     _ = @import("handles_test.zig");
+    _ = @import("tty_test.zig");
     _ = @import("lineage_test.zig");
     _ = @import("record_test.zig");
     _ = @import("run_test.zig");

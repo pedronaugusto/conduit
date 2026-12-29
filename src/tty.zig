@@ -245,17 +245,14 @@ fn getTermios(sys: door.System, handle: Handle) posix.TermiosGetError!posix.term
         switch (door.cErrno(sys.call(system.tcgetattr, .{ handle, &term }))) {
             .SUCCESS => return term,
             .INTR => continue,
-            // A device that is no terminal answers as its driver does: Darwin's /dev/null with NODEV.
-            .NOTTY, .BADF, .NODEV, .NXIO, .INVAL => return error.NotATerminal,
-            else => |err| return door.unexpectedErrno(err),
+            else => |err| return if (saysNoTerminal(err)) error.NotATerminal else door.unexpectedErrno(err),
         }
     };
     while (true) {
         switch (door.linuxErrno(sys.callVariadic(std.os.linux.ioctl, .{ handle, std.os.linux.T.CGETS, @intFromPtr(&term) }))) { // safe: the address of a local termios the ioctl writes, alive across it
             .SUCCESS => return term,
             .INTR => continue,
-            .NOTTY, .BADF => return error.NotATerminal,
-            else => |err| return door.unexpectedErrno(err),
+            else => |err| return if (saysNoTerminal(err)) error.NotATerminal else door.unexpectedErrno(err),
         }
     }
 }
@@ -263,16 +260,47 @@ fn getTermios(sys: door.System, handle: Handle) posix.TermiosGetError!posix.term
 /// Sets a terminal's attributes at once, as `tcsetattr` with `TCSANOW`
 /// does; on Linux through the kernel's `TCSETS`, for `getTermios`'s reason.
 fn setTermios(sys: door.System, handle: Handle, term: posix.termios) posix.TermiosSetError!void {
-    if (!is_linux) return sys.call(posix.tcsetattr, .{ handle, .NOW, term });
+    if (!is_linux) while (true) {
+        switch (door.cErrno(sys.call(system.tcsetattr, .{ handle, .NOW, &term }))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .IO => return error.ProcessOrphaned,
+            else => |err| return if (saysNoTerminal(err)) error.NotATerminal else door.unexpectedErrno(err),
+        }
+    };
     while (true) {
         switch (door.linuxErrno(sys.callVariadic(std.os.linux.ioctl, .{ handle, std.os.linux.T.CSETS, @intFromPtr(&term) }))) { // safe: the address of a parameter the ioctl reads, alive across it
             .SUCCESS => return,
             .INTR => continue,
-            .NOTTY, .BADF => return error.NotATerminal,
             .IO => return error.ProcessOrphaned,
-            else => |err| return door.unexpectedErrno(err),
+            else => |err| return if (saysNoTerminal(err)) error.NotATerminal else door.unexpectedErrno(err),
         }
     }
+}
+
+/// Whether `err`, the answer to a question only a terminal has an answer to,
+/// says that the handle is none. The one list of them: each system, and each
+/// driver, says it in its own way.
+fn saysNoTerminal(err: posix.E) bool {
+    // Darwin's answer for a socket of the local kind, which its headers call
+    // `EOPNOTSUPP` and the standard library has no name for: it gives that one
+    // to `ENOTSUP`, 45.
+    if (is_darwin and @backingInt(err) == 102) return true;
+    return switch (err) {
+        // Every system, for a file or a pipe.
+        .NOTTY,
+        // Every system, for a descriptor that is closed.
+        .BADF,
+        // Darwin, for a device of another kind, `/dev/null` among them.
+        .NODEV,
+        // Darwin, for a socket of the internet kind.
+        .NXIO,
+        // Drivers that know no such request, Linux's among them.
+        .INVAL,
+        .OPNOTSUPP,
+        => true,
+        else => false,
+    };
 }
 
 /// What `restore` can meet: the same as `rawMode`.
@@ -348,10 +376,8 @@ pub fn winSize(io: std.Io, handle: Handle) WinSizeError!Size {
     var ws: posix.winsize = undefined;
     switch (door.errno(sys.callVariadic(system.ioctl, .{ handle, request(ioctl_request.get_window_size), @intFromPtr(&ws) }))) { // safe: the address of a local winsize the ioctl reads or writes, alive across it
         .SUCCESS => return .fromWinsize(ws),
-        .NOTTY => return error.NotATerminal,
-        .BADF => unreachable, // Invalid descriptor.
         .FAULT => unreachable, // `ws` is on this stack.
-        else => |err| return door.unexpectedErrno(err),
+        else => |err| return if (saysNoTerminal(err)) error.NotATerminal else door.unexpectedErrno(err),
     }
 }
 
@@ -401,10 +427,8 @@ fn setWinSizePosix(sys: door.System, handle: Handle, size: Size) SetWinSizeError
     const ws = size.toWinsize();
     switch (door.errno(sys.callVariadic(system.ioctl, .{ handle, request(ioctl_request.set_window_size), @intFromPtr(&ws) }))) { // safe: the address of a local winsize the ioctl reads or writes, alive across it
         .SUCCESS => return,
-        .NOTTY => return error.NotATerminal,
-        .BADF => unreachable, // Invalid descriptor.
         .FAULT => unreachable, // `ws` is on this stack.
-        else => |err| return door.unexpectedErrno(err),
+        else => |err| return if (saysNoTerminal(err)) error.NotATerminal else door.unexpectedErrno(err),
     }
 }
 
@@ -622,9 +646,8 @@ fn ttyNamePosix(sys: door.System, handle: Handle, buffer: []u8) TtyNameError![]c
     else
         @fromBackingInt(@intCast(@as(u16, @truncate(@as(u32, @intCast(rc))))));
     return switch (err) {
-        .NOTTY, .BADF, .INVAL => error.NotATerminal,
         .RANGE => error.NameTooLong,
-        else => door.unexpectedErrno(err),
+        else => if (saysNoTerminal(err)) error.NotATerminal else door.unexpectedErrno(err),
     };
 }
 
@@ -683,15 +706,13 @@ fn foregroundGroupPosix(sys: door.System, handle: Handle) ForegroundGroupError!p
         switch (door.errno(sys.callVariadic(system.ioctl, .{ handle, request(tiocgpgrp), @intFromPtr(&group) }))) { // safe: the address of a local the ioctl writes a pid to, alive across it
             .SUCCESS => {},
             .NOTTY => return unclaimed(sys, handle),
-            .BADF, .INVAL => return error.NotATerminal,
-            else => |err| return door.unexpectedErrno(err),
+            else => |err| return if (saysNoTerminal(err)) error.NotATerminal else door.unexpectedErrno(err),
         }
     } else {
         group = sys.call(libc.tcgetpgrp, .{handle});
         if (group < 0) return switch (door.cErrno(@as(c_int, -1))) {
             .NOTTY => unclaimed(sys, handle),
-            .BADF, .INVAL => error.NotATerminal,
-            else => |err| door.unexpectedErrno(err),
+            else => |err| if (saysNoTerminal(err)) error.NotATerminal else door.unexpectedErrno(err),
         };
     }
 
