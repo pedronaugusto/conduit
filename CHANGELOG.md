@@ -56,6 +56,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux a process with no environment left, as `clearenv` leaves it, has an empty one: `environ.inherit` gives the overrides alone, and `Child.spawn`, `conduit.run` and `conduit.spawnShell` run.
 - On POSIX `winSize`, `setWinSize`, `rawMode`, `restore`, `isTty`, `foregroundGroup` and `ttyName` agree on what is no terminal: `error.NotATerminal`, or false, for a closed descriptor, for a device such as `/dev/null` and for a socket, on Darwin too.
 - On Windows `Child.tryWait` alone reaps a child spawned with `.descendants = .contain`, or one that was killed, once its job holds no process, whether or not the job's message that says so arrives.
+- `Child.exchangeInto` takes one writer in both places of `Child.Sinks` on every system, Windows too: all the bytes of both streams reach it, those of each read together.
 
 ## [0.13.2] - 2026-12-28
 

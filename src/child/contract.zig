@@ -1005,7 +1005,9 @@ pub const ExchangeError = FedError || error{
 
 /// Where `Child.exchangeInto` writes what the child writes: each read lands in
 /// the writer's buffer, and each writer is flushed once its stream is done.
-/// Both are written from the calling task alone.
+/// Both are written from the calling task alone. They may be the same writer,
+/// which then takes the bytes of both, those of each read together; each read
+/// is copied to it from a buffer of the call's own.
 pub const Sinks = struct {
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,

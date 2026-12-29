@@ -488,6 +488,8 @@ it collects and `environ` the map it returns; both say whose they are.
 `Child.exchange` allocates what `output` does, one call at a time, and copies
 none of its input. `Child.exchangeInto` allocates nothing of its own: each read
 lands in the caller's writer's buffer, which grows only as that writer does.
+One writer for both streams is copied to instead: two reads may be outstanding
+at once, and it has one buffer.
 `conduit.run` allocates what `exchange` does, beside the child it starts.
 The descendant walks of POSIX signalling and `Record.end` use the bounded
 workspace the kill section describes. A `Record` and its text take no

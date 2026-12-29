@@ -234,6 +234,31 @@ test "exchangeInto writes to a writer with no buffer what it reads, up to max_by
     try testing.expectEqual(kept, out.fullCount());
 }
 
+test "one writer for both streams takes every byte of each" {
+    // Far more than the pipes hold, so reads of both streams are waited on at
+    // once and the writer grows between them.
+    const lines = 3000;
+    const width = 40;
+    const argv: []const []const u8 = if (@import("builtin").target.os.tag == .windows)
+        &.{ "cmd.exe", "/d", "/c", "for /L %i in (1,1,3000) do @(echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 1>&2 & echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy)" }
+    else
+        &.{ "/bin/sh", "-c", "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy; i=$((i+1)); done" };
+    var child = try Child.spawn(gpa, io, .{
+        .argv = argv,
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .pipe } },
+    });
+    defer child.deinit(io);
+    var both: std.Io.Writer.Allocating = .init(gpa);
+    defer both.deinit();
+    const minute: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } };
+    const ended = try child.exchangeInto(io, "", .{ .stdout = &both.writer, .stderr = &both.writer }, .{ .timeout = minute });
+    try testing.expect(!ended.timed_out);
+    try testing.expect(Child.succeeded(ended.term));
+    try testing.expect(!ended.stdout_truncated and !ended.stderr_truncated);
+    try testing.expectEqual(@as(usize, lines * width), std.mem.count(u8, both.written(), "x"));
+    try testing.expectEqual(@as(usize, lines * width), std.mem.count(u8, both.written(), "y"));
+}
+
 test "a writer that fails is not written again, and is reported once the child has ended" {
     const input = try bulk();
     defer gpa.free(input);

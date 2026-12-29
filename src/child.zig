@@ -1779,8 +1779,12 @@ pub const Child = struct {
     /// Each stream is read into its writer's own buffer where it has one, so
     /// what the child writes is never copied on its way: a writer over
     /// storage that is wiped when let go keeps a secret the child prints out
-    /// of any other memory. Each writer takes at most `max_bytes`, and is
-    /// flushed once the child has ended and its stream is drained. A writer
+    /// of any other memory. One writer may take both streams: the bytes of
+    /// each read stay together, in the order they were read, which is not
+    /// always the order the child wrote them in (`Stream.stdout` keeps that),
+    /// and they pass through a buffer of this call's on their way, as one
+    /// buffer cannot take two reads at once. Each writer takes at most
+    /// `max_bytes` of a stream, and is flushed once the child has ended and its stream is drained. A writer
     /// with room for exactly what the child wrote took all of it; one with
     /// none left for a byte that came has failed. A writer
     /// that fails is not written again; its stream is read to the end
@@ -1910,6 +1914,8 @@ pub const Child = struct {
         failure: Failure,
         /// The stream has ended, failed, or was never this process's to read.
         done: bool,
+        /// The other stream's collector, where both have one writer.
+        twin: ?*const Collector,
 
         const Failure = enum(u8) { none, read_failed, write_failed };
 
@@ -1922,7 +1928,24 @@ pub const Child = struct {
                 .truncated = false,
                 .failure = .none,
                 .done = false,
+                .twin = null,
             };
+        }
+
+        /// Tells two collectors with one writer of each other. The reads of
+        /// two streams may be outstanding at once, and one writer has one
+        /// buffer to lend: neither is read into it then (`prepare`).
+        fn pair(out: *Collector, err: *Collector) void {
+            if (out.sink != err.sink) return;
+            out.twin = err;
+            err.twin = out;
+        }
+
+        /// Whether the writer has failed, for this stream or for the other
+        /// one it takes: it is not written again.
+        fn writerFailed(collector: *const Collector) bool {
+            if (collector.failure == .write_failed) return true;
+            return if (collector.twin) |twin| twin.failure == .write_failed else false;
         }
 
         fn readFailed(collector: *const Collector) bool {
@@ -2172,21 +2195,22 @@ pub const Child = struct {
     /// Where one read of a stream lands: in its writer's buffer, in a buffer
     /// of the reader's copied to a writer that has none, nowhere, past
     /// `max_bytes` or once the writer has failed, or refused by a writer that
-    /// had no room for more, which is its failure only once there is more.
+    /// had no room for more, which is its failure only once there is more. A
+    /// writer that takes both streams is copied to.
     const Landing = enum { direct, copied, dropped, refused };
 
     /// Where the next read of a stream lands, and what it reads into: the
     /// writer's own buffer, so what the child writes is never copied on its
-    /// way, or `spare`, copied to a writer with none and dropped past
-    /// `max_bytes`. A writer that gives no room has not failed yet: the read
+    /// way, or `spare`, copied to a writer with none, or with one for both
+    /// streams, and dropped past `max_bytes`. A writer that gives no room has not failed yet: the read
     /// may find the stream's end, and then it took all there was.
     fn prepare(into: *Collector, max_bytes: aegis.units.Bytes(usize), spare: []u8) struct { Landing, []u8 } {
         // What the cap leaves once the kept bytes are taken from it: none past it.
         const none: aegis.units.Bytes(usize) = .fromRaw(0);
         const room = max_bytes.sub(.fromRaw(into.kept)) catch none;
-        var landing: Landing = if (room.eql(none) or into.failure == .write_failed)
+        var landing: Landing = if (room.eql(none) or into.writerFailed())
             .dropped
-        else if (into.sink.buffer.len == 0) .copied else .direct;
+        else if (into.sink.buffer.len == 0 or into.twin != null) .copied else .direct;
         var buffer: []u8 = spare;
         if (landing == .direct) {
             // The read lands in the writer's buffer itself: no copy follows it,
@@ -2208,10 +2232,18 @@ pub const Child = struct {
         into.read +|= n;
         switch (landing) {
             .direct => into.sink.advance(n),
-            .copied => into.sink.writeAll(buffer[0..n]) catch {
-                into.failure = .write_failed;
-                into.truncated = true;
-                return;
+            .copied => {
+                // The writer may have failed for the other stream since this
+                // read began.
+                if (into.writerFailed()) {
+                    into.truncated = true;
+                    return;
+                }
+                into.sink.writeAll(buffer[0..n]) catch {
+                    into.failure = .write_failed;
+                    into.truncated = true;
+                    return;
+                };
             },
             .dropped => {
                 // Past the cap, or the writer failed; either way reading goes
@@ -2389,6 +2421,7 @@ pub const Child = struct {
     ) CollectError!Ended {
         var out = Collector.init(sinks.stdout);
         var err = Collector.init(sinks.stderr);
+        out.pair(&err);
 
         const streams = [2]?std.Io.File{
             if (child.stdoutFile()) |f| f else null,
@@ -2484,6 +2517,7 @@ pub const Child = struct {
     ) CollectError!Ended {
         var out = Collector.init(sinks.stdout);
         var err = Collector.init(sinks.stderr);
+        out.pair(&err);
         const streams = [2]?std.Io.File{ child.stdoutFile(), child.stderrFile() };
         const collectors = [2]*Collector{ &out, &err };
         for (streams, collectors) |stream, collector| {
@@ -3013,6 +3047,52 @@ pub const Child = struct {
         try testing.expectEqual(@as(usize, lines * 40), std.mem.count(u8, collected.stdout(), "y"));
         try testing.expectEqual(@as(usize, lines * 40), std.mem.count(u8, collected.stderr(), "x"));
         try testing.expect(succeeded(collected.term()));
+    }
+
+    test "two streams with one writer never read into its buffer, and stop at its failure together" {
+        const testing = std.testing;
+        const cap: aegis.units.Bytes(usize) = .fromRaw(1 << 20);
+        var room: [6]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&room);
+        var out = Collector.init(&writer);
+        var err = Collector.init(&writer);
+        out.pair(&err);
+        var spares: [2][8]u8 = undefined;
+        // Both reads are outstanding at once, each into a buffer of its own.
+        const out_landing, const out_buffer = prepare(&out, cap, &spares[0]);
+        const err_landing, const err_buffer = prepare(&err, cap, &spares[1]);
+        try testing.expectEqual(Landing.copied, out_landing);
+        try testing.expectEqual(Landing.copied, err_landing);
+        try testing.expectEqual(@as([*]u8, &spares[0]), out_buffer.ptr);
+        try testing.expectEqual(@as([*]u8, &spares[1]), err_buffer.ptr);
+        @memcpy(out_buffer[0..4], "oooo");
+        @memcpy(err_buffer[0..2], "ee");
+        land(&err, err_landing, err_buffer, 2);
+        land(&out, out_landing, out_buffer, 4);
+        try testing.expectEqualStrings("eeoooo", writer.buffered());
+        try testing.expectEqual(@as(usize, 4), out.kept);
+        try testing.expectEqual(@as(usize, 2), err.kept);
+        // The writer is full: it fails for one, with the other's read begun.
+        const late_landing, const late_buffer = prepare(&err, cap, &spares[1]);
+        const full_landing, const full_buffer = prepare(&out, cap, &spares[0]);
+        full_buffer[0] = 'o';
+        land(&out, full_landing, full_buffer, 1);
+        try testing.expectEqual(.write_failed, out.failure);
+        late_buffer[0] = 'e';
+        land(&err, late_landing, late_buffer, 1);
+        try testing.expect(err.truncated);
+        try testing.expectEqual(@as(usize, 2), err.kept);
+        try testing.expectEqual(Landing.dropped, prepare(&err, cap, &spares[1])[0]);
+
+        // Two writers each lend their own.
+        var others: [2][8]u8 = undefined;
+        var first: std.Io.Writer = .fixed(&others[0]);
+        var second: std.Io.Writer = .fixed(&others[1]);
+        out = .init(&first);
+        err = .init(&second);
+        out.pair(&err);
+        try testing.expectEqual(@as([*]u8, &others[0]), prepare(&out, cap, &spares[0])[1].ptr);
+        try testing.expectEqual(@as([*]u8, &others[1]), prepare(&err, cap, &spares[1])[1].ptr);
     }
 
     test "output of an exited Darwin child needs no reader task" {
