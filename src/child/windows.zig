@@ -860,27 +860,25 @@ const PipeDirection = enum {
     from_child_synchronous,
 };
 
-/// A pipe whose child end is inheritable and whose parent end is not.
+/// A pipe, neither end inheritable: the child is given a private inheritable
+/// copy of its own (`ChildHandles`). Windows has no per-handle `O_CLOEXEC`,
+/// and a `CreateProcessW` elsewhere in this process that names no handles
+/// takes every inheritable one there is, so an end that was inheritable even
+/// for a moment could stay open in a process nobody gave it to, and a stream
+/// would not end where its owner closes it.
 ///
 /// A stream the child writes is a pipe on the named-pipe device whose end
 /// here is for overlapped reads, so `Child.output` waits on both streams and
 /// the exit from one task, or for synchronous ones where the caller reads it
 /// on a task of its own (`SpawnOptions.synchronous_reads`), and the child's
 /// end for synchronous calls, as a program expects of its standard streams
-/// (`win32.pipe`). Each end's inheritance is set as it is made.
-///
-/// Standard input is `CreatePipe`'s, written synchronously. Windows has no
-/// per-handle `O_CLOEXEC`: inheritance is a flag on the handle and
-/// `CreateProcessW` takes every inheritable handle at once. So both ends are
-/// created inheritable — there is no other way to ask — and the end this
-/// process keeps has the flag cleared again immediately, which is what stops a
-/// later, unrelated spawn from handing it to someone else.
+/// (`win32.pipe`). Standard input is `CreatePipe`'s, written synchronously.
 fn makePipe(sys: door.System, direction: PipeDirection) SpawnError!stdio_plan.Pipe {
     if (direction != .to_child) {
         const overlapped = direction == .from_child;
         const ends = sys.call(win32.pipe.create, .{.{
             .server = .{ .overlapped = overlapped },
-            .client = .{ .inherit = true, .overlapped = false },
+            .client = .{ .overlapped = false },
             .inbound = true,
         }}) catch |err| switch (err) {
             error.SystemResources => return error.SystemResources,
@@ -888,34 +886,48 @@ fn makePipe(sys: door.System, direction: PipeDirection) SpawnError!stdio_plan.Pi
         };
         return .{ .child = ends[1], .parent = ends[0], .parent_overlapped = overlapped };
     }
-    var security: windows.SECURITY_ATTRIBUTES = .{
-        .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
-        .lpSecurityDescriptor = null,
-        .bInheritHandle = .TRUE,
-    };
     var read_end: windows.HANDLE = undefined;
     var write_end: windows.HANDLE = undefined;
-    if (sys.call(win32.CreatePipe, .{ &read_end, &write_end, &security, 0 }) == .FALSE) return createError(sys);
-
+    if (sys.call(win32.CreatePipe, .{ &read_end, &write_end, null, 0 }) == .FALSE) return createError(sys);
     // Standard input, the one stream the child reads: it reads this end.
-    const ends: stdio_plan.Pipe = .{ .child = read_end, .parent = write_end };
-    _ = sys.call(win32.SetHandleInformation, .{ ends.parent, win32.handle_flag_inherit, 0 });
-    return ends;
+    return .{ .child = read_end, .parent = write_end };
 }
 
-/// The null device, opened for both directions and inheritable, so one handle
-/// can serve all three of the child's streams.
+test "neither end of a child's pipe is inheritable, and nor is its null device" {
+    if (@import("builtin").target.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const sys = door.of(io).?;
+    for ([_]PipeDirection{ .to_child, .from_child, .from_child_synchronous }) |direction| {
+        const ends = try makePipe(sys, direction);
+        for ([_]windows.HANDLE{ ends.child, ends.parent }) |handle| {
+            defer sys.call(windows.CloseHandle, .{handle});
+            try testing.expect(!try isInheritable(sys, handle));
+        }
+    }
+    const null_device = try openNul(sys);
+    defer sys.call(windows.CloseHandle, .{null_device});
+    try testing.expect(!try isInheritable(sys, null_device));
+    // The copy a child is given is, and says so to the same question.
+    const copy = try inheritableCopy(sys, null_device);
+    defer sys.call(windows.CloseHandle, .{copy});
+    try testing.expect(try isInheritable(sys, copy));
+}
+
+fn isInheritable(sys: door.System, handle: windows.HANDLE) !bool {
+    var flags: windows.DWORD = undefined;
+    try std.testing.expect(sys.call(win32.GetHandleInformation, .{ handle, &flags }) != .FALSE);
+    return flags & win32.handle_flag_inherit != 0;
+}
+
+/// The null device, opened for both directions, so one handle can serve all
+/// three of the child's streams. Not inheritable, for `makePipe`'s reason.
 fn openNul(sys: door.System) SpawnError!windows.HANDLE {
-    var security: windows.SECURITY_ATTRIBUTES = .{
-        .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
-        .lpSecurityDescriptor = null,
-        .bInheritHandle = .TRUE,
-    };
     const handle = sys.call(win32.CreateFileW, .{
         std.unicode.wtf8ToWtf16LeStringLiteral("NUL"),
         win32.generic_read | win32.generic_write,
         win32.file_share_read | win32.file_share_write,
-        &security,
+        null,
         win32.open_existing,
         0,
         null,

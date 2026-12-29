@@ -284,8 +284,8 @@ pub extern "kernel32" fn SetHandleInformation(
     dwFlags: windows.DWORD,
 ) callconv(.winapi) windows.BOOL;
 
-/// What `SetHandleInformation` would be changing. Read before a spawn marks a
-/// caller's handle inheritable, so that the flag can be put back after.
+/// A handle's flags, `handle_flag_inherit` among them; it fails for a value
+/// that names no open handle.
 pub extern "kernel32" fn GetHandleInformation(
     hObject: windows.HANDLE,
     lpdwFlags: *windows.DWORD,
