@@ -2285,6 +2285,40 @@ test "a cgroup goes with its child, the ones that the child made below it too" {
     }
 }
 
+test "a cgroup that has been removed is empty, and a wait for it to empty returns" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var watchdog: Watchdog = .init(@src(), budget_ms);
+    try watchdog.start(io);
+    defer watchdog.deinit(io);
+    var laid: Laid = try .init("populated 1\n");
+    defer laid.deinit();
+    var held = try laid.open();
+    defer held.close();
+    try testing.expectEqual(cgroup.Populated.others, held.populated());
+    try laid.tmp.dir.deleteTree(io, "held");
+    try testing.expectEqual(cgroup.Populated.none, held.populated());
+    try testing.expect(try held.waitEmpty(io, .none));
+}
+
+test "a wait for a cgroup that somebody else has removed returns" {
+    // `waitTree` is a compile error where there is neither a cgroup nor a job.
+    if (builtin.target.os.tag != .linux or !try cgroupsHere()) return error.SkipZigTest;
+    var watchdog: Watchdog = .init(@src(), budget_ms);
+    try watchdog.start(io);
+    defer watchdog.deinit(io);
+    var child = try Child.spawn(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30" }, .stdio = .ignore });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
+    const path = child.state.cgroup.path(&where).?;
+    var recorded = cgroup.Cgroup.openRecorded(io, path, child.state.cgroup.id().?).?;
+    defer recorded.close();
+    _ = try child.killWait(io, .zero);
+    try testing.expectEqual(@as(c_int, 0), c.rmdir(path));
+    try testing.expect(try recorded.waitEmpty(io, .none));
+    try testing.expect(try child.waitTree(io, .none));
+}
+
 /// A leader that makes a cgroup `in` below the one named on its input and has
 /// a shell move there, which prints its pid and then says it was asked to end.
 /// With `threaded`, a threaded one, whose own `cgroup.procs` cannot be read.

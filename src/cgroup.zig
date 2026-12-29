@@ -1280,16 +1280,13 @@ const MemberOps = struct {
 
     /// Whether anything is still running in the cgroup, from
     /// `cgroup.events`. A process that has ended and waits to be reaped is
-    /// not.
+    /// not, and nothing is in a cgroup that has been removed.
     pub fn populated(cgroup: *const MemberOps) Populated {
         const sys = cgroup.sys orelse return .unknown;
         const fd = sys.callVariadic(c.openat, .{ cgroup.dir, "cgroup.events", std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
-        if (fd < 0) return .unknown;
+        if (fd < 0) return ifGone(door.cErrno(@as(c_int, -1)));
         defer _ = sys.call(c.close, .{fd});
-        var text: [256]u8 = undefined;
-        const n = sys.call(c.read, .{ fd, &text, text.len });
-        if (n <= 0) return .unknown;
-        return parsePopulated(text[0..@intCast(n)]);
+        return readPopulated(sys, fd);
     }
 
     /// Wait for `cgroup.events` to say the cgroup is empty. The event file
@@ -1300,7 +1297,8 @@ const MemberOps = struct {
     /// reactor's, a priority event on the descriptor, so cancelation and the
     /// deadline are its own. If the file cannot be opened, read or waited on,
     /// only then use bounded 1–4 ms clock-based checks. True means empty; false means the
-    /// deadline passed or the state could not be read.
+    /// deadline passed or the state could not be read. A cgroup that somebody
+    /// has removed is empty.
     pub fn waitEmpty(cgroup: *const MemberOps, io: std.Io, timeout: std.Io.Timeout) std.Io.Cancelable!bool {
         return try cgroup.waitEmptyOr(io, timeout, null) == .empty;
     }
@@ -1485,10 +1483,24 @@ fn inodeAt(sys: door.System, dir: posix.fd_t, name: [:0]const u8, flags: u32) ?u
 /// start.
 fn populatedAt(sys: door.System, fd: posix.fd_t) Populated {
     if (door.linuxErrno(sys.call(std.os.linux.lseek, .{ fd, 0, std.os.linux.SEEK.SET })) != .SUCCESS) return .unknown;
+    return readPopulated(sys, fd);
+}
+
+fn readPopulated(sys: door.System, fd: posix.fd_t) Populated {
     var text: [256]u8 = undefined;
     const n = sys.call(c.read, .{ fd, &text, text.len });
-    if (n <= 0) return .unknown;
+    if (n < 0) return ifGone(door.cErrno(n));
     return parsePopulated(text[0..@intCast(n)]);
+}
+
+/// What a `cgroup.events` that cannot be read says: the kernel removes only a
+/// cgroup nothing runs in, and then has no file to open (`ENOENT`) and none
+/// behind one already open (`ENODEV`).
+fn ifGone(err: posix.E) Populated {
+    return switch (err) {
+        .NOENT, .NODEV => .none,
+        else => .unknown,
+    };
 }
 
 fn parsePopulated(text: []const u8) Populated {

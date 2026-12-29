@@ -45,6 +45,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux a signal that is waiting for the calling thread no longer makes `CapturedPid.alive` false for a process that runs, and `Record.end` and `Child.kill` no longer pass one over for it.
 - On Linux a process group whose members could not be read for want of a descriptor is not taken for an empty one: `Reaper` with `end_tree` keeps to its grace, and `Record.end` does not say that the group is gone.
 - On Linux and FreeBSD a program spawned with `.descendants = .contain` never runs when `Child.spawn` returns an error, and a shortage met as its supervisor is recorded is `error.SystemResources`. A supervisor that could not begin is told by its cause, such as `error.ProcessFdQuotaExceeded`, however soon it has ended.
+- On Linux a wait for a child's cgroup to empty ends when somebody else has removed the cgroup, `Child.waitTree` and `Record.end` among them.
 
 ## [0.13.2] - 2026-12-28
 
