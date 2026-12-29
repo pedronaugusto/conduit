@@ -2754,6 +2754,35 @@ pub const Child = struct {
         _ = try child.wait(io);
     }
 
+    test "a contained child that is only ever asked is reaped though its job's messages never came" {
+        if (!is_windows) return error.SkipZigTest;
+        const io = std.testing.io;
+        var child = try Child.spawn(std.testing.allocator, io, .{
+            .argv = &.{ "cmd.exe", "/c", "exit 7" },
+            .stdio = .ignore,
+            .descendants = .contain,
+        });
+        defer child.deinit(io);
+        try reactor.wait(io, .{ .object = child.state.spawned }, Deadline.within(.fromSeconds(30)));
+        // Nothing is left in the job, and it says so once: that is taken here
+        // and dropped, as a port short of quota drops it.
+        const events = &(child.state.job_events orelse return error.TestNoJob);
+        const until = Deadline.of(io, Deadline.within(.fromSeconds(30))).toTimeout();
+        while (true) switch (events.next(io, until) catch |err| switch (err) {
+            // Lost on its way: what this test is about.
+            error.Timeout => break,
+            else => |e| return e,
+        }) {
+            .active_process_zero => break,
+            else => {},
+        };
+        const term = for (0..1000) |_| {
+            if (try child.tryWait(io)) |term| break term;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.TestNeverReaped;
+        try std.testing.expectEqual(Term{ .exited = 7 }, term);
+    }
+
     const WindowsCompletion = struct {
         pub fn releaseSurvivors(child: *Child) Child.TryWaitError!void {
             try child.releaseJobSurvivors();
@@ -2768,37 +2797,40 @@ pub const Child = struct {
                 return door.unexpectedWin32(sys.?.call(windows.GetLastError, .{}));
             try child.holdMembers();
         }
+        /// Whether the job holds nothing, by its accounting and by the handle
+        /// of each member held. A job that holds nothing stays so, as only a
+        /// process in it can add another, and that answer is kept.
         pub fn empty(child: *Child) Child.TryWaitError!bool {
-            return try child.jobEmpty() and child.liveMember() == null;
-        }
-        /// Whether the job has reported that it holds nothing. Never blocks, and
-        /// is not a cancelation point: a cancel stays pending for the next one.
-        pub fn ended(child: *Child, io: std.Io) Child.TryWaitError!bool {
             const state = child.state;
-            if (state.tree_ended) return true;
-            const events = &(state.job_events orelse return error.Unexpected);
+            if (!state.tree_ended) state.tree_ended = try child.jobEmpty() and child.liveMember() == null;
+            return state.tree_ended;
+        }
+        /// Takes in what the job has said and holds each process that joined
+        /// it, whose handle then says when it has ended. Never blocks, and is
+        /// not a cancelation point: a cancel stays pending for the next one.
+        pub fn heard(child: *Child, io: std.Io) Child.TryWaitError!void {
+            const state = child.state;
+            if (state.tree_ended) return;
+            const events = &(state.job_events orelse return);
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
+            var dropped = false;
             while (true) {
                 const message = events.next(io, Deadline.within(.zero)) catch |err| switch (err) {
-                    error.Timeout => return false,
+                    error.Timeout => return,
                     error.Canceled => unreachable, // unreachable: cancelation is blocked above
-                    // The reports overflowed and some were dropped, the last one
-                    // perhaps: what the job holds says whether it was.
-                    error.SystemResources => if (try empty(child)) {
-                        state.tree_ended = true;
-                        return true;
-                    } else continue,
+                    // Some reports were dropped, and those that were kept are
+                    // still to be read; said twice, there is no room for any.
+                    error.SystemResources => {
+                        if (dropped) return;
+                        dropped = true;
+                        continue;
+                    },
                     error.Unexpected => return error.Unexpected,
                 };
                 switch (message) {
                     .new_process => |id| child.holdMember(id),
-                    // Said before the last member's handle is signaled: what
-                    // is held says whether it has ended.
-                    .active_process_zero => if (child.liveMember() == null) {
-                        state.tree_ended = true;
-                        return true;
-                    } else return false,
+                    // The job is asked what it holds, not told.
                     else => {},
                 }
             }

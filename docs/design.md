@@ -31,7 +31,8 @@ do about that is the program's.
 point.** A child's end is a `pidfd` on Linux, a kqueue registration on Darwin
 and the BSDs and the process handle on Windows; `output` waits on that and the
 two pipes in one call; a held process is its `pidfd` or the same registration;
-a Windows job says in its own messages that it holds nothing.
+a Windows job is asked what it holds. Its messages only say when to look again:
+Windows does not promise to deliver them.
 [reactor](https://github.com/pedronaugusto/reactor) makes each wait. On a
 reactor runtime it is an operation of the calling task's loop and holds no
 thread. On `std.Io.Threaded`, or any other `Io`, it holds the calling thread

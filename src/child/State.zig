@@ -59,13 +59,12 @@ spawned: Spawned,
 /// way a signal to a process group does on POSIX. `null` once `deinit` has
 /// closed it; the lifecycle policy determines whether closing it ends members.
 job: if (is_windows) ?windows.HANDLE else void,
-/// Windows only: what the job reports, which is how `waitTree` learns that the
-/// job has emptied. Attached before anything is in the job and detached before
-/// `job` is closed.
+/// Windows only: what the job reports, which is how a wait learns which
+/// processes joined it and when to look at it again. Attached before anything
+/// is in the job and detached before `job` is closed.
 job_events: if (is_windows) ?reactor.Job else void,
-/// Windows only: whether the job has been heard to empty. `waitTree` sets it,
-/// and answers from it thereafter: the message is posted once and taking it
-/// off the job's reports consumes it.
+/// Windows only: whether the job has been seen to hold nothing, its members'
+/// handles signaled. Every later question is answered from it.
 tree_ended: if (is_windows) bool else void,
 /// Windows only: the job's members, each opened to wait for its end. The
 /// job's accounting, and the message saying it holds no process, drop a

@@ -2,14 +2,17 @@
 const std = @import("std");
 const Child = @import("../contract.zig");
 
-/// `System.ended` reads what the job has reported, which takes the `io` the
-/// reports come through.
+/// What the job holds is the answer. Its messages are a hint: Windows does not
+/// promise to deliver them, the one that says it holds no process among them.
+/// `System.heard` takes in those that came, through `io`, before the job is
+/// asked, so that a member one of them names is held and waited for.
 pub fn poll(comptime System: type, io: std.Io, context: anytype, term: Child.Term, policy: Child.Descendants, ending: bool) Child.TryWaitError!?Child.Term {
     if (policy == .survive and !ending and term == .exited) {
         try System.releaseSurvivors(context);
     } else {
         try System.end(context);
-        if (!try System.empty(context) or !try System.ended(context, io)) return null;
+        try System.heard(context, io);
+        if (!try System.empty(context)) return null;
     }
     return term;
 }
@@ -23,9 +26,7 @@ test "Windows completion keeps the root status unpublished while Job members rem
         fn end(self: *Self) !void {
             self.stops += 1;
         }
-        fn ended(_: *Self, _: std.Io) !bool {
-            return true;
-        }
+        fn heard(_: *Self, _: std.Io) !void {}
         fn empty(self: *Self) !bool {
             return self.members == 0;
         }
@@ -47,9 +48,7 @@ test "Windows completion reports a failed Job stop or accounting query" {
         fn end(self: *Self) !void {
             if (self.fail_stop) return error.Unexpected;
         }
-        fn ended(_: *Self, _: std.Io) !bool {
-            return true;
-        }
+        fn heard(_: *Self, _: std.Io) !void {}
         fn empty(self: *Self) !bool {
             if (self.fail_query) return error.Unexpected;
             return true;
@@ -65,22 +64,27 @@ test "Windows completion reports a failed Job stop or accounting query" {
     try std.testing.expectEqual(@as(?Child.Term, term), try poll(Backend, std.testing.io, &backend, term, .contain, false));
 }
 
-test "Windows completion waits for the Job termination notification after accounting reaches zero" {
+test "Windows completion asks the Job itself, once what it said has been taken in, and needs no message" {
     const Backend = struct {
         const Self = @This();
-        notified: bool = false,
+        /// A process the job says has joined, and that has not ended.
+        joined: usize,
+        live: usize = 0,
         fn releaseSurvivors(_: *Self) !void {}
         fn end(_: *Self) !void {}
-        fn empty(_: *Self) !bool {
-            return true;
+        fn heard(self: *Self, _: std.Io) !void {
+            self.live += self.joined;
+            self.joined = 0;
         }
-        fn ended(self: *Self, _: std.Io) !bool {
-            return self.notified;
+        fn empty(self: *Self) !bool {
+            return self.live == 0;
         }
     };
-    var backend: Backend = .{};
     const term: Child.Term = .{ .exited = 7 };
-    try std.testing.expectEqual(@as(?Child.Term, null), try poll(Backend, std.testing.io, &backend, term, .contain, false));
-    backend.notified = true;
-    try std.testing.expectEqual(@as(?Child.Term, term), try poll(Backend, std.testing.io, &backend, term, .contain, false));
+    var silent: Backend = .{ .joined = 0 };
+    try std.testing.expectEqual(@as(?Child.Term, term), try poll(Backend, std.testing.io, &silent, term, .contain, false));
+    var busy: Backend = .{ .joined = 1 };
+    try std.testing.expectEqual(@as(?Child.Term, null), try poll(Backend, std.testing.io, &busy, term, .contain, false));
+    busy.live = 0;
+    try std.testing.expectEqual(@as(?Child.Term, term), try poll(Backend, std.testing.io, &busy, term, .contain, false));
 }

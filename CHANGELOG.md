@@ -55,6 +55,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows the ends of a child's pipes that `Child.spawn` and `conduit.run` keep are never inheritable, not for a moment: a process that another part of the program starts at the same time does not hold a child's input open.
 - On Linux a process with no environment left, as `clearenv` leaves it, has an empty one: `environ.inherit` gives the overrides alone, and `Child.spawn`, `conduit.run` and `conduit.spawnShell` run.
 - On POSIX `winSize`, `setWinSize`, `rawMode`, `restore`, `isTty`, `foregroundGroup` and `ttyName` agree on what is no terminal: `error.NotATerminal`, or false, for a closed descriptor, for a device such as `/dev/null` and for a socket, on Darwin too.
+- On Windows `Child.tryWait` alone reaps a child spawned with `.descendants = .contain`, or one that was killed, once its job holds no process, whether or not the job's message that says so arrives.
 
 ## [0.13.2] - 2026-12-28
 
