@@ -106,6 +106,15 @@ pub const linuxSigdelset = std.os.linux.sigdelset;
 pub const cErrnoLocation = std.c._errno;
 /// The running process's environment block (Windows), read in place.
 pub const peb = std.os.windows.peb;
+/// The running process's environment (POSIX), read in place, null-terminated.
+/// A C library may leave no array at all where there is no variable, as
+/// glibc's `clearenv` does, though the standard library declares one that is
+/// always there: that is the empty environment here.
+pub fn environ() [*:null]const ?[*:0]const u8 {
+    const variable: *const ?[*:null]const ?[*:0]const u8 = @ptrCast(&std.c.environ); // safe: the same pointer, read as one that may be null
+    return if (variable.*) |variables| variables else &no_variables;
+}
+const no_variables: [0:null]?[*:0]const u8 = .{};
 /// The system directory (Windows), read from the process's shared data.
 pub const systemDirectory = std.os.windows.getSystemDirectoryWtf16Le;
 

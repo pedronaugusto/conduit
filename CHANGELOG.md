@@ -53,6 +53,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows `Child.spawn` and `conduit.run` return `error.AccessDenied` for a program that asks to run as administrator, where the calling process does not, not `error.Unexpected`.
 - `Pty.open` is `error.NoDevice` where the system has no `/dev/ptmx` or no `/dev/pts`, as in a bare chroot, not `error.Unexpected`.
 - On Windows the ends of a child's pipes that `Child.spawn` and `conduit.run` keep are never inheritable, not for a moment: a process that another part of the program starts at the same time does not hold a child's input open.
+- On Linux a process with no environment left, as `clearenv` leaves it, has an empty one: `environ.inherit` gives the overrides alone, and `Child.spawn`, `conduit.run` and `conduit.spawnShell` run.
 
 ## [0.13.2] - 2026-12-28
 

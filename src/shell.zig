@@ -195,8 +195,9 @@ fn fromEnvironment(gpa: Allocator, sys: door.System, name: []const u8) Allocator
         const program = try gpa.dupe(u8, buffer[0..len]);
         return program;
     }
+    const variables = door.environ();
     var index: usize = 0;
-    while (std.c.environ[index]) |entry| : (index += 1) {
+    while (variables[index]) |entry| : (index += 1) {
         const pair = std.mem.span(entry);
         if (pair.len <= name.len) continue;
         if (!std.mem.eql(u8, pair[0..name.len], name)) continue;

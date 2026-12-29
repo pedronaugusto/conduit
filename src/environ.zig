@@ -9,6 +9,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const door = @import("door");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.target.os.tag == .windows;
@@ -132,9 +133,25 @@ fn current() std.process.Environ {
 /// This process's `environ` array, which has no length but is
 /// null-terminated.
 fn posixBlock() []const [*:0]const u8 {
+    const variables = door.environ();
     var count: usize = 0;
-    while (std.c.environ[count] != null) count += 1;
-    return @ptrCast(std.c.environ[0..count]);
+    while (variables[count] != null) count += 1;
+    return @ptrCast(variables[0..count]);
+}
+
+test "a process with no environment array has an empty environment" {
+    if (is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    // What `clearenv` leaves, on the C libraries that keep no empty array.
+    const variable: *?[*:null]?[*:0]u8 = @ptrCast(&std.c.environ);
+    const before = variable.*;
+    variable.* = null;
+    defer variable.* = before;
+    try std.testing.expectEqual(null, door.environ()[0]);
+    var map = try inherit(gpa, &.{.{ .name = "CONDUIT_TEST_ONLY", .value = "alone" }});
+    defer map.deinit();
+    try std.testing.expectEqual(@as(usize, 1), map.count());
+    try std.testing.expectEqualStrings("alone", map.get("CONDUIT_TEST_ONLY").?);
 }
 
 test "an environment entry without a name or an equals sign is no variable" {

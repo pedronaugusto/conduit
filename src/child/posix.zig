@@ -363,7 +363,7 @@ const Exec = struct {
         const envp: [*:null]const ?[*:0]const u8 = if (environment) |map| envp: {
             const block = try map.createPosixBlock(arena, .{});
             break :envp block.slice.ptr;
-        } else c.environ;
+        } else door.environ();
 
         const path_value: ?[]const u8 = switch (options.path_search) {
             .child_environ => if (options.environ) |map| map.get("PATH") else environPath(),
@@ -1041,8 +1041,9 @@ fn searchPath(
 /// `PATH` from this process's own environment, without a `std.process.Environ`
 /// to read it from.
 fn environPath() ?[]const u8 {
+    const variables = door.environ();
     var i: usize = 0;
-    while (c.environ[i]) |entry| : (i += 1) {
+    while (variables[i]) |entry| : (i += 1) {
         const pair = std.mem.span(entry);
         if (std.mem.startsWith(u8, pair, "PATH=")) return pair["PATH=".len..];
     }
