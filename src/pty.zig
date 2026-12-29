@@ -689,7 +689,10 @@ pub const Pty = struct {
         return switch (number) {
             .MFILE => error.ProcessFdQuotaExceeded,
             .NFILE => error.SystemFdQuotaExceeded,
-            .AGAIN, .NOSPC, .NXIO => error.NoDevice,
+            // The first two where the system has no terminal left to give,
+            // the rest where it has none: no `/dev/ptmx` or no `/dev/pts`, as
+            // in a bare chroot, or one with no driver behind it.
+            .AGAIN, .NOSPC, .NOENT, .NODEV, .NXIO => error.NoDevice,
             .ACCES, .PERM => error.PermissionDenied,
             .NOMEM => error.SystemResources,
             else => |err| door.unexpectedErrno(err),
@@ -1075,6 +1078,13 @@ pub const Pty = struct {
         try testing.expectError(error.OutOfMemory, Pty.open(failing.allocator(), std.testing.io, .{}));
     }
 };
+
+test "a system with no pseudo-terminal to open says so, whichever way it does" {
+    if (is_windows) return error.SkipZigTest;
+    for ([_]posix.E{ .AGAIN, .NOSPC, .NOENT, .NODEV, .NXIO }) |number| {
+        try std.testing.expectEqual(error.NoDevice, Pty.openError(number));
+    }
+}
 
 /// Test-only placement of an already duplicated POSIX master.
 pub fn placeMasterForTest(pty: *Pty, descriptor: posix.fd_t) void {

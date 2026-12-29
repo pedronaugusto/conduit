@@ -48,6 +48,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux a wait for a child's cgroup to empty ends when somebody else has removed the cgroup, `Child.waitTree` and `Record.end` among them.
 - `Orphans.list` reads an adopted process's start again where it could not be read as the process was adopted, for want of a descriptor for one, and does not stay at `error.IdentityUnavailable`.
 - On Windows `Child.spawn` and `conduit.run` return `error.AccessDenied` for a program that asks to run as administrator, where the calling process does not, not `error.Unexpected`.
+- `Pty.open` is `error.NoDevice` where the system has no `/dev/ptmx` or no `/dev/pts`, as in a bare chroot, not `error.Unexpected`.
 
 ## [0.13.2] - 2026-12-28
 
