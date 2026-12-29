@@ -672,7 +672,8 @@ pub const SpawnError = error{
     /// The program was not found, under that path or anywhere on `PATH`.
     FileNotFound,
     /// The program is not executable by this process, or `cwd` cannot be
-    /// entered.
+    /// entered. On Windows also a program that asks to run as administrator,
+    /// where this process does not.
     AccessDenied,
     PermissionDenied,
     /// A component of the program's path is not a directory.

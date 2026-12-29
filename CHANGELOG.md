@@ -47,6 +47,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux and FreeBSD a program spawned with `.descendants = .contain` never runs when `Child.spawn` returns an error, and a shortage met as its supervisor is recorded is `error.SystemResources`. A supervisor that could not begin is told by its cause, such as `error.ProcessFdQuotaExceeded`, however soon it has ended.
 - On Linux a wait for a child's cgroup to empty ends when somebody else has removed the cgroup, `Child.waitTree` and `Record.end` among them.
 - `Orphans.list` reads an adopted process's start again where it could not be read as the process was adopted, for want of a descriptor for one, and does not stay at `error.IdentityUnavailable`.
+- On Windows `Child.spawn` and `conduit.run` return `error.AccessDenied` for a program that asks to run as administrator, where the calling process does not, not `error.Unexpected`.
 
 ## [0.13.2] - 2026-12-28
 

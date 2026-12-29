@@ -1005,9 +1005,16 @@ const AttributeList = struct {
 /// `GetLastError` as one of `SpawnError`. Every call in this file that can
 /// fail for a reason a caller might act on reports it this way.
 fn createError(sys: door.System) SpawnError {
-    return switch (sys.call(windows.GetLastError, .{})) {
+    return spawnError(sys.call(windows.GetLastError, .{}));
+}
+
+/// What a failed call's last error means, as one of `SpawnError`.
+fn spawnError(code: windows.Win32Error) SpawnError {
+    return switch (code) {
         .FILE_NOT_FOUND, .PATH_NOT_FOUND, .MOD_NOT_FOUND => error.FileNotFound,
-        .ACCESS_DENIED => error.AccessDenied,
+        // A program whose manifest asks for an administrator is not started
+        // by a process without those rights: only the shell asks for them.
+        .ACCESS_DENIED, .ELEVATION_REQUIRED => error.AccessDenied,
         .INVALID_NAME, .BAD_PATHNAME => error.FileNotFound,
         .FILENAME_EXCED_RANGE => error.NameTooLong,
         .DIRECTORY => error.BadWorkingDirectory,
@@ -1018,4 +1025,9 @@ fn createError(sys: door.System) SpawnError {
         .MAX_THRDS_REACHED => error.ResourceLimitReached,
         else => |err| door.unexpectedWin32(err),
     };
+}
+
+test "a program that asks for an administrator is AccessDenied, as one this process may not run is" {
+    try std.testing.expectEqual(error.AccessDenied, spawnError(.ELEVATION_REQUIRED));
+    try std.testing.expectEqual(error.AccessDenied, spawnError(.ACCESS_DENIED));
 }
