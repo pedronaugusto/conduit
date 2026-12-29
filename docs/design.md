@@ -152,7 +152,9 @@ spawn into one takes `posix_spawn` only where the C library can start a child
 in a cgroup — glibc 2.39 and later, as built for — and the fork otherwise,
 since joining a cgroup is a write and there is no file action for one; this
 process holds one more descriptor per child, and makes and removes one directory per child
-under its own cgroup, named `conduit-<pid>-<n>`; `deinit` removes it, and
+under its own cgroup, named `conduit-<pid>-<n>`; `deinit` removes it, with the
+empty ones its processes made below it, deepest first and only once
+`cgroup.events` says that nothing runs in any of them, and
 one whose processes outlive the child is left to them and removed by a later
 spawn or `deinit` once they have ended. Up to sixteen such cgroups retain
 their directory handles so later cleanup verifies the identity before removal.

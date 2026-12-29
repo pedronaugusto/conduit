@@ -37,6 +37,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On POSIX no signal handler of the calling process runs in a child between its `fork` and its program: a signal that reaches the child there acts by default, and one sent to the caller's group is dropped by a child spawned with `detach`.
 - On Windows `Pty.open`, `Channel.open`, `Child.spawn` and `conduit.run` return `error.SystemResources` where a quota, the kernel's memory or the commit limit has no room for what they make, not `error.Unexpected`.
 - On Linux `Child.kill` with `.terminate` or `.interrupt`, `Reaper` with `end_tree` and `Record.end` ask every process of the child's tree to end, one in a cgroup that the tree made below the child's own too. Where the tree nests them more than sixteen deep, `Child.kill` asks the child alone and is `error.OutOfMemory`, and the other two end the tree without asking it.
+- On Linux `Child.deinit` and `Record.end` remove the empty cgroups that a child's processes made below its own, and then the child's.
 
 ## [0.13.2] - 2026-12-28
 

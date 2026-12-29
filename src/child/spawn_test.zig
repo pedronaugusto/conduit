@@ -2177,6 +2177,62 @@ test "cgroups nested deeper than are read are an error, with no member signalled
     try testing.expectEqual(@as(?Child.Term, null), try own.tryWait(io));
 }
 
+test "removing a cgroup removes the empty ones below it, and touches none while something runs there" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var laid: Laid = try .init("populated 1\n");
+    defer laid.deinit();
+    const dir = laid.tmp.dir;
+    try dir.createDirPath(io, "held/a/b/c");
+    try dir.createDirPath(io, "held/d");
+    // One that will not go, as a cgroup some process has just come into, keeps
+    // those above it and no other.
+    try dir.createDirPath(io, "held/e/f");
+    try laid.write("held/e/kept", "");
+
+    var held = try laid.open();
+    defer held.close();
+    try testing.expect(!held.remove());
+    for ([_][]const u8{ "held/a/b/c", "held/d", "held/e/f" }) |path| try dir.access(io, path, .{});
+
+    try laid.write("held/cgroup.events", "populated 0\n");
+    // The held one stays: an ordinary directory with files in it does not go.
+    try testing.expect(!held.remove());
+    for ([_][]const u8{ "held/a", "held/d", "held/e/f" }) |path| try testing.expectError(error.FileNotFound, dir.access(io, path, .{}));
+    try dir.access(io, "held/e/kept", .{});
+}
+
+test "a cgroup goes with its child, the ones that the child made below it too" {
+    if (is_windows or !try cgroupsHere()) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |by_record| {
+        var child = try Child.spawn(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "read d; mkdir \"$d/a\" \"$d/a/b\" \"$d/c\" && echo made; exec sleep 100" },
+            .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
+        });
+        var released = false;
+        defer if (!released) {
+            reap(&child, io);
+            child.deinit(io);
+        };
+        var where: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
+        const path = child.state.cgroup.path(&where).?;
+        try child.stdinFile().?.writeStreamingAll(io, path);
+        try child.stdinFile().?.writeStreamingAll(io, "\n");
+        {
+            var sink: Sink = .{};
+            defer sink.deinit();
+            try sink.start(child.stdoutFile().?);
+            try sink.expect("made");
+        }
+        var recorded = cgroup.Cgroup.openRecorded(io, path, child.state.cgroup.id().?).?;
+        defer recorded.close();
+        _ = try child.killWait(io, .zero);
+        if (by_record) try testing.expect(recorded.remove());
+        child.deinit(io);
+        released = true;
+        try testing.expect(!cgroupExists(path));
+    }
+}
+
 /// A leader that makes a cgroup `in` below the one named on its input and has
 /// a shell move there, which prints its pid and then says it was asked to end.
 /// With `threaded`, a threaded one, whose own `cgroup.procs` cannot be read.

@@ -41,12 +41,14 @@
 //! and runs without one; the parent then removes the cgroup, and tries no more
 //! where the refusal is one that lasts.
 //!
-//! `Child.deinit` removes the cgroup. One still holding processes — what a
-//! child started and nobody ended — cannot be removed while they run and is
-//! left to them: it is remembered, and removed by a later spawn or `deinit`
-//! of this process once it is empty. Up to sixteen such cgroups retain their
-//! directory handles so later cleanup cannot remove a replacement at the same
-//! name. Those processes stay contained and run on as they would have.
+//! `Child.deinit` removes the cgroup, and with it the empty ones its processes
+//! made below it. One still holding processes — what a child started and nobody
+//! ended — cannot be removed while they run and is left to them: it is
+//! remembered, and removed by a later spawn or `deinit` of this process once
+//! it is empty. Up to sixteen such cgroups retain their directory handles so
+//! later cleanup cannot remove a replacement at the same name; one past that
+//! is left where it is, and the program's log says so. Those processes stay
+//! contained and run on as they would have.
 //!
 //! What stays out of reach: a descendant that moves itself to another cgroup
 //! it may write to — asks systemd for a scope of its own, say. The cgroup is
@@ -62,6 +64,8 @@ const posix = std.posix;
 const c = std.c;
 const Deadline = @import("deadline.zig").Deadline;
 const tty = @import("conduit.tty");
+
+const log = std.log.scoped(.conduit);
 
 /// Whether this system has cgroups for `spawn` to use at all.
 pub const supported = builtin.target.os.tag == .linux;
@@ -733,15 +737,21 @@ const Leftovers = struct {
     var owners: aegis.Guarded([16]?LinuxCgroup) = .init(@splat(null));
 
     fn add(cgroup: LinuxCgroup) void {
+        if (retained(cgroup)) return;
+        // Bounded retention: a directory past the bound remains for the
+        // owner of this process's cgroup, with no later by-name removal.
+        if (cgroup.sys) |sys| _ = sys.call(c.close, .{cgroup.dir});
+        log.warn("sixteen cgroups wait to be removed already: " ++ Name.form ++ " is left where it is", .{ cgroup.name.owner, cgroup.name.sequence });
+    }
+
+    fn retained(cgroup: LinuxCgroup) bool {
         var guard = owners.acquireScheduling();
         defer guard.deinit();
         for (guard.value()) |*slot| if (slot.* == null) {
             slot.* = cgroup;
-            return;
+            return true;
         };
-        // Bounded retention: a directory past the bound remains for the
-        // owner of this process's cgroup, with no later by-name removal.
-        if (cgroup.sys) |sys| _ = sys.call(c.close, .{cgroup.dir});
+        return false;
     }
 
     fn sweep() void {
@@ -876,20 +886,29 @@ const LinuxCgroup = struct {
         return if (named_id == owned_id) .matching else .gone;
     }
 
-    /// Remove an empty cgroup, refusing a path that now names another one.
-    /// Returns false while it is populated or the path cannot be verified.
+    /// Remove an empty cgroup and those below it, refusing a path that now
+    /// names another one. Returns false while anything runs in it, while more
+    /// is below it than `clearBelow` removes at once, or where the path cannot
+    /// be verified.
     /// Linux cannot compare the inode and remove the name atomically; a
     /// replacement between verification and removal can change the final entry.
     pub fn remove(cgroup: *LinuxCgroup) bool {
         if (!cgroup.active()) return true;
         const sys = cgroup.sys orelse return true;
-        if (cgroup.namedIdentity() != .matching) return false;
-        var buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
-        const at = cgroup.path(&buffer) orelse return false;
-        if (sys.call(c.rmdir, .{at}) != 0) return false;
+        if (!cgroup.removeNamed(sys)) {
+            if (!(MemberOps{ .dir = cgroup.dir, .sys = sys }).clearBelow()) return false;
+            if (!cgroup.removeNamed(sys)) return false;
+        }
         _ = sys.call(c.close, .{cgroup.dir});
         cgroup.* = none;
         return true;
+    }
+
+    fn removeNamed(cgroup: *const LinuxCgroup, sys: door.System) bool {
+        if (cgroup.namedIdentity() != .matching) return false;
+        var buffer: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
+        const at = cgroup.path(&buffer) orelse return false;
+        return sys.call(c.rmdir, .{at}) == 0;
     }
 
     pub fn kill(cgroup: *const LinuxCgroup) bool {
@@ -1024,20 +1043,27 @@ const LinuxRecorded = struct {
         return inodeAt(sys, recorded.parent, recorded.name[0..recorded.name_len :0], std.os.linux.AT.SYMLINK_NOFOLLOW) == recorded.recorded_id;
     }
 
-    /// Remove the empty directory through the held parent only if its name
-    /// still has the recorded inode. A rename or replacement between this
-    /// check and unlinkat can still change the final entry; Linux has no
-    /// conditional unlinkat that compares the inode atomically.
+    /// Remove the empty directory, and those below it, through the held parent
+    /// only if its name still has the recorded inode. A rename or replacement
+    /// between this check and unlinkat can still change the final entry; Linux
+    /// has no conditional unlinkat that compares the inode atomically.
     pub fn remove(recorded: *LinuxRecorded) bool {
         const sys = recorded.sys;
         if (!recorded.active()) return true;
-        if (!recorded.namedIdentityMatches()) return false;
-        if (sys.call(c.unlinkat, .{ recorded.parent, recorded.name[0..recorded.name_len :0], c.AT.REMOVEDIR }) != 0) return false;
+        if (!recorded.removeNamed()) {
+            if (!(MemberOps{ .dir = recorded.dir, .sys = sys }).clearBelow()) return false;
+            if (!recorded.removeNamed()) return false;
+        }
         _ = sys.call(c.close, .{recorded.dir});
         _ = sys.call(c.close, .{recorded.parent});
         recorded.dir = -1;
         recorded.parent = -1;
         return true;
+    }
+
+    fn removeNamed(recorded: *const LinuxRecorded) bool {
+        if (!recorded.namedIdentityMatches()) return false;
+        return recorded.sys.call(c.unlinkat, .{ recorded.parent, recorded.name[0..recorded.name_len :0], c.AT.REMOVEDIR }) == 0;
     }
 
     pub fn close(recorded: *LinuxRecorded) void {
@@ -1226,6 +1252,30 @@ const MemberOps = struct {
             .OPNOTSUPP => .threaded,
             else => .unread,
         };
+    }
+
+    /// Removes every cgroup below this one, those below it first, where
+    /// nothing runs in any of them. True when all it found are gone. Only the
+    /// kernel's word that the cgroup is empty begins it, and the kernel
+    /// refuses to remove one that a process has come into since. The bounds are
+    /// `Below`'s: what is past the count is found by the next call, and what
+    /// is past the depth stays.
+    fn clearBelow(cgroup: *const MemberOps) bool {
+        if (cgroup.populated() != .none) return false;
+        const sys = cgroup.sys orelse return false;
+        var below: Below = undefined;
+        below.start(sys, cgroup.dir) catch |err| switch (err) {
+            error.OutOfMemory, error.Unlisted => return false,
+        };
+        defer below.deinit();
+        var gone = true;
+        while (below.next() catch |err| switch (err) {
+            error.OutOfMemory, error.Unlisted => return false,
+        }) |found| {
+            if (sys.call(c.unlinkat, .{ found.parent, found.name, c.AT.REMOVEDIR }) == 0) continue;
+            if (door.cErrno(@as(c_int, -1)) != .NOENT) gone = false;
+        }
+        return gone;
     }
 
     /// Whether anything is still running in the cgroup, from
