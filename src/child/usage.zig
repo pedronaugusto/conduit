@@ -7,6 +7,8 @@ const aegis = @import("aegis");
 const libc = @import("libc");
 const windows = std.os.windows;
 
+const Span = aegis.units.Duration(.nanosecond, i96);
+
 /// The processor time a child used and the most memory it held, as the system
 /// counted them when the child was reaped.
 ///
@@ -47,8 +49,9 @@ pub fn ofRusage(used: *const libc.Rusage) Usage {
 }
 
 fn ofParts(seconds: i64, microseconds: i64) std.Io.Duration {
-    const whole = seconds *| std.time.us_per_s;
-    return aegis.units.Duration(.microsecond, i64).fromRaw(whole +| microseconds).toIoDuration();
+    const whole: Span = .fromIoDuration(aegis.units.Duration(.second, i64).fromRaw(seconds).toIoDuration(), .exact);
+    const part: Span = .fromIoDuration(aegis.units.Duration(.microsecond, i64).fromRaw(microseconds).toIoDuration(), .exact);
+    return whole.saturatingAdd(part).toIoDuration();
 }
 
 /// `ru_maxrss` in bytes: Darwin counts it in them, Linux and the BSDs in KiB.
@@ -70,7 +73,7 @@ pub fn ofProcessTimes(kernel: windows.FILETIME, user: windows.FILETIME, peak_mem
 /// A span Windows counts in steps of 100 nanoseconds, in two halves.
 fn ofTicks(span: windows.FILETIME) std.Io.Duration {
     const ticks = (@as(u64, span.dwHighDateTime) << 32) | span.dwLowDateTime;
-    return aegis.units.Duration(.nanosecond, i96).fromRaw(@as(i96, ticks) * 100).toIoDuration();
+    return Span.fromRaw(@as(i96, ticks) * 100).toIoDuration();
 }
 
 test "a peak is in bytes whatever the system counts in" {
