@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking
 
 - `Child.SpawnError` has `InvalidBatchArgument` and `PriorityFailed` and no longer `UnsupportedBatchFile`, and with it `Child.spawn`, `conduit.run`, `conduit.RunError`, `conduit.spawnShell`, `conduit.SpawnShellError`, `Shell.SpawnError` and `Child.execError`: a batch file is run now, and what is refused is an argument that cannot reach it unchanged. Migration: a switch on one of them names the new ones, and a program that looked for the old one to run `cmd.exe` itself gives the script as `argv[0]`.
+- `Orphans.LookError` has `Unsettled`, and with it `Orphans.StartError`, `Orphans.ListError`, `Orphans.StopError`, `Orphans.start`, `Orphans.count`, `Orphans.list` and `Orphans.stop`: the children or the threads of this process changed during every reading, so no answer would be sure. Migration: a switch on one of them names it, and asks again.
 
 ### Added
 
@@ -39,6 +40,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux `Child.kill` with `.terminate` or `.interrupt`, `Reaper` with `end_tree` and `Record.end` ask every process of the child's tree to end, one in a cgroup that the tree made below the child's own too. Where the tree nests them more than sixteen deep, `Child.kill` asks the child alone and is `error.OutOfMemory`, and the other two end the tree without asking it.
 - On Linux `Child.deinit` and `Record.end` remove the empty cgroups that a child's processes made below its own, and then the child's.
 - On Linux a `Child.spawn` that fails while `Orphans` runs does not hold up a reactor runtime of one thread: nothing it closes through its `Io`, and no line of the program's log, waits while other spawns and looks are kept out.
+- `Orphans.count`, `list`, `killAll`, `stop` and `start` know that they have seen every child: they read until two readings in a row show the same, and look again after they reap an orphan, which may have left others. With no descriptor or memory to read a thread's children they return the error for it, and so does `start` where it was `error.Unsupported`.
 
 ## [0.13.2] - 2026-12-28
 

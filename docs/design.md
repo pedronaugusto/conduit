@@ -184,7 +184,15 @@ ends. Nothing wakes an idle program for it: a look — a read of
 bounded process scan — runs when a child of conduit's is reaped (the moment
 what it left has become this process's), when a spawn returns, and in
 `count`, `list`, `killAll` and `stop`, so an orphan that ends while none of those happens
-stays a zombie until the next one; each adopted process holds a pidfd
+stays a zombie until the next one. The kernel passes over a child in that list
+when one before it is reaped during the read, so one reading does not show that
+nothing is left. What is reaped, and a thread that ends, is not there the next
+time; so two readings in a row that show the same threads and children prove the
+first whole, and the calls that have to know, `start` among them, read until
+they have two, at most thirty-two times, and are `error.Unsettled` past that. A
+descriptor or memory that is not to be had is the call's error, never a thread
+passed over. A look after an event reads once: what it misses the next one
+finds; each adopted process holds a pidfd
 until it is reaped; each child conduit starts while it runs holds one more
 descriptor until it has been reaped, and every Linux spawn takes that lock,
 running or not. `Child.kill` does not reach an adopted process on the

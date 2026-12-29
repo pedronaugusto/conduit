@@ -137,6 +137,65 @@ test "one Orphans runs at a time, and stopping it restores the process attribute
     try testing.expectEqual(before, try subreaperNow());
 }
 
+test "an orphan that a first reading passes over is counted, listed, kept by stop and ended by killAll" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    var records: [2]Record = undefined;
+    // Each call meets an orphan that nothing has adopted yet.
+    for ([_]enum { count, list, stop, kill }{ .count, .list, .stop, .kill }) |asked| {
+        var orphans: Orphans = .init(gpa);
+        try orphans.start(io);
+        defer end(&orphans);
+        Orphans.testing_hook.first.store(.passes_over, .monotonic);
+        defer Orphans.testing_hook.first.store(.whole, .monotonic);
+        var fixture = try daemon.Fixture.start(.survive, "--race");
+        defer fixture.deinit();
+        fixture.child.closeStdin(io);
+        try testing.expect(Child.succeeded((try fixture.child.waitTimeout(io, within_budget)).?));
+        try testing.expectEqual(@as(u64, 0), orphans.adoptionCount());
+        switch (asked) {
+            .count => try testing.expectEqual(@as(usize, 1), try orphans.count(io)),
+            .list => try testing.expectEqual(fixture.daemon.held.processId(), (try orphans.list(io, &records))[0].pid),
+            .stop => try testing.expectError(error.OrphansRemain, orphans.stop(io)),
+            .kill => {
+                try orphans.killAll(io, .zero);
+                try testing.expect(!fixture.daemon.alive());
+            },
+        }
+    }
+}
+
+test "a look with no descriptor to read the children with is an error, not an answer" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    var orphans: Orphans = .init(gpa);
+    try orphans.start(io);
+    defer end(&orphans);
+    var fixture = try daemon.Fixture.start(.survive, "--race");
+    defer fixture.deinit();
+    // None for the directory of threads, then one for it and none for what a
+    // thread started.
+    for (0..2) |free| {
+        const descriptors: Descriptors = try .leave(free);
+        const counted = orphans.count(io);
+        const killed = orphans.killAll(io, .zero);
+        descriptors.restore();
+        try testing.expectError(error.ProcessFdQuotaExceeded, counted);
+        try testing.expectError(error.ProcessFdQuotaExceeded, killed);
+        try testing.expect(fixture.daemon.alive());
+    }
+    try testing.expectEqual(@as(usize, 1), try orphans.count(io));
+
+    var second: Orphans = .init(gpa);
+    defer second.deinit();
+    const descriptors: Descriptors = try .leave(0);
+    const started = second.start(io);
+    descriptors.restore();
+    try testing.expectError(error.ProcessFdQuotaExceeded, started);
+}
+
 /// Counts the closes that go through an `Io`, and those among them made while
 /// a spawn or a look holds the gate.
 const Closes = struct {
@@ -147,7 +206,7 @@ const Closes = struct {
     fn close(userdata: ?*anyopaque, files: []const std.Io.File) void {
         const observer = Observer.of(userdata);
         observer.state.all += 1;
-        if (Orphans.gateHeld()) observer.state.held += 1;
+        if (Orphans.testing_hook.gateHeld()) observer.state.held += 1;
         for (files) |file| file.close(observer.base);
     }
 };

@@ -311,7 +311,8 @@ which restores the previous subreaper setting. A failed lookup or restoration,
 `DirectChildrenRemain` and `OrphansRemain` each retain the scope for another
 call. Handle them before `deinit`, which cannot fail and leaves the owner
 undefined. This explicit process-wide scope is separate from each contained
-child's private supervisor.
+child's private supervisor. A call that cannot read every child is an error:
+`Unsettled` where they changed during each reading, which is to be asked again.
 
 Timeouts in `output`, output errors, `kill` and `killWait` still end the tree
 in either mode, within that same reach. `waitTimeout` remains an observation:

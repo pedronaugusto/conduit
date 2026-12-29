@@ -63,7 +63,10 @@
 //!   action ignores it.
 //! * A look reads `/proc/self/task/<tid>/children`, one small file per
 //!   thread, and makes one `waitid` per running child conduit started and per
-//!   adopted process, added to the reap or spawn that asked for it.
+//!   adopted process, added to the reap or spawn that asked for it. `start`,
+//!   `count`, `list`, `killAll` and `stop` have to know that no child was
+//!   passed over, which one reading does not show, and read until two in a row
+//!   show the same: two readings where nothing changes.
 //! * While it runs, each child conduit starts costs one more descriptor, a
 //!   pidfd, until the child has been reaped and a look has passed. A spawn
 //!   that cannot have it ends the child it just started, reaps it, and fails
@@ -191,12 +194,21 @@ pub const Orphans = struct {
         return orphans.adoptions.load(.acquire).raw();
     }
 
-    pub const LookError = error{
+    /// What reading this process's children, or holding one, can meet: a
+    /// shortage, which is an error and never a child passed over in silence.
+    pub const OwnError = error{
         OutOfMemory,
         ProcessFdQuotaExceeded,
         SystemFdQuotaExceeded,
         SystemResources,
     } || std.Io.UnexpectedError;
+
+    pub const LookError = error{
+        /// The children or the threads of this process changed during every
+        /// reading there was, so none of them is known to have shown every
+        /// child. What was adopted is kept; ask again.
+        Unsettled,
+    } || OwnError;
 
     pub const StartError = error{
         /// Not Linux, a kernel without `waitid` on a pidfd (5.4) or without
@@ -241,7 +253,7 @@ pub const Orphans = struct {
             orphans.own.deinit(orphans.gpa);
             orphans.own = .empty;
         }
-        try forEachChild(orphans, sys, claim);
+        try orphans.settle(sys, io, claim);
 
         orphans.sys = sys;
         orphans.running = true;
@@ -250,7 +262,7 @@ pub const Orphans = struct {
         active.store(.running, .release);
     }
 
-    pub const KillError = LookError || std.Io.Cancelable;
+    pub const KillError = OwnError || std.Io.Cancelable;
 
     /// Ends every process this one has adopted, reaps each, and returns once a
     /// look finds none left.
@@ -274,47 +286,48 @@ pub const Orphans = struct {
         if (!supported or !orphans.running) return;
         const bounded = span(grace);
         const deadline: Deadline = .after(io, bounded);
+        const sys = orphans.sys.?;
         var interval_ms: u32 = 1;
-        // A `children` file read while a child is being reaped elsewhere may pass
-        // over another child, so "nothing left" is believed after two looks.
-        var empty_looks: u8 = 0;
         var ending: [reactor.wait_max]reactor.Waitable = undefined;
         while (true) {
             var watched: usize = 0;
-            const left = left: {
+            {
                 gate.lock();
                 orphans.lock.lock();
                 defer orphans.lock.unlock();
-                {
+                const whole = whole: {
                     defer gate.unlock();
-                    try orphans.look(io);
-                }
-                orphans.reapEnded(orphans.sys.?);
+                    orphans.settle(sys, io, consider) catch |err| switch (err) {
+                        // Those that are held are asked all the same, and the
+                        // next round looks again.
+                        error.Unsettled => break :whole false,
+                        else => |e| return e,
+                    };
+                    break :whole true;
+                };
+                if (whole and orphans.adopted.items.len == 0) return;
                 const insisting = bounded.eql(.fromRaw(0)) or deadline.remainingMs(io) == 0;
                 for (orphans.adopted.items) |*held| {
-                    held.ask(orphans.sys.?, if (insisting) .kill else .terminate);
+                    held.ask(sys, if (insisting) .kill else .terminate);
                     if (watched == ending.len) continue;
                     ending[watched] = .{ .readable = held.pidfd };
                     watched += 1;
                 }
-                break :left orphans.adopted.items.len;
-            };
-            if (left == 0) {
-                empty_looks += 1;
-                if (empty_looks == 2) return;
-                continue;
             }
-            empty_looks = 0;
             // A pidfd turns readable when its process ends. One reaped and
             // closed meanwhile reads as ready, and the next look says why.
-            const next: std.Io.Timeout = .{ .duration = .{ .raw = aegis.units.Duration(.millisecond, u32).fromRaw(interval_ms).toIoDuration(), .clock = .awake } };
-            _ = reactor.waitAny(io, ending[0..watched], next) catch |err| switch (err) {
+            const next = aegis.units.Duration(.millisecond, u32).fromRaw(interval_ms).toIoDuration();
+            interval_ms = @min(interval_ms * 2, kill_slice_ms);
+            if (watched == 0) {
+                try std.Io.sleep(io, next, .awake);
+                continue;
+            }
+            _ = reactor.waitAny(io, ending[0..watched], .{ .duration = .{ .raw = next, .clock = .awake } }) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.Timeout => {},
                 error.Unsupported => unreachable, // unreachable: a pidfd's readability is waited on everywhere
                 error.Unexpected => return error.Unexpected,
             };
-            interval_ms = @min(interval_ms * 2, kill_slice_ms);
         }
     }
 
@@ -324,7 +337,8 @@ pub const Orphans = struct {
     /// Looks, reaps every adopted process that has ended, and says how many are
     /// left: still running, or ended in the moment since. Zero when this is not
     /// running. The call for a program that wants the zombies gone now rather
-    /// than at conduit's next event.
+    /// than at conduit's next event. Never fewer than there are: where not every
+    /// child could be read it is an error.
     pub fn count(orphans: *Orphans, io: std.Io) LookError!usize {
         orphans.pin.check(orphans);
         if (!supported or !orphans.running) return 0;
@@ -333,9 +347,8 @@ pub const Orphans = struct {
         defer orphans.lock.unlock();
         {
             defer gate.unlock();
-            try orphans.look(io);
+            try orphans.settle(orphans.sys.?, io, consider);
         }
-        orphans.reapEnded(orphans.sys.?);
         return orphans.adopted.items.len;
     }
 
@@ -358,9 +371,8 @@ pub const Orphans = struct {
         defer orphans.lock.unlock();
         {
             defer gate.unlock();
-            try orphans.look(io);
+            try orphans.settle(orphans.sys.?, io, consider);
         }
-        orphans.reapEnded(orphans.sys.?);
         const n = @min(out.len, orphans.adopted.items.len);
         if (n == 0) return out[0..0];
         const boot = cgroups.bootIdentityOf(orphans.sys.?) orelse return error.IdentityUnavailable;
@@ -391,8 +403,7 @@ pub const Orphans = struct {
         defer gate.unlock();
         orphans.lock.lock();
         defer orphans.lock.unlock();
-        try orphans.look(io);
-        orphans.reapEnded(orphans.sys.?);
+        try orphans.settle(orphans.sys.?, io, consider);
         if (orphans.own.items.len != 0) return error.DirectChildrenRemain;
         if (orphans.adopted.items.len != 0) return error.OrphansRemain;
         if (!orphans.was_subreaper) try setSubreaper(orphans.sys.?, false);
@@ -469,12 +480,6 @@ pub const Orphans = struct {
     /// so that no look takes it for an orphan.
     var gate: GateLock = .{};
 
-    /// Test builds only: whether a spawn or a look holds the gate now.
-    pub fn gateHeld() bool {
-        comptime aegis.assert.invariant(builtin.is_test, "builtin.is_test");
-        return GateLock.bitsOf(gate.state.load(.monotonic)) & (GateLock.writing | GateLock.readers) != 0;
-    }
-
     /// The `Orphans` running in this process, if one is. Read and written
     /// holding `gate`.
     var current: ?*Orphans = null;
@@ -492,27 +497,24 @@ pub const Orphans = struct {
     /// ended among the adopted is reaped. One atomic load when none runs.
     pub fn event(io: std.Io) void {
         if (!supported or active.load(.acquire) == .idle) return;
-        const looked: LookError!void = looked: {
+        const looked: OwnError!void = looked: {
             gate.lock();
             defer gate.unlock();
             const orphans = current orelse return;
             orphans.lock.lock();
             defer orphans.lock.unlock();
-            defer orphans.reapEnded(orphans.sys.?);
-            break :looked orphans.look(io);
+            const sys = orphans.sys.?;
+            defer _ = orphans.reapEnded(sys);
+            // One reading: a child it passes over is found by the next event,
+            // or by a call that has to know.
+            _ = orphans.read(sys, io, consider, .first) catch |err| break :looked err;
+            break :looked {};
         };
         // An event has no caller to tell, and what this look missed the next
         // one, or `count` or `killAll`, finds and reports. It goes to the
         // program's log, at debug.
         looked catch |err| log.debug("orphans: a look after an event failed ({t}); the next one looks again", .{err});
     }
-
-    pub const OwnError = error{
-        OutOfMemory,
-        ProcessFdQuotaExceeded,
-        SystemFdQuotaExceeded,
-        SystemResources,
-    } || std.Io.UnexpectedError;
 
     /// A spawn's hold on the gate, from `begin` to `finish`. What its holder may
     /// do in between is what `gate` says: nothing that goes through an `Io`.
@@ -678,7 +680,7 @@ pub const Orphans = struct {
 
         const Asked = enum(u8) { nothing, terminate, kill };
 
-        const OpenError = LookError || error{Gone};
+        const OpenError = OwnError || error{Gone};
 
         fn open(sys: door.System, pid: posix.pid_t) OpenError!Held {
             const rc = sys.call(linux.pidfd_open, .{ pid, 0 });
@@ -687,10 +689,7 @@ pub const Orphans = struct {
                 // Reaped and gone, or a number that names a thread: nothing to
                 // hold either way.
                 .SRCH, .INVAL => error.Gone,
-                .MFILE => error.ProcessFdQuotaExceeded,
-                .NFILE => error.SystemFdQuotaExceeded,
-                .NOMEM => error.SystemResources,
-                else => |err| door.unexpectedErrno(err),
+                else => |err| shortage(err),
             };
         }
 
@@ -725,7 +724,7 @@ pub const Orphans = struct {
 
         /// Whether the process is a child of this one, reaped by nobody yet. Asked
         /// of the pidfd, so it is about this process and no other given its pid.
-        fn isChild(held: Held, sys: door.System) LookError!bool {
+        fn isChild(held: Held, sys: door.System) OwnError!bool {
             return isChildWith(PidfdWait, sys, held);
         }
 
@@ -747,7 +746,7 @@ pub const Orphans = struct {
             }
         };
 
-        fn isChildWith(comptime System: type, sys: door.System, held: Held) LookError!bool {
+        fn isChildWith(comptime System: type, sys: door.System, held: Held) OwnError!bool {
             var info = std.mem.zeroes(linux.siginfo_t);
             while (true) {
                 switch (System.child(sys, held.pidfd, &info)) {
@@ -803,11 +802,45 @@ pub const Orphans = struct {
     /// this process had at `start` may have been made with another.
     const wait_all: u32 = 0x40000000;
 
-    /// Finds every child of this process that is neither conduit's own nor
-    /// adopted already, and adopts it. The caller holds `gate` alone and `lock`.
-    /// An adoption sets the owner's event through `io`, the caller's own.
-    fn look(orphans: *Orphans, io: std.Io) LookError!void {
-        const sys = orphans.sys.?;
+    /// What one reading of this process's threads and their children showed, to
+    /// be compared with the next one's.
+    const Reading = enum(u64) { _ };
+
+    /// How many readings a call makes before it is `error.Unsettled`.
+    const readings_max = 32;
+
+    /// Which reading of a call one is.
+    const Turn = enum { first, later };
+
+    /// Hands every child there is to `each`, and reaps the adopted ones that
+    /// have ended. The caller holds `gate` alone and `lock`.
+    ///
+    /// One reading does not show that it was whole. The kernel passes over a
+    /// child in a `children` file when one listed before it is reaped while the
+    /// file is read, and a thread that ends hands its children to another,
+    /// which may have been read already. Either way what the reading did show
+    /// is not there the next time: so two readings in a row that show the same
+    /// prove that the first passed over nothing. An adopted process that is
+    /// reaped may have left children since it was looked at, and is followed by
+    /// another reading for them.
+    fn settle(orphans: *Orphans, sys: door.System, io: std.Io, comptime each: Each) LookError!void {
+        var before: ?Reading = null;
+        for (0..readings_max) |n| {
+            const now = try orphans.read(sys, io, each, if (n == 0) .first else .later);
+            const reaped = orphans.reapEnded(sys);
+            if (before) |last| if (last == now and reaped == 0) return;
+            before = now;
+        }
+        return error.Unsettled;
+    }
+
+    /// What is done with a child a reading shows.
+    const Each = fn (*Orphans, door.System, posix.pid_t) OwnError!void;
+
+    /// One reading of this process's children, each handed to `each`. The
+    /// caller holds `gate` alone and `lock`. An adoption sets the owner's event
+    /// through `io`, the caller's own.
+    fn read(orphans: *Orphans, sys: door.System, io: std.Io, comptime each: Each, turn: Turn) OwnError!Reading {
         if (builtin.is_test) _ = looks.fetchAddWrapping(.fromRaw(1), .monotonic);
         // A child of conduit's own that its owner has reaped is no longer a child
         // at all, and its pid may be given to a process this one should adopt.
@@ -827,10 +860,36 @@ pub const Orphans = struct {
         const before = orphans.adoptions.load(.monotonic);
         // An adoption made before an error is announced all the same.
         defer if (!orphans.adoptions.load(.monotonic).eql(before)) orphans.adoption_pulse.bump(io);
-        try forEachChild(orphans, sys, consider);
+        var shown: Shown = .{ .passes_over = builtin.is_test and turn == .first and testing_hook.first.load(.monotonic) == .passes_over };
+        try forEachChild(orphans, sys, each, &shown);
+        return @fromBackingInt(shown.hash.final());
     }
 
-    fn consider(orphans: *Orphans, sys: door.System, pid: posix.pid_t) LookError!void {
+    /// Test builds only.
+    pub const testing_hook = if (builtin.is_test) struct {
+        /// `.passes_over`: the first reading of every look shows no child, as
+        /// the kernel may pass over one.
+        pub var first: aegis.Atomic(First) = .init(.whole);
+        pub const First = enum(u8) { whole, passes_over };
+
+        /// Whether a spawn or a look holds the gate now.
+        pub fn gateHeld() bool {
+            return GateLock.bitsOf(gate.state.load(.monotonic)) & (GateLock.writing | GateLock.readers) != 0;
+        }
+    } else struct {};
+
+    /// What a reading has shown so far: each thread, and each child with the
+    /// thread it was listed by, in their order.
+    const Shown = struct {
+        hash: std.hash.Wyhash = .init(0),
+        passes_over: bool,
+
+        fn add(shown: *Shown, tid: posix.pid_t, child: posix.pid_t) void {
+            shown.hash.update(std.mem.asBytes(&[2]posix.pid_t{ tid, child }));
+        }
+    };
+
+    fn consider(orphans: *Orphans, sys: door.System, pid: posix.pid_t) OwnError!void {
         for (orphans.own.items) |held| if (held.pid == pid) return;
         for (orphans.adopted.items) |held| if (held.pid == pid) return;
         const held = Held.openAdopted(sys, pid) catch |err| switch (err) {
@@ -845,7 +904,8 @@ pub const Orphans = struct {
     }
 
     /// `start`'s look: every child there is is somebody's.
-    fn claim(orphans: *Orphans, sys: door.System, pid: posix.pid_t) LookError!void {
+    fn claim(orphans: *Orphans, sys: door.System, pid: posix.pid_t) OwnError!void {
+        for (orphans.own.items) |held| if (held.pid == pid) return;
         const held = Held.openChild(sys, pid) catch |err| switch (err) {
             error.Gone => return,
             else => |e| return e,
@@ -856,8 +916,10 @@ pub const Orphans = struct {
         };
     }
 
-    /// Reaps every adopted process that has ended. The caller holds `lock`.
-    fn reapEnded(orphans: *Orphans, sys: door.System) void {
+    /// Reaps every adopted process that has ended, and says how many. The caller
+    /// holds `lock`.
+    fn reapEnded(orphans: *Orphans, sys: door.System) usize {
+        var reaped: usize = 0;
         var i: usize = 0;
         while (i < orphans.adopted.items.len) {
             const held = orphans.adopted.items[i];
@@ -866,9 +928,11 @@ pub const Orphans = struct {
                 .reaped, .gone => {
                     held.close(sys);
                     _ = orphans.adopted.swapRemove(i);
+                    reaped += 1;
                 },
             }
         }
+        return reaped;
     }
 
     fn releaseAll(orphans: *Orphans, sys: door.System) void {
@@ -880,7 +944,10 @@ pub const Orphans = struct {
 
     /// Whether the running kernel has what this needs, asked of this process.
     fn probe(sys: door.System) StartError!void {
-        const self = Held.open(sys, sys.call(linux.getpid, .{})) catch return error.Unsupported;
+        const self = Held.open(sys, sys.call(linux.getpid, .{})) catch |err| switch (err) {
+            error.Gone, error.Unexpected => return error.Unsupported,
+            else => |e| return e,
+        };
         defer self.close(sys);
         var info = std.mem.zeroes(linux.siginfo_t);
         const rc = sys.call(linux.waitid, .{ .PIDFD, self.pidfd, &info, wait_exited | wait_no_hang, null });
@@ -890,7 +957,10 @@ pub const Orphans = struct {
         var path_buffer: [64]u8 = undefined;
         const path = std.mem.printSentinel(&path_buffer, "/proc/self/task/{d}/children", .{sys.call(linux.gettid, .{})}, 0) catch return error.Unsupported;
         const children = sys.callVariadic(c.open, .{ path, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
-        if (children < 0) return error.Unsupported;
+        if (children < 0) {
+            const err = door.cErrno(@as(c_int, -1));
+            return if (door.isShortage(err)) shortage(err) else error.Unsupported;
+        }
         _ = sys.call(c.close, .{children});
     }
 
@@ -909,21 +979,12 @@ pub const Orphans = struct {
     }
 
     /// Calls `each` with every child of every thread of this process, from
-    /// `/proc/self/task/<tid>/children`. A thread that ends while this reads is
-    /// passed over, with its children: they are another thread's by then, or
-    /// this process's next time round.
-    fn forEachChild(
-        orphans: *Orphans,
-        sys: door.System,
-        comptime each: fn (*Orphans, door.System, posix.pid_t) LookError!void,
-    ) LookError!void {
+    /// `/proc/self/task/<tid>/children`, and adds what it met to `shown`. A
+    /// thread that ends while this reads is passed over, with its children: they
+    /// are another thread's by then, and the next reading's.
+    fn forEachChild(orphans: *Orphans, sys: door.System, comptime each: Each, shown: *Shown) OwnError!void {
         const dir = sys.callVariadic(c.open, .{ "/proc/self/task", std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
-        if (dir < 0) return switch (door.cErrno(@as(c_int, -1))) {
-            .MFILE => error.ProcessFdQuotaExceeded,
-            .NFILE => error.SystemFdQuotaExceeded,
-            .NOMEM => error.SystemResources,
-            else => |err| door.unexpectedErrno(err),
-        };
+        if (dir < 0) return shortage(door.cErrno(@as(c_int, -1)));
         defer _ = sys.call(c.close, .{dir});
 
         var entries: [1024]u8 align(@alignOf(linux.dirent64)) = undefined;
@@ -932,51 +993,74 @@ pub const Orphans = struct {
             switch (door.linuxErrno(rc)) {
                 .SUCCESS => {},
                 .INTR => continue,
-                else => |err| return door.unexpectedErrno(err),
+                else => |err| return shortage(err),
             }
             if (rc == 0) return;
             var names: tree.Dirents = .{ .bytes = entries[0..rc] };
             while (names.next()) |name| {
                 const tid = tree.pidOf(name) orelse continue;
+                shown.add(tid, 0);
                 var file_buffer: [tree.children_path_max + 1]u8 = undefined;
                 const file = tree.childrenPath(&file_buffer, tid);
                 const fd = sys.callVariadic(c.openat, .{ dir, file, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
-                if (fd < 0) continue;
+                if (fd < 0) switch (door.cErrno(@as(c_int, -1))) {
+                    .NOENT, .SRCH => continue,
+                    else => |err| return shortage(err),
+                };
                 defer _ = sys.call(c.close, .{fd});
-                try eachListed(orphans, sys, each, fd);
+                try eachListed(orphans, sys, each, shown, tid, fd);
             }
         }
     }
 
-    /// The pids a `children` file lists, space-separated, each handed to `each`.
+    /// The pids the `children` file of thread `tid` lists, space-separated,
+    /// each handed to `each`.
     fn eachListed(
         orphans: *Orphans,
         sys: door.System,
-        comptime each: fn (*Orphans, door.System, posix.pid_t) LookError!void,
+        comptime each: Each,
+        shown: *Shown,
+        tid: posix.pid_t,
         fd: posix.fd_t,
-    ) LookError!void {
+    ) OwnError!void {
         var buffer: [4096]u8 = undefined;
         var number: posix.pid_t = 0;
         var digits: usize = 0;
         while (true) {
             const n = sys.call(c.read, .{ fd, &buffer, buffer.len });
-            if (n < 0) {
-                if (door.cErrno(@as(c_int, -1)) == .INTR) continue;
-                break;
-            }
-            if (n == 0) break;
-            for (buffer[0..@intCast(n)]) |byte| {
+            if (n < 0) switch (door.cErrno(@as(c_int, -1))) {
+                .INTR => continue,
+                // The thread ended since the open.
+                .NOENT, .SRCH => break,
+                else => |err| return shortage(err),
+            };
+            // The file's end ends a number as a space does.
+            const bytes: []const u8 = if (n == 0) " " else buffer[0..@intCast(n)];
+            for (bytes) |byte| {
                 if (byte >= '0' and byte <= '9') {
                     number = number *| 10 +| (byte - '0');
                     digits += 1;
                     continue;
                 }
-                if (digits > 0) try each(orphans, sys, number);
+                if (digits > 0 and !shown.passes_over) {
+                    shown.add(tid, number);
+                    try each(orphans, sys, number);
+                }
                 number = 0;
                 digits = 0;
             }
+            if (n == 0) break;
         }
-        if (digits > 0) try each(orphans, sys, number);
+    }
+
+    /// The error an error number is, where it says nothing about a process.
+    fn shortage(err: posix.E) OwnError {
+        return switch (err) {
+            .MFILE => error.ProcessFdQuotaExceeded,
+            .NFILE => error.SystemFdQuotaExceeded,
+            .NOMEM => error.SystemResources,
+            else => door.unexpectedErrno(err),
+        };
     }
 };
 
