@@ -595,10 +595,27 @@ pub fn isFile(io: std.Io, path: []const u8) (std.Io.Cancelable || error{SystemRe
     // Longer than any path is, and than the standard library has room for.
     if (path.len > windows_search.path_max) return false;
     return switch (try kindOf(io, path, false) orelse return false) {
-        .directory => false,
-        .sym_link => if (try kindOf(io, path, true)) |kind| kind != .directory else false,
-        else => true,
+        .sym_link => holdsProgram(try kindOf(io, path, true) orelse return false),
+        else => |kind| holdsProgram(kind),
     };
+}
+
+/// Whether a program could be in what is at a path. A directory holds none,
+/// and no more does a device: `nul` and `con` name one in every directory, and
+/// so may a name that begins with theirs and an extension.
+fn holdsProgram(kind: std.Io.File.Kind) bool {
+    return switch (kind) {
+        .file, .unknown => true,
+        .directory, .character_device, .block_device, .named_pipe, .sym_link, .unix_domain_socket, .whiteout, .door, .event_port => false,
+    };
+}
+
+test "a program is in a file, and in no directory or device" {
+    const testing = std.testing;
+    try testing.expect(holdsProgram(.file));
+    // An app execution alias.
+    try testing.expect(holdsProgram(.unknown));
+    for ([_]std.Io.File.Kind{ .directory, .character_device, .named_pipe }) |kind| try testing.expect(!holdsProgram(kind));
 }
 
 fn kindOf(io: std.Io, path: []const u8, follow: bool) (std.Io.Cancelable || error{SystemResources})!?std.Io.File.Kind {

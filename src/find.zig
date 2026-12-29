@@ -33,7 +33,7 @@ pub const FindProgramError = Allocator.Error || std.Io.Cancelable || error{Syste
 /// and `.cmd`, in its order. With `NoDefaultCurrentDirectoryInExePath` in
 /// `environ` the current directory is left out, unless `PATH` names it, as `.`
 /// does; an empty entry of `PATH` names nothing. A name with a separator or a
-/// drive is itself if it is a file.
+/// drive is itself if it is a file. A device, as `nul` is, is no program.
 ///
 /// The path is allocated with `gpa` and is the caller's. A candidate that
 /// cannot be looked at (missing, not a directory on the way, denied, a link
@@ -229,6 +229,11 @@ test "on Windows a bare name is found on PATH by the extensions of PATHEXT, and 
     defer testing.allocator.free(direct);
     try testing.expectEqualStrings(expected, direct);
     try testing.expect(try findProgram(testing.allocator, testing.io, &environ, "C:\\conduit\\no\\such.exe") == null);
+    // A device is there and holds no program, whether named as one or as a
+    // file of any directory.
+    for ([_][]const u8{ "\\\\.\\NUL", "nul", "nul.exe", ".\\nul" }) |name| {
+        try testing.expectEqual(null, try findProgram(testing.allocator, testing.io, &environ, name));
+    }
 }
 
 test "a Windows program path is a file, a batch file among them, and no directory" {

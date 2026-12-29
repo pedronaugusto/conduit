@@ -61,6 +61,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Child.exchangeInto` takes one writer in both places of `Child.Sinks` on every system, Windows too: all the bytes of both streams reach it, those of each read together.
 - On Windows `Pty.resize` may be called beside `Pty.closeSlave`, as `Proxy.run` with `resize` does: it finds the console open, or is `error.Unexpected`.
 - On Windows the environment of a `Child.spawn` with `Child.SpawnOptions.environ` or `channel` is in the order Windows asks for, by name whatever its case, and not in the order of the map.
+- On Windows a device is no program: `conduit.findProgram` finds none for `nul` or `con`, and `Child.spawn` of one is `error.FileNotFound`.
 
 ## [0.13.2] - 2026-12-28
 
