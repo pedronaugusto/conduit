@@ -433,7 +433,7 @@ pub const Pty = struct {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
             besideTasks(io, closeConsole, .{ sys, slave }) catch |err| switch (err) {
-                error.Canceled => unreachable, // unreachable: a cancel is held back meanwhile
+                error.Canceled => aegis.assert.never("a cancel is held back meanwhile"),
             };
             return;
         }
@@ -462,7 +462,7 @@ pub const Pty = struct {
             error.Canceled => error.Canceled,
             // Every such thread is taken: the call was not made, and is once one is free.
             error.ConcurrencyUnavailable => {
-                try io.sleep(.fromMilliseconds(1), .awake);
+                try io.sleep(aegis.units.Duration(.millisecond, u32).fromRaw(1).toIoDuration(), .awake);
                 continue;
             },
         };
@@ -509,10 +509,11 @@ pub const Pty = struct {
         var pause: u8 = 1;
         var left = unreadOutput(sys, slave) orelse return;
         while (left != 0) {
-            io.sleep(.fromMilliseconds(pause), .awake) catch |err| switch (err) {
-                // The master has gone, and what it had not read with it.
-                error.Canceled => return,
+            const slept = if (io.sleep(aegis.units.Duration(.millisecond, u32).fromRaw(pause).toIoDuration(), .awake)) true else |err| switch (err) {
+                error.Canceled => false,
             };
+            // The master has gone, and what it had not read with it.
+            if (!slept) return;
             const now = unreadOutput(sys, slave) orelse return;
             // A reader at work is about to finish; one that is not may be long.
             pause = if (now == left) @min(pause * 2, longest_pause) else 1;
