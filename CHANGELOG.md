@@ -46,6 +46,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux a process group whose members could not be read for want of a descriptor is not taken for an empty one: `Reaper` with `end_tree` keeps to its grace, and `Record.end` does not say that the group is gone.
 - On Linux and FreeBSD a program spawned with `.descendants = .contain` never runs when `Child.spawn` returns an error, and a shortage met as its supervisor is recorded is `error.SystemResources`. A supervisor that could not begin is told by its cause, such as `error.ProcessFdQuotaExceeded`, however soon it has ended.
 - On Linux a wait for a child's cgroup to empty ends when somebody else has removed the cgroup, `Child.waitTree` and `Record.end` among them.
+- `Orphans.list` reads an adopted process's start again where it could not be read as the process was adopted, for want of a descriptor for one, and does not stay at `error.IdentityUnavailable`.
 
 ## [0.13.2] - 2026-12-28
 
