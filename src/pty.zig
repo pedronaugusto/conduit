@@ -807,7 +807,7 @@ pub const Pty = struct {
     fn lastError(sys: door.System) OpenError {
         return switch (sys.call(windows.GetLastError, .{})) {
             .TOO_MANY_OPEN_FILES => error.ProcessFdQuotaExceeded,
-            .NOT_ENOUGH_MEMORY, .OUTOFMEMORY => error.SystemResources,
+            .NOT_ENOUGH_MEMORY, .OUTOFMEMORY, .NO_SYSTEM_RESOURCES, .NOT_ENOUGH_QUOTA, .COMMITMENT_LIMIT => error.SystemResources,
             .ACCESS_DENIED => error.PermissionDenied,
             else => |err| door.unexpectedWin32(err),
         };

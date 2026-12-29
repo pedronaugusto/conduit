@@ -53,6 +53,13 @@ test "readAvailable reads on past an interrupted read of nothing, which is not t
     try testing.expectEqualStrings("said", buffer[0..n]);
 }
 
+test "a Windows pipe there is no room for is out of resources" {
+    if (!is_windows) return error.SkipZigTest;
+    const win32 = @import("win32");
+    for ([_]std.os.windows.NTSTATUS{ .INSUFFICIENT_RESOURCES, .NO_MEMORY, .QUOTA_EXCEEDED }) |status|
+        try std.testing.expectEqual(error.SystemResources, win32.pipe.refusal(status));
+}
+
 test "readAvailable reads what a Windows pipe made here for synchronous reads holds: the end a child's stream gets with synchronous_reads" {
     if (!is_windows) return error.SkipZigTest;
     const testing = std.testing;

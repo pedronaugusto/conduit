@@ -71,8 +71,7 @@ pub fn create(options: Options) Error![2]windows.HANDLE {
         &timeout,
     )) {
         .SUCCESS => {},
-        .INSUFFICIENT_RESOURCES => return error.SystemResources,
-        else => |status| return windows.unexpectedStatus(status),
+        else => |status| return refusal(status),
     }
     errdefer windows.CloseHandle(server);
 
@@ -89,8 +88,7 @@ pub fn create(options: Options) Error![2]windows.HANDLE {
         mode(options.client),
     )) {
         .SUCCESS => {},
-        .INSUFFICIENT_RESOURCES => return error.SystemResources,
-        else => |status| return windows.unexpectedStatus(status),
+        else => |status| return refusal(status),
     }
     return .{ server, client };
 }
@@ -115,7 +113,15 @@ fn namedPipeDevice() Error!windows.HANDLE {
         .{ .IO = .SYNCHRONOUS_NONALERT },
     )) {
         .SUCCESS => return device,
-        .INSUFFICIENT_RESOURCES => return error.SystemResources,
-        else => |status| return windows.unexpectedStatus(status),
+        else => |status| return refusal(status),
     }
+}
+
+/// Why the system made no pipe, or no end of one. A pipe's room counts
+/// against the process's quota of kernel memory.
+pub fn refusal(status: windows.NTSTATUS) Error {
+    return switch (status) {
+        .INSUFFICIENT_RESOURCES, .NO_MEMORY, .QUOTA_EXCEEDED => error.SystemResources,
+        else => windows.unexpectedStatus(status),
+    };
 }

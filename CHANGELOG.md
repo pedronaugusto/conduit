@@ -35,6 +35,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On the BSDs and Darwin `Pty.closeSlave` holds no thread while the terminal's output waits to be read: on a reactor runtime of one thread the task that reads it runs, and `Pty.closeMaster` ends the wait.
 - On Windows `Pty.close` ends whatever the console still had to write, on a runtime of one thread too, and `Pty.closeSlave` and `Pty.resize` let the task that reads the master run while they wait for the console.
 - On POSIX no signal handler of the calling process runs in a child between its `fork` and its program: a signal that reaches the child there acts by default, and one sent to the caller's group is dropped by a child spawned with `detach`.
+- On Windows `Pty.open`, `Channel.open`, `Child.spawn` and `conduit.run` return `error.SystemResources` where a quota, the kernel's memory or the commit limit has no room for what they make, not `error.Unexpected`.
 
 ## [0.13.2] - 2026-12-28
 

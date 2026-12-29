@@ -1013,7 +1013,7 @@ fn createError(sys: door.System) SpawnError {
         .DIRECTORY => error.BadWorkingDirectory,
         .BAD_EXE_FORMAT, .EXE_MACHINE_TYPE_MISMATCH, .INVALID_EXE_SIGNATURE => error.InvalidExe,
         .SHARING_VIOLATION => error.FileBusy,
-        .NOT_ENOUGH_MEMORY, .OUTOFMEMORY => error.SystemResources,
+        .NOT_ENOUGH_MEMORY, .OUTOFMEMORY, .NO_SYSTEM_RESOURCES, .NOT_ENOUGH_QUOTA, .COMMITMENT_LIMIT => error.SystemResources,
         .TOO_MANY_OPEN_FILES => error.ProcessFdQuotaExceeded,
         .MAX_THRDS_REACHED => error.ResourceLimitReached,
         else => |err| door.unexpectedWin32(err),
