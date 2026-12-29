@@ -45,11 +45,12 @@
 //!   ConPTY gives two pipes. `Pty.master()` borrows `read` and `write` on both
 //!   — the same descriptor twice on POSIX — and no caller has to know which
 //!   it holds.
-//! * **`Pty.closeSlave` is wanted at different moments.** On POSIX, right
-//!   after `Child.spawn`, or a read of the master never finishes. On Windows
-//!   it is `ClosePseudoConsole`, which ends the child, so it is called when the
-//!   program is done. `spawnShell` absorbs that difference; `Pty.closeSlave`
-//!   documents it.
+//! * **A terminal is let go of in two ways.** `Pty.releaseSlave`, right after
+//!   the last `Child.spawn` on a pair, is what lets a read of the master finish
+//!   when the child has gone. On POSIX that closes the terminal end. On Windows
+//!   closing it (`Pty.closeSlave`) is `ClosePseudoConsole`, which ends the
+//!   child, and a version older than 11 24H2 has no other way to end the
+//!   stream. `Pty.releaseSlave` documents what a program does there.
 //!
 //! Some declarations exist only on POSIX, because what they name exists only
 //! there: `setWinSize` (a console's window belongs to its host), `ttyName` (a

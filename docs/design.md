@@ -51,11 +51,20 @@ first and reads afterwards waits forever. It is any unread byte that does it,
 not a full buffer. `child.output` reads and waits at once, through the grace
 of a child whose time is up as well, `Proxy` keeps reading, and `Expect` reads on a task from `start`.
 
-**`Pty.closeSlave` is wanted at different moments.** On POSIX, right after
-`Child.spawn`: until then the terminal still has a reader in this process, so a
-read of the master blocks instead of reporting end of file when the child
-exits. On Windows it is `ClosePseudoConsole`, which ends the child, so it is
-called when the program is done. `spawnShell` absorbs that.
+**A program says when no further child goes on a pair.** While this process holds
+the terminal, a read of the master blocks instead of reporting the end when the
+child exits. `Pty.releaseSlave`, called after the last `Child.spawn`, lets go of
+it. `Child.spawn` does not do so by itself: on Windows and Linux a pair that is
+held takes another child after the first, and none once it is released. (On the
+BSDs and Darwin a terminal ends with the session it controlled, so a pair there
+has one child.) On POSIX a release is
+`Pty.closeSlave`. On Windows it is `ReleasePseudoConsole`, after which the console
+goes when its programs have; `Pty.closeSlave` is `ClosePseudoConsole`, which ends
+the child, so it is called when the program is done. Windows before 11 version
+24H2 and Server 2025 has only the second. conduit starts no thread to make up for
+the first: a program that wants the end of the stream there reaps its child and
+then closes the terminal end beside the task that reads, which is right on every
+system. `spawnShell`, whose pair has one child, releases it.
 
 **A terminal's last close throws its output away on the BSDs and Darwin.** It
 waits for the output to be read first, 1 s on FreeBSD and 0.6 s on Darwin, so a

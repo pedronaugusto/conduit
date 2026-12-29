@@ -42,6 +42,13 @@
 //! thread of this package's own is involved; the task is an `std.Io.Group`
 //! task and the `std.Io` implementation decides what it runs on.
 //!
+//! On a pair, `Pty.releaseSlave` right after the last `Child.spawn` is what lets
+//! the stream end with the child, so that a wait with no deadline is
+//! `error.EndOfStream` then. A Windows older than 11 version 24H2 and Server
+//! 2025 cannot do that: there a program gives each wait a deadline, or calls
+//! `Pty.closeSlave` once it has reaped the child, which the reading task here
+//! lets finish.
+//!
 //! That task holds a pointer to the `Expect`, which makes the lifetime rules
 //! the same ones `Reaper` has:
 //!
@@ -237,6 +244,9 @@ pub const Expect = struct {
         Timeout,
         /// The child's end of the stream closed, or reading was stopped, with
         /// the pattern still not there. Final: nothing more will ever arrive.
+        /// A pair's stream ends after its last program only once the pair is
+        /// released (`Pty.releaseSlave`), and on a Windows older than 11
+        /// version 24H2 and Server 2025 only once `Pty.closeSlave` is called.
         EndOfStream,
         /// The buffer is full of bytes the pattern does not match, or the pattern
         /// — or the count — is longer than the buffer could ever hold. Nothing

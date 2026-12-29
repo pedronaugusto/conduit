@@ -136,10 +136,14 @@ pub const RunError = error{
 /// never complete does not hold the call open.
 ///
 /// A child that has exited does not by itself end this: bytes it wrote are
-/// still in the terminal, and on POSIX the master reports end of file only
-/// once the slave end is closed everywhere. `Pty.closeSlave` in the parent,
-/// right after `Child.spawn`, is what makes that happen; on Windows the
-/// pseudoconsole ends the stream when the client does.
+/// still in the terminal, and the master reports the end only once no program
+/// is on the terminal and this process has let go of it. `Pty.releaseSlave`,
+/// right after the last `Child.spawn` on the pair, is what makes that happen.
+/// A Windows older than 11 version 24H2 and Server 2025 has no way to let go
+/// of a pseudoconsole but to close it, and there the stream goes on: a program
+/// that runs on one waits for its child, on a task beside this call, and then
+/// calls `Pty.closeSlave`, whose last output this still carries. That is right
+/// on every system.
 ///
 /// A window size that could not be read or set is not an error: a terminal
 /// that has gone away is the child's problem and the program's, not this

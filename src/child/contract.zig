@@ -105,14 +105,15 @@ pub const Stdio = union(enum) {
     /// POSIX, with `detach` — it receives the signals the line discipline
     /// generates.
     ///
-    /// The `Pty` is borrowed, not owned: `deinit` does not close it. On POSIX
-    /// the parent should call `Pty.closeSlave` as soon as `spawn` returns;
-    /// until it does, the terminal still has a reader in this process, so
-    /// reading the master blocks forever instead of reporting end of file when
-    /// the child exits. On Windows `Pty.closeSlave` ends the child, so it is
-    /// called when the program is done with it instead. That difference is the
-    /// whole of the platform divergence in this package's usage, and
-    /// `Pty.closeSlave` documents it.
+    /// The `Pty` is borrowed, not owned: `deinit` does not close it. The parent
+    /// should call `Pty.releaseSlave` as soon as the last `spawn` on the pair
+    /// returns; until it does, this process keeps the terminal open, so
+    /// reading the master blocks forever instead of reporting the end when the
+    /// child exits. More than one child may be put on a pair before that.
+    /// `Pty.closeSlave` is the same on POSIX, and on Windows ends the child, so
+    /// there it is called when the program is done with it: also to end the
+    /// stream on a Windows with no way to release a pair, which
+    /// `Pty.releaseSlave` documents.
     pty: *Pty,
     /// The selected streams get pipes, which `spawn` creates and the `Child`
     /// owns.
@@ -707,7 +708,8 @@ pub const SpawnError = error{
     /// tree it cannot end, `spawn` ends the child it just made and says so.
     JobAssignmentFailed,
     /// The pseudo-terminal could not be made the child's: one of its ends is
-    /// closed (`Pty.closeSlave`, `Pty.closeMaster`), or, on POSIX, it could
+    /// closed (`Pty.closeSlave`, `Pty.closeMaster`), or it was released
+    /// (`Pty.releaseSlave`), or, on POSIX, it could
     /// not be made the child's controlling terminal, usually because it is
     /// already the controlling terminal of another session.
     ControllingTerminalFailed,

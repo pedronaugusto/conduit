@@ -26,8 +26,8 @@
 //!
 //! Every end is owned by the `Pty` until `close`, `closeSlave` or
 //! `closeMaster` is called; see the ownership note on `Child.spawn` for which
-//! end a parent should keep, and `closeSlave` for the one place the two
-//! systems ask for different timing.
+//! end a parent should keep. `releaseSlave`, after the last child is on the
+//! pair, is what lets the master's stream end with it, on both systems.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -47,6 +47,7 @@ const seam = @import("seam");
 
 const Size = tty.Size;
 const held = tty.held;
+const log = std.log.scoped(.conduit);
 
 pub const Pty = struct {
     /// Private: whether the terminal end's last close waits for what was written to it to
@@ -85,8 +86,10 @@ pub const Pty = struct {
     pub fn writeHandle(pty: Pty) ?Handle {
         return pty.write;
     }
-    /// Borrows the terminal end, or null after it closes.
+    /// Borrows the terminal end, or null once it takes no further child: after
+    /// it closes, and on Windows after `releaseSlave` too.
     pub fn slaveHandle(pty: Pty) ?Slave {
+        if (is_windows) if (pty.geometryState()) |geometry| if (geometry.released) return null;
         return pty.slave;
     }
     /// The console options granted on Windows; empty on POSIX.
@@ -253,10 +256,13 @@ pub const Pty = struct {
     /// console host repaints its viewport into the output pipe as part of it, so
     /// **a program that has stopped reading the master can block here**: a resize
     /// is not a small write, and a pipe nobody drains fills up. A task that reads
-    /// it goes on meanwhile, as beside `closeSlave`.
+    /// it goes on meanwhile, as beside `closeSlave`. A console that has ended,
+    /// as one does after `releaseSlave` and its last program, or that is
+    /// closed, is `error.Unexpected`.
     ///
-    /// Safe to call from another task while the master is being read or written.
-    /// That is what makes window-size forwarding possible at all — see `Proxy`.
+    /// Safe to call from another task while the master is being read or written,
+    /// and beside `closeSlave` on Windows. That is what makes window-size
+    /// forwarding possible at all — see `Proxy`.
     pub fn resize(pty: *Pty, io: std.Io, new_size: tty.Size) ResizeError!void {
         if (pty.simulated) {
             const route = seam.routeOf(io) orelse return error.Unexpected;
@@ -378,12 +384,52 @@ pub const Pty = struct {
         pty.closeMaster(io);
     }
 
+    /// Says that no further child is put on this pair, so that the master's
+    /// stream ends once the last program on the terminal has gone. Called right
+    /// after the last `Child.spawn` on it, on both systems; `spawnShell` does it
+    /// itself. A spawn on the pair after this is
+    /// `error.ControllingTerminalFailed`. Idempotent. The BSDs and Darwin end a
+    /// terminal with the session it controlled, so a pair has one child there.
+    ///
+    /// On POSIX, and on a simulated pair, this is `closeSlave`.
+    ///
+    /// On Windows this process keeps the console's session going by holding it,
+    /// however many programs come and go. This lets go of it with
+    /// `ReleasePseudoConsole`, and the console ends when they have. The pair is
+    /// resized as before, and is closed as before (`close`): neither child nor
+    /// output is touched.
+    ///
+    /// **Windows has that call from Windows 11 version 24H2 and Windows Server
+    /// 2025 on.** Before it, a read of the master waits on after the last
+    /// program has gone, until `closeSlave`. A program that means to run there
+    /// waits for its child, and then calls `closeSlave` from another task than
+    /// the one that reads to the end: that is right on every version, and on
+    /// POSIX.
+    pub fn releaseSlave(pty: *Pty, io: std.Io) void {
+        if (is_windows and !pty.simulated) return pty.releaseConsole(io);
+        pty.closeSlave(io);
+    }
+
+    fn releaseConsole(pty: *Pty, io: std.Io) void {
+        const geometry = pty.geometryState() orelse return;
+        const sys = pty.sys orelse return;
+        // Beside a `closeSlave` or a resize of another task's.
+        var accepted = geometry.size.acquireUncancelable(io);
+        defer accepted.deinit(io);
+        const console = pty.slave orelse return;
+        if (geometry.released) return;
+        geometry.released = true;
+        const result = sys.call(win32.releasePseudoConsole, .{console}) orelse return;
+        if (result != win32.ok) log.warn("a pseudoconsole could not be released (0x{x:0>8}): its output ends when it is closed", .{@as(u32, @bitCast(result))});
+    }
+
     /// Closes the terminal end only.
     ///
     /// **The two platforms want this at different moments, and it is the one place
-    /// in this package where that is true.**
+    /// in this package where that is true.** What both want right after the last
+    /// spawn is `releaseSlave`.
     ///
-    /// On POSIX a parent that has spawned a child on this pair should call this as
+    /// On POSIX a parent that has spawned a child on this pair should call either as
     /// soon as the child exists. While any descriptor for the slave remains open
     /// in the parent, a read of the master blocks instead of reporting end of file
     /// when the child exits, because the terminal still has a reader.
@@ -425,24 +471,35 @@ pub const Pty = struct {
             held.close(io, handle);
             pty.simulated_slave = null;
         }
+        if (is_windows) return pty.closeConsoleEnd(io);
         const slave = pty.slave orelse return;
         pty.slave = null;
-        if (is_windows) {
-            const sys = pty.sys orelse return;
-            // The console is let go of whether or not the caller is canceled.
-            const protection = io.swapCancelProtection(.blocked);
-            defer _ = io.swapCancelProtection(protection);
-            besideTasks(io, closeConsole, .{ sys, slave }) catch |err| switch (err) {
-                error.Canceled => aegis.assert.never("a cancel is held back meanwhile"),
-            };
-            return;
-        }
         // A pair whose master is gone has nothing left to read: its close waits for nobody.
         if (last_close_waits) if (pty.sys) |sys| if (pty.read) |master_fd| {
             pty.closing = io.concurrent(closeRead, .{ io, sys, slave, holdOf(sys, master_fd) }) catch null;
             if (pty.closing != null) return;
         };
         held.close(io, slave);
+    }
+
+    fn closeConsoleEnd(pty: *Pty, io: std.Io) void {
+        const geometry = pty.geometryState() orelse return;
+        const sys = pty.sys orelse return;
+        const console = console: {
+            // A resize that has begun is done with the console first, and one
+            // that comes later finds none.
+            var accepted = geometry.size.acquireUncancelable(io);
+            defer accepted.deinit(io);
+            const open_console = pty.slave orelse return;
+            pty.slave = null;
+            break :console open_console;
+        };
+        // The console is let go of whether or not the caller is canceled.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        besideTasks(io, closeConsole, .{ sys, console }) catch |err| switch (err) {
+            error.Canceled => aegis.assert.never("a cancel is held back meanwhile"),
+        };
     }
 
     fn closeConsole(sys: door.System, console: Slave) void {
@@ -579,6 +636,8 @@ pub const Pty = struct {
     const Geometry = struct {
         size: aegis.BlockingGuarded(Size),
         gpa: std.mem.Allocator,
+        /// Whether the console takes no further child (`releaseSlave`).
+        released: bool = false,
     };
 
     fn geometryState(pty: *const Pty) ?*Geometry {
@@ -872,6 +931,23 @@ pub const Pty = struct {
         try testing.expectEqual(@as(?Handle, null), pty.read);
         try testing.expectEqual(@as(?Handle, null), pty.write);
         pty.close(io);
+    }
+
+    test "a released pair takes no further child, and is sized and closed as before" {
+        const io = testing.io;
+        var pty = try Pty.open(testing.allocator, io, .{ .rows = 30, .cols = 100 });
+        defer pty.close(io);
+        var drain: Drain = .{};
+        defer drain.deinit(io);
+        try drain.start(io, pty.readFile());
+        try testing.expect(pty.slaveHandle() != null);
+        pty.releaseSlave(io);
+        try testing.expectEqual(null, pty.slaveHandle());
+        pty.releaseSlave(io);
+        if (!is_windows) return;
+        // A console that no program joined may have ended by now; its size is
+        // the one it was last given, and closing it is the caller's still.
+        try testing.expectEqual(@as(u16, 30), (try pty.size(io)).rows);
     }
 
     test "both ends of a POSIX pair are the same terminal" {

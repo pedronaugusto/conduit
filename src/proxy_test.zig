@@ -6,6 +6,7 @@ const reap = @import("testing/support.zig").reap;
 const conduit = @import("conduit.zig");
 const handles = @import("handles.zig");
 const tty = @import("conduit.tty");
+const win32 = @import("win32");
 const shakedown = @import("shakedown");
 const Child = conduit.Child;
 const Pty = conduit.Pty;
@@ -53,6 +54,84 @@ test "input at end of file leaves the child's output flowing" {
     var seen: [128]u8 = undefined;
     const n = try output.readPositionalAll(io, &seen, 0);
     try testing.expect(std.mem.find(u8, seen[0..n], "hello-from-child") != null);
+}
+
+/// A child that says `hi` and ends.
+const say_hi: []const []const u8 = if (is_windows)
+    &.{ "cmd.exe", "/d", "/c", "echo hi" }
+else
+    &.{ "/bin/sh", "-c", "echo hi" };
+
+/// Runs the proxy over `terminal` with nothing to type, bounded, and expects
+/// that it returns by itself and that it carried `hi`.
+fn expectCarriesHi(io: std.Io, terminal: *Pty) !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const output = try tmp.dir.createFile(io, "output", .{ .read = true });
+    defer output.close(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = "" });
+    const input = try tmp.dir.openFile(io, "input", .{});
+    defer input.close(io);
+
+    var input_buffer: [64]u8 = undefined;
+    var output_buffer: [1024]u8 = undefined;
+    {
+        var watchdog: Watchdog = .init(@src(), 30_000);
+        try watchdog.start(io);
+        defer watchdog.deinit(io);
+        try run(io, .{
+            .master = terminal.master(),
+            .input = .of(input),
+            .output = .of(output),
+            .input_buffer = &input_buffer,
+            .output_buffer = &output_buffer,
+        });
+    }
+    var seen: [4096]u8 = undefined;
+    const n = try output.readPositionalAll(io, &seen, 0);
+    try testing.expect(std.mem.find(u8, seen[0..n], "hi") != null);
+}
+
+test "the output of a released pair ends with its child, and the proxy with it" {
+    // Before Windows 11 24H2 a console cannot be released: see the next test.
+    if (is_windows and win32.findReleasePseudoConsole() == null) return error.SkipZigTest;
+    const io = testing.io;
+    var terminal = try Pty.open(testing.allocator, io, .{});
+    defer terminal.close(io);
+    var child = try Child.spawn(testing.allocator, io, .{
+        .argv = say_hi,
+        .stdio = .{ .pty = &terminal },
+        .detach = !is_windows,
+    });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    terminal.releaseSlave(io);
+    try expectCarriesHi(io, &terminal);
+}
+
+test "a terminal end closed once the child is reaped, beside the proxy, ends it on every system" {
+    const io = testing.io;
+    var terminal = try Pty.open(testing.allocator, io, .{});
+    defer terminal.close(io);
+    var child = try Child.spawn(testing.allocator, io, .{
+        .argv = say_hi,
+        .stdio = .{ .pty = &terminal },
+        .detach = !is_windows,
+    });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    const Closer = struct {
+        fn close(at: std.Io, ended: *Child, pair: *Pty) Child.WaitError!void {
+            _ = try ended.wait(at);
+            pair.closeSlave(at);
+        }
+    };
+    var closing = try io.concurrent(Closer.close, .{ io, &child, &terminal });
+    var closed = false;
+    defer if (!closed) closing.cancel(io) catch |err| std.log.err("the terminal end was not closed: {t}", .{err});
+    try expectCarriesHi(io, &terminal);
+    closed = true;
+    try closing.await(io);
 }
 
 test "input the terminal no longer takes ends the input alone, and what the child said is carried" {

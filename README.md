@@ -125,9 +125,10 @@ what was cut.
 | `Pty.open(gpa, io, options)` | A new pair; a simulated one over `conduit.testing`'s `Io`. `options`: `rows`, `cols`, `x_pixel`, `y_pixel`, and on Windows `console`. |
 | `pty.readHandle()`, `pty.writeHandle()` | The master, as two handles: the same descriptor twice on POSIX, the two pipes of a pseudoconsole on Windows, the one read for overlapped reads. `null` once closed. |
 | `pty.readFile()`, `pty.writeFile()`, `pty.master()` | Either end, or both, lent as the `std.Io.File`, sharing the handle rather than duplicating it. The `Pty` closes them. |
-| `pty.slaveHandle()` | The terminal end: a descriptor on POSIX, an `HPCON` on Windows. `pty.slaveFile()` is POSIX only. |
+| `pty.slaveHandle()` | The terminal end: a descriptor on POSIX, an `HPCON` on Windows. `null` once it takes no further child. `pty.slaveFile()` is POSIX only. |
 | `pty.resize(io, size)`, `pty.size(io)` | The window size. `size` borrows the pair; it and `resize` share the Windows geometry owner and are safe while another task reads or writes. |
 | `pty.consoleOptions()` | Windows only: which of `OpenOptions.console` the system granted. `win32_input` for keys a terminal encoding cannot spell, `passthrough` for the child's own bytes rather than the console host's redraw of them, `resize_quirk` for a resize that does not reflow. A Windows too old for one of them refuses the whole call, so `open` asks again without it. |
+| `pty.releaseSlave(io)` | No further child goes on the pair: called right after the last `Child.spawn`, it lets the master's stream end when the programs on the terminal have. On a Windows older than 11 version 24H2 and Server 2025, which cannot release a pseudoconsole, the stream ends with `closeSlave`: reap the child, then call it beside the task that reads. |
 | `pty.close(io)` | Everything. Idempotent, and correct after either of the next two. |
 | `pty.closeSlave(io)`, `pty.closeMaster(io)` | One end. The two systems want `closeSlave` at different moments — see Design. |
 
@@ -632,8 +633,8 @@ it: `true` when it has, and `false` at the deadline.
 
 `spawnShell(gpa, io, options)` returns a `Shell`: a `Pty` and a `Child`,
 with a terminal emulator's defaults — `$SHELL` or `%COMSPEC%`, 24×80, `TERM`
-set, a controlling terminal on POSIX — absorbing the `closeSlave` timing
-difference (see [the design](docs/design.md)).
+set, a controlling terminal on POSIX — with the pair released, so the master's
+stream ends when the shell has gone (see `pty.releaseSlave`).
 
 `Reaper.init(&child, options)` and `start(io)` put the wait for a spawned child
 on a task of its own; `exit()` answers a `Child.WaitError!?Term` without blocking,
@@ -691,9 +692,10 @@ Opt-in, and only for a program that starts every child through conduit
 (above). `error.Unsupported` elsewhere.
 
 `Proxy.run(io, .{ .master, .input, .output, .input_buffer, .output_buffer, .resize })`
-moves bytes both ways until the child's end of the terminal closes, and keeps
-the pair the size of a terminal of yours. Both buffers must be non-empty;
-otherwise it returns `error.BufferTooSmall`.
+moves bytes both ways until the child's end of the terminal closes, which takes
+`pty.releaseSlave` after the spawn, and keeps the pair the size of a terminal of
+yours. Both buffers must be non-empty; otherwise it returns
+`error.BufferTooSmall`.
 
 ### Terminal helpers
 

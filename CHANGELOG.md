@@ -23,6 +23,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `conduit.quoted`, with `conduit.Quoted`: a command as one line that a POSIX shell reads back, for a log or an error message.
 - `Child.SpawnOptions.program`: what is searched for and run, where the program is told another name in `argv[0]`.
 - `Child.SpawnOptions.raw_command_line`: on Windows the command line as the caller writes it, for a program that splits its line by rules of its own.
+- `Pty.releaseSlave`: no further child goes on the pair, so the master's stream ends with the programs on it, `Proxy.run` returns and a wait of `Expect` is `error.EndOfStream`. On Windows it is `ReleasePseudoConsole`, from Windows 11 version 24H2 and Server 2025 on; an older one ends the stream at `Pty.closeSlave`, called once the child has been reaped. On POSIX it is `Pty.closeSlave`.
 
 ### Changed
 
@@ -32,6 +33,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a task of reactor's runtime has a stack of 2 MiB, and the search for a program, asked on the task itself where the runtime has no threads for blocking calls, fits it in a Debug build.
 - Pins aegis 0.7.0 and reactor 0.13.0.
 - On Windows an empty entry of `PATH` is no directory to `Child.spawn`, `conduit.run` and `conduit.findProgram`. The current directory is searched before `PATH` as before, and with `NoDefaultCurrentDirectoryInExePath` set only where an entry names it, as `.` does.
+- On Windows `conduit.spawnShell` releases its pair (`Pty.releaseSlave`), so reading the master ends when the shell has gone, and a `Child.spawn` on `Shell.pty` is `error.ControllingTerminalFailed`, as on POSIX.
 
 ### Fixed
 
@@ -57,6 +59,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On POSIX `winSize`, `setWinSize`, `rawMode`, `restore`, `isTty`, `foregroundGroup` and `ttyName` agree on what is no terminal: `error.NotATerminal`, or false, for a closed descriptor, for a device such as `/dev/null` and for a socket, on Darwin too.
 - On Windows `Child.tryWait` alone reaps a child spawned with `.descendants = .contain`, or one that was killed, once its job holds no process, whether or not the job's message that says so arrives.
 - `Child.exchangeInto` takes one writer in both places of `Child.Sinks` on every system, Windows too: all the bytes of both streams reach it, those of each read together.
+- On Windows `Pty.resize` may be called beside `Pty.closeSlave`, as `Proxy.run` with `resize` does: it finds the console open, or is `error.Unexpected`.
 
 ## [0.13.2] - 2026-12-28
 

@@ -3263,9 +3263,8 @@ test "what a child writes to its terminal reaches the master" {
     defer child.deinit(io);
     defer reap(&child, io);
     if (std.log.logEnabled(.debug, .conduit)) log.debug("master: child started, id={d}", .{childId(child)});
-    // The one place the two systems want different timing, and the reason
-    // `Pty.closeSlave` documents it at length.
-    if (!is_windows) pty.closeSlave(io);
+    // The pair is this child's alone, on both systems.
+    pty.releaseSlave(io);
 
     var sink: Sink = .{};
     defer sink.deinit();
@@ -4362,6 +4361,64 @@ test "a pair whose terminal end is closed starts no child" {
         .argv = &script.sleep_forever,
         .stdio = .{ .pty = &pty },
     }));
+}
+
+test "a pair takes one child after another until it is released, and none after" {
+    var pty = try Pty.open(gpa, io, .{ .rows = 24, .cols = 80 });
+    defer pty.close(io);
+    // A console host's writes are never left waiting.
+    var sink: Sink = .{};
+    defer sink.deinit();
+    try sink.start(pty.readFile());
+    const options: Child.SpawnOptions = .{
+        .argv = if (is_windows) &.{ "cmd.exe", "/d", "/c", "exit 0" } else &.{ "/bin/sh", "-c", "exit 0" },
+        .stdio = .{ .pty = &pty },
+        .detach = !is_windows,
+    };
+    // The BSDs and Darwin end a terminal with the session it controlled.
+    const children: usize = if (is_windows or builtin.target.os.tag == .linux) 2 else 1;
+    for (0..children) |_| {
+        var child = try Child.spawn(gpa, io, options);
+        defer child.deinit(io);
+        errdefer reap(&child, io);
+        try testing.expectEqual(Child.Term{ .exited = 0 }, try waitWithin(&child));
+    }
+    pty.releaseSlave(io);
+    try testing.expectError(error.ControllingTerminalFailed, Child.spawn(gpa, io, options));
+}
+
+test "a resize beside the console's close finds it open or gone, never closed under it" {
+    if (!is_windows) return error.SkipZigTest;
+    var watchdog: Watchdog = .init(@src(), 60_000);
+    try watchdog.start(io);
+    defer watchdog.deinit(io);
+    const Resizing = struct {
+        fn run(pair: *Pty, begun: *std.Io.Event) void {
+            for (0..64) |i| {
+                pair.resize(io, .{ .rows = 24, .cols = @intCast(80 + i % 2) }) catch |err| switch (err) {
+                    // The console is gone, and stays so.
+                    error.Unexpected => return begun.set(io),
+                    error.NotATerminal => std.log.err("a console is always a terminal", .{}),
+                    error.Canceled => return,
+                };
+                begun.set(io);
+            }
+        }
+    };
+    for (0..8) |_| {
+        var pty = try Pty.open(gpa, io, .{});
+        defer pty.close(io);
+        var sink: Sink = .{};
+        defer sink.deinit();
+        try sink.start(pty.readFile());
+        var begun: std.Io.Event = .unset;
+        var resizing = try io.concurrent(Resizing.run, .{ &pty, &begun });
+        defer resizing.cancel(io);
+        try begun.wait(io);
+        pty.closeSlave(io);
+        resizing.await(io);
+        try testing.expectError(error.Unexpected, pty.resize(io, .{ .rows = 24, .cols = 80 }));
+    }
 }
 
 test "a pair whose master is closed starts no child" {

@@ -27,7 +27,9 @@
 //! arrived in Windows 10 version 1809 (build 17763) and are imported
 //! statically, so a binary that links this package will not start on anything
 //! older. That is the same floor ConPTY itself has, and it is stated in
-//! README.md.
+//! README.md. `ReleasePseudoConsole` arrived in Windows 11 version 24H2 and
+//! Windows Server 2025 (build 26100), and is looked up when it is wanted
+//! (`findReleasePseudoConsole`).
 
 const std = @import("std");
 
@@ -108,6 +110,37 @@ pub extern "kernel32" fn ResizePseudoConsole(
 /// This ends the attached client: there is no Windows counterpart of closing
 /// only the parent's copy of a slave descriptor while the child keeps its own.
 pub extern "kernel32" fn ClosePseudoConsole(hPC: Hpcon) callconv(.winapi) void;
+
+/// Gives up this process's hold on a pseudoconsole's session, which then ends
+/// by itself, and its output with it, once every client has disconnected. No
+/// client can be attached after it. The `HPCON` is still to be closed.
+pub const ReleasePseudoConsole = *const fn (hPC: Hpcon) callconv(.winapi) Hresult;
+
+/// `ReleasePseudoConsole` of this system, or null where Windows has none.
+pub fn findReleasePseudoConsole() ?ReleasePseudoConsole {
+    // Every process has kernel32 for as long as it runs, so the module is
+    // there, and stays.
+    const kernel32 = GetModuleHandleW(std.unicode.wtf8ToWtf16LeStringLiteral("kernel32.dll")) orelse return null;
+    const found = GetProcAddress(kernel32, "ReleasePseudoConsole") orelse return null;
+    return @ptrCast(@alignCast(found)); // safe: the address of the function by that name, whose type this is
+}
+
+/// `ReleasePseudoConsole`, or null where Windows has none.
+pub fn releasePseudoConsole(hPC: Hpcon) ?Hresult {
+    const release = findReleasePseudoConsole() orelse return null;
+    return release(hPC);
+}
+
+/// A module this process has loaded, by its file's name, not counted as used.
+extern "kernel32" fn GetModuleHandleW(
+    lpModuleName: ?[*:0]const u16,
+) callconv(.winapi) ?windows.HMODULE;
+
+/// The address of what a module exports under a name, its case included.
+extern "kernel32" fn GetProcAddress(
+    hModule: windows.HMODULE,
+    lpProcName: [*:0]const u8,
+) callconv(.winapi) ?windows.FARPROC;
 
 //======================================================================
 // Job objects.

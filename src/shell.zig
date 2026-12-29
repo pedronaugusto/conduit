@@ -99,10 +99,11 @@ pub const SpawnShellError = Shell.SpawnError;
 /// there starts with Ctrl-C disabled, which is the opposite of what a terminal
 /// wants.
 ///
-/// The terminal end of the pair is closed here on POSIX, where leaving it open
-/// would stop a read of the master from ever finishing, and left open on
-/// Windows, where closing it would end the shell. That difference is the one
-/// thing this function exists to absorb.
+/// The pair is the shell's alone: its terminal end is released here
+/// (`Pty.releaseSlave`), so that the master's stream ends once the shell and
+/// what it left on the terminal have gone. On a Windows older than 11 version
+/// 24H2 and Server 2025 it ends when `Pty.closeSlave` is called, once the
+/// shell has been reaped.
 ///
 /// On success the caller owns the `Shell` and must reap the child and call
 /// `Shell.deinit`. The allocator must outlive the `Shell`, whose child it holds.
@@ -147,7 +148,7 @@ pub fn spawnShell(gpa: Allocator, io: std.Io, options: Options) SpawnShellError!
         .detach = !is_windows,
     });
     // Nothing past the spawn fails: the child is the Shell's from here.
-    if (!is_windows) pty.closeSlave(io);
+    pty.releaseSlave(io);
 
     return Shell.init(pty, child);
 }

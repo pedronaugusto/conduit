@@ -20,6 +20,7 @@ const Child = @import("child.zig").Child;
 const Watchdog = @import("testing/support.zig").Watchdog;
 const Deadline = @import("deadline.zig").Deadline;
 const tty_held = @import("conduit.tty").held;
+const win32 = @import("win32");
 const shakedown = @import("shakedown");
 const FaultIo = shakedown.FaultIo;
 const gen = shakedown.gen;
@@ -212,6 +213,33 @@ test "deinit stops the reader while the terminal is still open" {
     // Still running: the read ended because it was asked to, not because the
     // stream did.
     try testing.expectEqual(@as(?Child.Term, null), try child.tryWait(io));
+}
+
+test "a wait with no deadline on a released pair ends with the child" {
+    // Before Windows 11 24H2 a console cannot be released, and `closeSlave`
+    // ends the stream.
+    if (is_windows and win32.findReleasePseudoConsole() == null) return error.SkipZigTest;
+    const io = testing.io;
+    var pty = try Pty.open(testing.allocator, io, .{});
+    defer pty.close(io);
+    var child = try Child.spawn(testing.allocator, io, .{
+        .argv = if (is_windows) &.{ "cmd.exe", "/d", "/c", "echo hi" } else &.{ "/bin/sh", "-c", "echo hi" },
+        .stdio = .{ .pty = &pty },
+        .detach = !is_windows,
+    });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    pty.releaseSlave(io);
+
+    var buffer: [4096]u8 = undefined;
+    var expect: Expect = .init(child.terminalMaster().?, &buffer);
+    try expect.start(io);
+    defer expect.deinit(io);
+    var watchdog: Watchdog = .init(@src(), 30_000);
+    try watchdog.start(io);
+    defer watchdog.deinit(io);
+    _ = try expect.until(io, "hi", .none);
+    try testing.expectError(error.EndOfStream, expect.until(io, "never", .none));
 }
 
 test "untilAny says which of several answers came, and leaves the rest" {
