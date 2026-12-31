@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-31
+
+### Changed
+
+- Pins reactor 0.13.2, so that a program with another package on it has one reactor, and preflight 0.28.0 for its own checks.
+
 ## [0.14.0] - 2026-12-29
 
 ### Breaking
@@ -1394,7 +1400,8 @@ First release. Requires Zig 0.16.0. POSIX only: Linux, macOS, the BSDs.
   terminal ioctls on a descriptor, for either end of a pair or for the
   program's own standard input.
 
-[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/pedronaugusto/conduit/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/pedronaugusto/conduit/compare/v0.13.2...v0.14.0
 [0.11.2]: https://github.com/pedronaugusto/conduit/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/pedronaugusto/conduit/compare/v0.11.0...v0.11.1
