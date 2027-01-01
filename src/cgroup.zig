@@ -23,6 +23,11 @@
 //!   how `Reaper.Options.end_tree` knows the tree has gone. A process that has
 //!   ended and waits to be reaped is not counted, which is what lets the
 //!   `Reaper` ask while it holds the child's own zombie.
+//! * `memory.current` and `memory.peak` (Linux 5.19) are what the kernel
+//!   counts for the whole of it, for `Child.treeMemory`. They are there only
+//!   where the cgroup this process is in already gives its own children the
+//!   memory controller. Nothing here turns a controller on: the kernel refuses
+//!   it in a cgroup that holds processes, and that one holds this process.
 //!
 //! Whether this process may is found out, never assumed: `/proc/self/cgroup`
 //! for where it is, `/proc/self/mountinfo` for where the cgroup v2 hierarchy
@@ -246,6 +251,18 @@ pub const testing_hook = struct {
 /// Whether anything but the leader's zombie is left: `tree.Members` in all
 /// but name, kept apart so this file owns its own answer.
 pub const Populated = enum { others, none, unknown };
+
+/// What the memory controller counts for a cgroup and those below it, in
+/// bytes. `peak` is null before Linux 5.19.
+pub const Charged = struct { current: u64, peak: ?u64 };
+
+/// What reading `Charged` can meet.
+pub const ChargedError = error{
+    /// There was no descriptor or memory left to read with.
+    OutOfMemory,
+    /// The kernel refused, or the file holds something else than a count.
+    Unexpected,
+};
 
 //======================================================================
 // Where this process's cgroup is.
@@ -650,6 +667,34 @@ fn Fuzz(comptime shakedown: type) type {
             try std.testing.expectEqual(ok, found != null);
             if (found) |id| try std.testing.expectEqualStrings(bytes, &id);
         }
+
+        /// A count reads back, and of a text cut and changed anywhere only
+        /// digits and a newline are one.
+        fn countsReadBack(_: void, case: *shakedown.Case) anyerror!void {
+            const s = case.source;
+            const count = gen.int(s, u64);
+            var text: [32]u8 = undefined;
+            const whole = try std.mem.print(&text, "{d}\n", .{count});
+            try std.testing.expectEqual(@as(?u64, count), parseCount(whole));
+            const len = gen.intRange(s, usize, 0, whole.len);
+            if (len > 0 and gen.boolean(s)) text[gen.intRange(s, usize, 0, len - 1)] = gen.int(s, u8);
+            const bytes = text[0..len];
+            // The reference: every byte but the last a digit, that one a
+            // newline, and the number what the digits add up to.
+            var expected: ?u64 = if (len > 1 and bytes[len - 1] == '\n') 0 else null;
+            if (expected != null) for (bytes[0 .. len - 1]) |byte| {
+                if (byte < '0' or byte > '9') {
+                    expected = null;
+                    break;
+                }
+                const sum = @as(u128, expected.?) * 10 + (byte - '0');
+                expected = std.math.cast(u64, sum) orelse {
+                    expected = null;
+                    break;
+                };
+            };
+            try std.testing.expectEqual(expected, parseCount(bytes));
+        }
     };
 }
 
@@ -676,6 +721,12 @@ test "a boot identity is a UUID's text and nothing else" {
     const shakedown = @import("shakedown");
     const f = Fuzz(shakedown);
     try shakedown.check(std.testing.allocator, {}, f.bootIdentityIsAUuid, .{});
+}
+
+test "a cgroup's count reads back, and a text that is none is none" {
+    const shakedown = @import("shakedown");
+    const f = Fuzz(shakedown);
+    try shakedown.check(std.testing.allocator, {}, f.countsReadBack, .{});
 }
 
 //======================================================================
@@ -917,6 +968,18 @@ const LinuxCgroup = struct {
 
     pub fn signalMembers(cgroup: *const LinuxCgroup, sig: posix.SIG, leader: posix.pid_t, in_group: ?posix.pid_t) std.mem.Allocator.Error!?usize {
         return (MemberOps{ .dir = cgroup.dir, .sys = cgroup.sys }).signalMembers(sig, leader, in_group);
+    }
+
+    pub fn charged(cgroup: *const LinuxCgroup) ChargedError!?Charged {
+        return (MemberOps{ .dir = cgroup.dir, .sys = cgroup.sys }).charged();
+    }
+
+    /// Adds every pid in the cgroup and in those below it to `into`: false
+    /// where they cannot be read, `error.OutOfMemory` where they cannot all be
+    /// listed.
+    pub fn listMembers(cgroup: *const LinuxCgroup, gpa: std.mem.Allocator, into: *std.ArrayList(posix.pid_t)) std.mem.Allocator.Error!bool {
+        if (builtin.is_test and testing_hook.members.load(.monotonic) == .full) return error.OutOfMemory;
+        return (MemberOps{ .dir = cgroup.dir, .sys = cgroup.sys }).readMembers(gpa, into);
     }
 
     pub fn populated(cgroup: *const LinuxCgroup) Populated {
@@ -1254,6 +1317,35 @@ const MemberOps = struct {
         };
     }
 
+    /// What the kernel counts for the cgroup; null where it has no memory
+    /// controller.
+    fn charged(cgroup: *const MemberOps) ChargedError!?Charged {
+        const sys = cgroup.sys orelse return null;
+        const current = (try countAt(sys, cgroup.dir, "memory.current")) orelse return null;
+        return .{ .current = current, .peak = try countAt(sys, cgroup.dir, "memory.peak") };
+    }
+
+    /// The one count the file `name` of the cgroup open at `dir` holds; null
+    /// where there is no such file.
+    fn countAt(sys: door.System, dir: posix.fd_t, name: [:0]const u8) ChargedError!?u64 {
+        const fd = sys.callVariadic(c.openat, .{ dir, name, std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } });
+        if (fd < 0) {
+            const err = door.cErrno(@as(c_int, -1));
+            if (err == .NOENT) return null;
+            return if (door.isShortage(err)) error.OutOfMemory else error.Unexpected;
+        }
+        defer _ = sys.call(c.close, .{fd});
+        var text: [32]u8 = undefined;
+        while (true) {
+            const n = sys.call(c.read, .{ fd, &text, text.len });
+            if (n < 0) {
+                if (door.cErrno(n) == .INTR) continue;
+                return error.Unexpected;
+            }
+            return parseCount(text[0..@intCast(n)]) orelse return error.Unexpected;
+        }
+    }
+
     /// Removes every cgroup below this one, those below it first, where
     /// nothing runs in any of them. True when all it found are gone. Only the
     /// kernel's word that the cgroup is empty begins it, and the kernel
@@ -1512,6 +1604,53 @@ fn parsePopulated(text: []const u8) Populated {
     return .unknown;
 }
 
+/// The count a file of one value holds: digits and a newline. Null for
+/// anything else, one cut short among it.
+fn parseCount(text: []const u8) ?u64 {
+    const digits = std.mem.cutSuffix(u8, text, "\n") orelse return null;
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+    return std.fmt.parseUnsigned(u64, digits, 10) catch null;
+}
+
+test "a cgroup's count is digits and a newline" {
+    try std.testing.expectEqual(@as(?u64, 0), parseCount("0\n"));
+    try std.testing.expectEqual(@as(?u64, 73_404_416), parseCount("73404416\n"));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseCount("18446744073709551615\n"));
+    for ([_][]const u8{ "", "\n", "734", "max\n", "-1\n", "+1\n", "1_0\n", "1 2\n", "1\n2\n", "18446744073709551616\n" }) |text|
+        try std.testing.expectEqual(@as(?u64, null), parseCount(text));
+}
+
+test "a cgroup's memory is what its files say, without them nothing, and another text an error" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // A cgroup is held by a descriptor.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ops: MemberOps = .{ .dir = tmp.dir.handle, .sys = door.of(io).? };
+    try std.testing.expectEqual(@as(?Charged, null), try ops.charged());
+    // Before Linux 5.19 there is no peak.
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory.current", .data = "4096\n" });
+    try std.testing.expectEqual(@as(?Charged, .{ .current = 4096, .peak = null }), try ops.charged());
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory.peak", .data = "8192\n" });
+    try std.testing.expectEqual(@as(?Charged, .{ .current = 4096, .peak = 8192 }), try ops.charged());
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory.peak", .data = "max\n" });
+    try std.testing.expectError(error.Unexpected, ops.charged());
+    // A file that opens and will not be read.
+    try tmp.dir.deleteFile(io, "memory.current");
+    try tmp.dir.createDir(io, "memory.current", .default_dir);
+    try std.testing.expectError(error.Unexpected, ops.charged());
+}
+
+test "a cgroup's memory with no descriptor to read it by is a shortage, not an absence" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // A cgroup is held by a descriptor.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ops: MemberOps = .{ .dir = tmp.dir.handle, .sys = door.of(std.testing.io).? };
+    const descriptors: @import("testing/support.zig").Descriptors = try .leave(0);
+    const looked = ops.charged();
+    descriptors.restore();
+    try std.testing.expectError(error.OutOfMemory, looked);
+}
+
 pub const Pending = struct {
     /// Private: the cgroup the child joins.
     cgroup: Cgroup,
@@ -1633,6 +1772,18 @@ const NoCgroup = struct {
         _ = leader;
         _ = in_group;
         return null;
+    }
+
+    pub fn charged(cgroup: *const NoCgroup) ChargedError!?Charged {
+        _ = cgroup;
+        return null;
+    }
+
+    pub fn listMembers(cgroup: *const NoCgroup, gpa: std.mem.Allocator, into: *std.ArrayList(posix.pid_t)) std.mem.Allocator.Error!bool {
+        _ = cgroup;
+        _ = gpa;
+        _ = into;
+        return false;
     }
 
     pub fn populated(cgroup: *const NoCgroup) Populated {
