@@ -4,7 +4,8 @@
 //! that held some memory and stays until its input ends, one that holds some
 //! until then, one that starts such a one below it, one that starts it below
 //! another that can be ended, one that says its input on its standard error
-//! once the input has ended, one that never stops writing, one that writes
+//! once the input has ended, one that never stops writing, one that starts a
+//! process which ends at once and reaps none, again for each line, one that writes
 //! its number to a file and stays, with another below it that does the same,
 //! one that says whether its console has a window, one that says the name it
 //! was started by, one that keeps a processor busy for a while, or one that
@@ -30,6 +31,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "between")) return between(init.io, args);
     if (std.mem.eql(u8, args[1], "said")) return said(init.io);
     if (std.mem.eql(u8, args[1], "flood")) return flood(init.io);
+    if (std.mem.eql(u8, args[1], "litter")) return litter(init.io, args[0]);
     if (std.mem.eql(u8, args[1], "stay")) return stay(init, args);
     if (std.mem.eql(u8, args[1], "window")) return window(init.io);
     if (std.mem.eql(u8, args[1], "priority")) return priority(init.io);
@@ -62,6 +64,23 @@ fn channel(init: std.process.Init, variable: []const u8) !void {
     }
     var answer: [512]u8 = undefined;
     try end.borrow().writeStreamingAll(init.io, try std.mem.print(&answer, "{s} {s}", .{ value, line[0..got] }));
+}
+
+/// Starts a process that ends at once, and another for each line it reads. It
+/// says the id of each, and waits for none of them. Windows has no such thing:
+/// a process is gone there once it has ended and nobody holds it.
+fn litter(io: std.Io, program: []const u8) !void {
+    if (builtin.target.os.tag == .windows) return error.Unsupported;
+    var buffer: [1]u8 = undefined;
+    while (true) {
+        const started = try std.process.spawn(io, .{ .argv = &.{ program, "exit" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+        var text: [32]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&text, "{d}\n", .{started.id.?}));
+        _ = std.Io.File.stdin().readStreaming(io, &.{&buffer}) catch |err| switch (err) {
+            error.EndOfStream => return,
+            else => return err,
+        };
+    }
 }
 
 /// Says nothing until its input ends, then says the whole of it on its

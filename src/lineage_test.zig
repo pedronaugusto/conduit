@@ -8,11 +8,13 @@ const supported = @import("lineage.zig").supported;
 const daemon = @import("testing/daemon.zig");
 const door = @import("door");
 const tree = @import("tree.zig");
+const spin = @import("spin.zig");
 const child_exit = @import("exit.zig");
 const shakedown = @import("shakedown");
 const Child = @import("child.zig").Child;
 const support = @import("testing/support.zig");
 const Watchdog = support.Watchdog;
+const test_options = @import("conduit_test_options");
 test "a contained wait reports lost observation after reaping its held root" {
     if (!supported) return error.SkipZigTest;
     testing_hook.enumeration.store(.fail, .release);
@@ -79,8 +81,12 @@ const Script = struct {
     stdout: std.Io.File.Reader = undefined,
 
     fn start(script: *Script, descendants: Child.Descendants, text: []const u8) !void {
+        try script.run(descendants, &.{ "/bin/sh", "-c", text });
+    }
+
+    fn run(script: *Script, descendants: Child.Descendants, argv: []const []const u8) !void {
         script.* = .{ .child = try Child.spawn(testing.allocator, testing.io, .{
-            .argv = &.{ "/bin/sh", "-c", text },
+            .argv = argv,
             .descendants = descendants,
             .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
         }) };
@@ -243,4 +249,150 @@ test "a child whose processes left nothing unlisted costs no look, nor does one 
         try script.finish();
     }
     try testing.expectEqual(before, testing_hook.looks.load(.acquire).raw());
+}
+
+/// What the tracker had done when it first came to kill, and how `victim` was
+/// then.
+const FirstKill = struct {
+    var at: std.atomic.Value(usize) = .init(0);
+    var batches: usize = 0;
+    var looks: usize = 0;
+    var victim: ?tree.DarwinProcess = null;
+    var stopped: bool = false;
+
+    fn note() void {
+        if (at.load(.acquire) != 0) return;
+        batches = testing_hook.batches.load(.acquire).raw();
+        looks = testing_hook.looks.load(.acquire).raw();
+        // It takes the signal once it has a processor.
+        const deadline: Deadline = .in(testing.io, .fromSeconds(5));
+        if (victim) |*process| while (!stopped and deadline.remainingMs(testing.io) > 0) {
+            stopped = process.runs() and process.halted();
+            spin.yield();
+        };
+        at.store(1, .release);
+    }
+
+    fn arm(process: ?tree.DarwinProcess) void {
+        at.store(0, .release);
+        victim = process;
+        stopped = false;
+        testing_hook.batches.store(.fromRaw(0), .release);
+        testing_hook.looks.store(.fromRaw(0), .release);
+        testing_hook.at_kill.store(note, .release);
+    }
+
+    fn disarm() void {
+        testing_hook.at_kill.store(null, .release);
+        testing_hook.lost_stops.store(.fromRaw(0), .release);
+        testing_hook.more_batches.store(.fromRaw(0), .release);
+        testing_hook.more_orphans.store(.fromRaw(0), .release);
+    }
+};
+
+test "notes and orphans without end do not hold off the kill" {
+    if (!supported) return error.SkipZigTest;
+    const io = testing.io;
+    var script: Script = undefined;
+    // It starts one more that no list shows, ends with its input, and leaves a
+    // process in a group of its own.
+    try script.start(.contain, "set -m; /bin/sleep 60 & echo $!; read x; /usr/bin/true; exit 0");
+    defer script.deinit();
+    var left = try script.process();
+    defer left.end();
+    try script.watched(2);
+    testing_hook.notes.store(.held, .release);
+    defer FirstKill.disarm();
+    FirstKill.arm(null);
+    testing_hook.more_batches.store(.fromRaw(500), .release);
+    testing_hook.more_orphans.store(.fromRaw(50), .release);
+    script.child.closeStdin(io);
+    const tracker = script.child.state.lineage.?;
+    const deadline: Deadline = .in(io, .fromSeconds(10));
+    while (tracker.ending.load(.acquire) != .ending) {
+        try testing.expectEqual(null, try script.child.tryWait(io));
+        if (deadline.remainingMs(io) == 0) return error.TestChildDidNotExit;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    testing_hook.notes.store(.read, .release);
+    try script.finish();
+    try testing.expect(!left.alive());
+    // The round before may have been under way when the end was asked for.
+    try testing.expect(FirstKill.batches <= 10);
+    try testing.expect(FirstKill.looks >= 1 and FirstKill.looks <= 2);
+}
+
+test "a descendant is stopped before the last list of what it started, and then ended" {
+    try expectStopped(0);
+}
+
+test "a stop that came to nothing, as one amid an exec does, is sent again" {
+    try expectStopped(3);
+}
+
+fn expectStopped(lost: usize) !void {
+    if (!supported) return error.SkipZigTest;
+    var script: Script = undefined;
+    // It says its id once its own exec is over.
+    try script.start(.contain, "set -m; /bin/sh -c 'echo $$; while :; do /bin/sleep 60; done' & read x; exit 0");
+    defer script.deinit();
+    var left = try script.process();
+    defer left.end();
+    try script.watched(2);
+    defer FirstKill.disarm();
+    FirstKill.arm(left.held.process);
+    testing_hook.lost_stops.store(.fromRaw(lost), .release);
+    try script.finish();
+    try testing.expectEqual(1, FirstKill.at.load(.acquire));
+    try testing.expect(FirstKill.stopped);
+    try testing.expect(!left.alive());
+}
+
+test "a contained wait ends though no note tells of a descendant's exit" {
+    if (!supported) return error.SkipZigTest;
+    var watchdog: Watchdog = .init(@src(), 20_000);
+    try watchdog.start(testing.io);
+    defer watchdog.deinit(testing.io);
+    var script: Script = undefined;
+    try script.start(.contain, "set -m; /bin/sleep 60 & echo $!; read x; exit 0");
+    defer script.deinit();
+    var left = try script.process();
+    defer left.end();
+    try script.watched(2);
+    testing_hook.exits.store(.lost, .release);
+    defer testing_hook.exits.store(.told, .release);
+    try script.finish();
+    try testing.expect(!left.alive());
+}
+
+test "a process that has ended and is not reaped stays known, and is not found again as new" {
+    if (!supported) return error.SkipZigTest;
+    const count = 20;
+    var script: Script = undefined;
+    try script.run(.contain, &.{ test_options.input_fixture, "litter" });
+    defer script.deinit();
+    const before = testing_hook.kept.load(.acquire).raw();
+    for (0..count) |_| {
+        _ = try script.line();
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+        try script.say("\n");
+    }
+    _ = try script.line();
+    try script.finish();
+    try testing.expectEqual(count + 1, testing_hook.kept.load(.acquire).raw() - before);
+}
+
+test "a process found in its exit is ended and waited for, as it may be in it for long" {
+    if (!supported) return error.SkipZigTest;
+    var script: Script = undefined;
+    try script.run(.contain, &.{ "/bin/sh", "-c", "set -m; read go; /bin/sleep 60 & echo $!; read x; exit 0" });
+    defer script.deinit();
+    defer testing_hook.exiting.store(.fromRaw(0), .release);
+    testing_hook.exiting.store(.fromRaw(1), .release);
+    try script.say("\n");
+    var left = try script.process();
+    defer left.end();
+    try script.knows(&left);
+    try script.finish();
+    try testing.expect(!left.alive());
 }

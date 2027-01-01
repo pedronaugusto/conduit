@@ -6,10 +6,15 @@
 //! is listed below it no more. The kernel still keeps, with every process, the
 //! unique id of the one that started it, whoever its parent is now. So when a
 //! known process has ended and may have had a child that no enumeration showed,
-//! the running processes are looked through for those that name it, and for
-//! theirs, until a look finds nothing new. One look answers for all that ended
-//! together, and a process whose children were all listed while it ran needs
-//! none.
+//! the running processes are looked through for those that name it. One look
+//! answers for all that ended together, and a process whose children were all
+//! listed while it ran needs none.
+//!
+//! The task goes in rounds: the notes that wait, a list of the children of each
+//! process that may have new ones, one look. Each of them has an end whatever
+//! the tree does meanwhile, and what it leaves is the next round's. So a tree
+//! that forks faster than it is read cannot put off its own end, which is
+//! asked for between the rounds.
 //!
 //! Two kinds are left. One is a process whose parent the tracker never saw:
 //! one started by a process that was itself started, and had ended and been
@@ -21,9 +26,10 @@
 //!
 //! The notes arrive on a kqueue of the tracker's own, which its task waits
 //! on through reactor (the queue is readable while it holds events) beside
-//! a `Wake` that asks it to end. Ending kills every known descendant and
-//! waits for their exit notes, expanding any fork they make first, until
-//! none is left.
+//! a `Wake` that asks it to end. Ending stops every known descendant, lists
+//! what they have started, kills them all, and does so in every round until
+//! none is left. It waits for their exit notes, but never for those alone: a
+//! process that a debugger holds may end and post none.
 const std = @import("std");
 const door = @import("door");
 const aegis = @import("aegis");
@@ -51,13 +57,56 @@ pub const testing_hook = struct {
     /// How often all processes were looked through for orphans.
     pub var looks: aegis.Atomic(Looks) = .init(.fromRaw(0));
     pub const Looks = aegis.units.Count(@This(), usize);
+    /// How many descendants trackers have added to what they know.
+    pub var kept: aegis.Atomic(Kept) = .init(.fromRaw(0));
+    pub const Kept = aegis.units.Count(Darwin, usize);
+    /// How many of the next looks find a process that has ended too, and may
+    /// have left another.
+    pub var more_orphans: aegis.Atomic(Looks) = .init(.fromRaw(0));
+    /// How often notes were taken from the queue.
+    pub var batches: aegis.Atomic(Batches) = .init(.fromRaw(0));
+    /// How many of the next batches are taken to have left some in the queue.
+    pub var more_batches: aegis.Atomic(Batches) = .init(.fromRaw(0));
+    pub const Batches = aegis.units.Count(Tracker, usize);
+    /// How many of the next descendants found are taken to be in their exit.
+    pub var exiting: aegis.Atomic(Kept) = .init(.fromRaw(0));
+    /// How many of the next STOPs of an ending come to nothing.
+    pub var lost_stops: aegis.Atomic(Stops) = .init(.fromRaw(0));
+    pub const Stops = aegis.units.Count(@This(), usize);
+    /// Whether the exit of a descendant is told.
+    pub var exits: aegis.Atomic(Exits) = .init(.told);
+    pub const Exits = enum(u8) { told, lost };
+    /// Called by each round of an ending, before it kills.
+    pub var at_kill: aegis.Atomic(?*const fn () void) = .init(null);
     pub const Notes = enum(u8) { read, held };
     pub const Enumeration = enum(u8) { normal, fail };
     pub const Registration = enum(u8) { normal, fail };
+
+    /// Counts one down, if any is left.
+    fn take(comptime Counter: type, counter: *aegis.Atomic(Counter)) bool {
+        const left = counter.load(.acquire).sub(.fromRaw(1)) catch return false;
+        counter.store(left, .release);
+        return true;
+    }
 };
 
 /// How long between two looks at what is ending and could not be watched.
 const unwatched_look = aegis.units.Duration(.millisecond, u32).fromRaw(5);
+
+/// How long an ending waits for a note before it looks for itself.
+const noted_look = aegis.units.Duration(.millisecond, u32).fromRaw(100);
+
+/// How many batches of notes one round takes.
+const batches_max = 4;
+
+/// How often one round stops what the last time showed. A stopped process
+/// starts nothing more, so each further time is for a fork already begun.
+const stops_max = 8;
+
+/// How often a round asks whether what it stopped has, giving its processor
+/// back in between. One that cannot stop yet is in the kernel, or waits for a
+/// processor: it is killed all the same.
+const halts_max = 64;
 
 /// Whether a tracker has been asked to end, whether its task has finished
 /// watching, and whether a look failed.
@@ -114,17 +163,26 @@ const Darwin = struct {
         /// Whether its exit posts a note on the queue. One that does not has
         /// to be looked at.
         watched: bool,
-        /// Whether its exit has been noted, or had begun when it was found. It
-        /// is kept, for nothing but to be known again, until it is reaped.
+        /// Whether it is known to have ended. It is kept, for nothing but to be
+        /// known again, until it is reaped.
         ended: bool = false,
         children: Children = .open,
+        /// Whether an ending has stopped it, or has killed it since and is to
+        /// stop it no more.
+        stopped: bool = false,
+        /// Whether an ending found that it had ended while no note said so. All
+        /// its notes were in the queue by then.
+        unnoted: bool = false,
+        /// Whether `observed` counts it.
+        counted: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     };
 
     /// What is known of the children a process has had.
     const Children = enum {
         /// It may have had one that no enumeration showed.
         open,
-        /// Every one so far was listed while it ran.
+        /// Every one so far was listed while it ran, or looked for since its
+        /// exit began.
         listed,
         /// It has ended, and has none left to find.
         closed,
@@ -143,7 +201,7 @@ const Darwin = struct {
         tracker.* = .{ .sys = sys, .queue = queue, .end = end, .finished = finished };
         errdefer tracker.known.deinit(gpa);
         const first = tree.DarwinProcess.capture(sys, root) orelse return error.SystemResources;
-        try tracker.known.append(gpa, .{ .process = first, .watched = true, .children = .listed });
+        try tracker.known.append(gpa, .{ .process = first, .watched = true, .children = .listed, .counted = if (builtin.is_test) true else {} });
         if (!tracker.register(first)) return error.SystemResources;
         if (builtin.is_test) tracker.observed.store(.fromRaw(1), .release);
         tracker.task = io.concurrent(run, .{ tracker, io }) catch return error.SystemResources;
@@ -156,6 +214,15 @@ const Darwin = struct {
         var change = [_]c.kevent64_s{.{ .ident = @intCast(process.pid), .filter = c.EVFILT.PROC, .flags = c.EV.ADD | c.EV.ENABLE | c.EV.CLEAR, .fflags = c.NOTE.FORK | c.NOTE.EXEC | c.NOTE.EXIT, .data = 0, .udata = process.unique_id, .ext = .{ 0, 0 } }};
         var nothing: [0]c.kevent64_s = undefined;
         return tracker.sys.call(c.kevent64, .{ tracker.queue, &change, 1, &nothing, 0, .{ .IMMEDIATE = true }, null }) == 0;
+    }
+
+    /// Has the system post no more notes, for a test.
+    fn unregisterAll(tracker: *Darwin) void {
+        for (tracker.known.items) |*held| {
+            var change = [_]c.kevent64_s{.{ .ident = @intCast(held.process.pid), .filter = c.EVFILT.PROC, .flags = c.EV.DELETE, .fflags = 0, .data = 0, .udata = held.process.unique_id, .ext = .{ 0, 0 } }};
+            var nothing: [0]c.kevent64_s = undefined;
+            _ = tracker.sys.call(c.kevent64, .{ tracker.queue, &change, 1, &nothing, 0, .{ .IMMEDIATE = true }, null });
+        }
     }
 
     /// `register`, for a descendant.
@@ -198,15 +265,35 @@ const Darwin = struct {
         return null;
     }
 
+    /// Lists the children of each process that may have one no list showed, and
+    /// keeps the new ones. What those have started is for the next round.
+    fn list(tracker: *Darwin) error{ OutOfMemory, SystemResources }!void {
+        var failure: ?error{ OutOfMemory, SystemResources } = null;
+        for (0..tracker.known.items.len) |index| {
+            const held = &tracker.known.items[index];
+            if (held.ended or held.children != .open) continue;
+            // Its brothers are still listed, so that ending finds them.
+            tracker.discover(index) catch |err| {
+                failure = err;
+            };
+        }
+        return failure orelse {};
+    }
+
+    /// Whether `list` has one to list.
+    fn unlisted(tracker: *const Darwin) bool {
+        for (tracker.known.items) |*held| if (held.children == .open) return true;
+        return false;
+    }
+
     /// Lists the children of the known process at `index`, and keeps the new
-    /// ones and what is below them.
+    /// ones.
     fn discover(tracker: *Darwin, index: usize) error{ OutOfMemory, SystemResources }!void {
         if (builtin.is_test) {
             if (testing_hook.enumeration.load(.acquire) == .fail) return error.SystemResources;
             const hold = testing_hook.delay.load(.acquire);
             if (hold.compare(.fromRaw(0)) == .gt) tracker.pause(hold);
         }
-        if (tracker.known.items[index].children == .closed) return;
         // No pointer into the list survives its growth.
         const parent = tracker.known.items[index].process;
         var children: std.ArrayList(posix.pid_t) = .empty;
@@ -215,7 +302,7 @@ const Darwin = struct {
         // A process loses its children only once its exit has begun. One that
         // still runs had them all in the list, and a fork from here on posts
         // a note.
-        const listed = parent.runs();
+        const complete = parent.runs();
         var missed = false;
         for (children.items) |pid| {
             const child = tree.DarwinProcess.born(tracker.sys, pid) orelse continue;
@@ -225,101 +312,136 @@ const Darwin = struct {
                 missed = true;
             };
         }
+        const held = &tracker.known.items[index];
+        if (builtin.is_test) if (held.watched and !held.counted) {
+            held.counted = true;
+            _ = tracker.observed.fetchAddWrapping(.fromRaw(1), .release);
+        };
         if (missed) return error.SystemResources;
-        tracker.known.items[index].children = if (listed) .listed else .open;
+        held.children = if (complete) .listed else .open;
     }
 
-    /// Watches a descendant new to the tracker, and what is below it. One
-    /// whose exit has begun is kept too: it may have left a child behind.
+    /// Watches a descendant new to the tracker. One whose exit has begun is
+    /// kept too: it may have left a child behind, and hold what it had open.
     fn keep(tracker: *Darwin, child: tree.DarwinProcess) error{ OutOfMemory, SystemResources }!void {
         {
             tracker.listing.lock();
             defer tracker.listing.unlock();
             try tracker.known.ensureUnusedCapacity(gpa, 1);
         }
-        const running = child.runs();
-        // If registration loses to exit, still expand its current children.
-        // No delay between discovering an edge and watching the next fork.
-        const watching = running and tracker.watch(child);
-        const index = tracker.known.items.len;
+        // Watched first and listed after: no fork falls between the two.
+        const exiting = builtin.is_test and testing_hook.take(testing_hook.Kept, &testing_hook.exiting);
+        const watching = !exiting and child.runs() and tracker.watch(child);
         {
             tracker.listing.lock();
             defer tracker.listing.unlock();
-            tracker.known.appendAssumeCapacity(.{ .process = child, .watched = watching, .ended = !running });
+            tracker.known.appendAssumeCapacity(.{ .process = child, .watched = watching, .ended = !watching and !child.alive() });
         }
-        if (!running) return;
-        const missed = !watching and child.runs();
-        try tracker.discover(index);
-        if (builtin.is_test and watching) _ = tracker.observed.fetchAddWrapping(.fromRaw(1), .release);
-        if (missed) return error.SystemResources;
+        if (builtin.is_test) _ = testing_hook.kept.fetchAddWrapping(.fromRaw(1), .release);
+        if (!watching and !exiting and child.runs()) return error.SystemResources;
     }
 
-    /// Looks through all processes for the children that the known processes
-    /// which have ended left unlisted, until none of these is left.
+    /// Whether the look of this round is to find what `held` left.
+    fn mayHaveLeft(held: *Known, ending: Ending) bool {
+        switch (held.children) {
+            .closed => return false,
+            .open => return held.ended or !held.process.runs(),
+            .listed => {
+                // Its exit note closes it. Only an ending has to be sure of
+                // one that posts none.
+                if (held.watched and ending == .running) return false;
+                if (held.process.alive()) return false;
+                if (!held.watched or held.unnoted) return true;
+                held.unnoted = true;
+                return false;
+            },
+        }
+    }
+
+    /// Looks once through all processes for the children that the known
+    /// processes which have ended left unlisted. What a found one left in turn
+    /// is for the next round.
     fn findOrphans(tracker: *Darwin) error{ OutOfMemory, SystemResources }!void {
         var parents: std.ArrayList(usize) = .empty;
         defer parents.deinit(gpa);
+        const ending = tracker.ending.load(.acquire);
+        for (tracker.known.items, 0..) |*held, index| {
+            if (!mayHaveLeft(held, ending)) continue;
+            // Whatever comes of the look: one that fails is not tried again, it
+            // ends the root. One still in its exit is asked again only if a
+            // note tells of a fork, or there is none to come.
+            if (held.ended or !held.process.alive()) {
+                held.children = .closed;
+                tracker.markEnded(held);
+            } else held.children = .listed;
+            try parents.append(gpa, index);
+        }
+        if (parents.items.len == 0) return;
+        if (builtin.is_test) _ = testing_hook.looks.fetchAddWrapping(.fromRaw(1), .release);
         var pids: std.ArrayList(posix.pid_t) = .empty;
         defer pids.deinit(gpa);
-        while (true) {
-            parents.clearRetainingCapacity();
-            for (tracker.known.items, 0..) |*held, index| {
-                if (held.children != .open or (!held.ended and held.process.runs())) continue;
-                // Whatever comes of the look: one that fails is not tried
-                // again, it ends the root.
-                held.children = .closed;
-                try parents.append(gpa, index);
+        try tree.everyProcessOfDarwin(tracker.sys, gpa, &pids);
+        var missed = false;
+        for (pids.items) |pid| {
+            // The pid is only where to ask: the ids decide.
+            const orphan = tree.DarwinProcess.born(tracker.sys, pid) orelse continue;
+            for (parents.items) |index| {
+                if (!orphan.of(&tracker.known.items[index].process)) continue;
+                if (tracker.indexOf(orphan.process.unique_id) == null) tracker.keep(orphan.process) catch {
+                    missed = true;
+                };
+                break;
             }
-            if (parents.items.len == 0) return;
-            if (builtin.is_test) _ = testing_hook.looks.fetchAddWrapping(.fromRaw(1), .release);
-            pids.clearRetainingCapacity();
-            try tree.everyProcessOfDarwin(tracker.sys, gpa, &pids);
-            var missed = false;
-            for (pids.items) |pid| {
-                // The pid is only where to ask: the ids decide.
-                const orphan = tree.DarwinProcess.born(tracker.sys, pid) orelse continue;
-                for (parents.items) |index| {
-                    if (!orphan.of(&tracker.known.items[index].process)) continue;
-                    if (tracker.indexOf(orphan.process.unique_id) == null) tracker.keep(orphan.process) catch {
-                        missed = true;
-                    };
-                    break;
-                }
-            }
-            if (missed) return error.SystemResources;
         }
+        if (builtin.is_test and testing_hook.take(testing_hook.Looks, &testing_hook.more_orphans)) tracker.known.items[parents.items[0]].children = .open;
+        if (missed) return error.SystemResources;
     }
 
-    /// Takes every note that waits on the queue.
+    fn markEnded(tracker: *Darwin, held: *Known) void {
+        tracker.listing.lock();
+        defer tracker.listing.unlock();
+        held.ended = true;
+    }
+
+    /// Takes the notes that wait on the queue, up to a number: the queue keeps
+    /// the rest, and wakes the task for them.
     fn readNotes(tracker: *Darwin) void {
         var events: [64]c.kevent64_s = undefined;
         var nothing: [0]c.kevent64_s = undefined;
-        while (true) {
+        for (0..batches_max) |_| {
             const ready = tracker.sys.call(c.kevent64, .{ tracker.queue, &nothing, 0, &events, events.len, .{ .IMMEDIATE = true }, null });
             if (ready < 0) {
                 if (door.errno(-1) == .INTR) continue;
                 tracker.lost();
                 return;
             }
+            if (builtin.is_test) _ = testing_hook.batches.fetchAddWrapping(.fromRaw(1), .release);
             const count: usize = @intCast(ready);
             for (events[0..count]) |event| {
                 if (event.filter != c.EVFILT.PROC) continue;
                 const index = tracker.indexOf(event.udata) orelse continue;
                 const held = &tracker.known.items[index];
-                if (held.process.pid != event.ident) continue;
-                if (event.fflags & c.NOTE.FORK != 0 and held.children == .listed) held.children = .open;
-                if (event.fflags & c.NOTE.EXIT != 0) {
-                    // Its children have gone to `init` by now.
-                    if (held.children == .listed) held.children = .closed;
-                    tracker.listing.lock();
-                    defer tracker.listing.unlock();
-                    held.ended = true;
-                } else tracker.discover(index) catch tracker.lost();
+                if (held.process.pid == event.ident) tracker.note(held, event.fflags);
             }
+            if (builtin.is_test and testing_hook.take(testing_hook.Batches, &testing_hook.more_batches)) continue;
             // Room left: the queue was empty then. What ended together is
             // looked for together.
             if (count < events.len) return;
         }
+    }
+
+    /// What a note says of `held`. It lists nothing: the notes of a process
+    /// that forks without end have none either.
+    fn note(tracker: *Darwin, held: *Known, what: u32) void {
+        // In whatever state: a child may have come after the last list or look.
+        if (what & c.NOTE.FORK != 0) held.children = .open;
+        if (what & c.NOTE.EXIT == 0) {
+            if (what & c.NOTE.EXEC != 0) held.children = .open;
+            return;
+        }
+        // Its children have gone to `init` by now.
+        if (held.children == .listed) held.children = .closed;
+        tracker.markEnded(held);
     }
 
     /// Forgets those that have ended and are reaped, but for the root.
@@ -328,7 +450,9 @@ const Darwin = struct {
         while (index > 1) {
             index -= 1;
             const held = &tracker.known.items[index];
-            if (held.children != .closed or held.process.alive()) continue;
+            // A zombie is found by every look until it is reaped, and would be
+            // taken for one that is new and may have left a child.
+            if (held.children != .closed or held.process.unreaped()) continue;
             tracker.listing.lock();
             defer tracker.listing.unlock();
             _ = tracker.known.orderedRemove(index);
@@ -347,33 +471,61 @@ const Darwin = struct {
         again,
     };
 
-    /// Kills every known descendant after looking for what is below it.
-    fn endAll(tracker: *Darwin) Left {
-        // Expand before ending a parent, so cleanup itself does not
-        // erase an edge that was still available to enumeration.
-        var index: usize = 0;
-        while (index < tracker.known.items.len) : (index += 1) {
-            const held = &tracker.known.items[index];
-            if (held.ended or held.children == .closed) continue;
-            // In its exit, with the note of it to come: that says whether it
-            // forked since its children were listed.
-            if (index > 0 and held.watched and held.children == .listed and !held.process.runs() and held.process.alive()) continue;
-            tracker.discover(index) catch tracker.failed.store(.failed, .release);
-        }
-        tracker.findOrphans() catch {
-            tracker.failed.store(.failed, .release);
-            // Not tried again for these: the end would never come.
-            for (tracker.known.items) |*held| {
-                if (!held.process.runs()) held.children = .closed;
+    /// Stops every known descendant and lists what each has started, so that
+    /// ending a parent does not leave a child which nothing names any more.
+    /// Whoever calls this kills them all next, and waits for nothing before.
+    fn stopAll(tracker: *Darwin) void {
+        for (0..stops_max) |_| {
+            const before = tracker.known.items.len;
+            for (0..halts_max) |_| {
+                if (tracker.halted()) break;
+                spin.yield();
             }
-        };
+            for (0..before) |index| {
+                const held = &tracker.known.items[index];
+                // The note of one in its exit says whether it forked since.
+                if (held.ended or !held.process.runs()) continue;
+                tracker.discover(index) catch tracker.failed.store(.failed, .release);
+            }
+            if (tracker.known.items.len == before) return;
+        }
+    }
+
+    /// Stops every known descendant that runs on: whether none did. The system
+    /// takes a STOP for a process amid an exec and nothing comes of it, so it
+    /// is sent again until the process has stopped.
+    fn halted(tracker: *Darwin) bool {
+        var all = true;
+        for (tracker.known.items[1..]) |*held| {
+            if (held.stopped or held.ended) continue;
+            held.stopped = held.process.halted();
+            if (held.stopped) continue;
+            all = false;
+            if (builtin.is_test and testing_hook.take(testing_hook.Stops, &testing_hook.lost_stops)) continue;
+            _ = held.process.signal(.STOP);
+        }
+        return all;
+    }
+
+    /// Kills every known descendant after listing what is below it.
+    fn endAll(tracker: *Darwin) Left {
+        tracker.stopAll();
+        if (builtin.is_test) {
+            if (testing_hook.at_kill.load(.acquire)) |then| then();
+            if (testing_hook.exits.load(.acquire) == .lost) tracker.unregisterAll();
+        }
         var left: Left = .ended;
         var reverse = tracker.known.items.len;
         while (reverse > 1) {
             reverse -= 1;
             const held = &tracker.known.items[reverse];
             if (held.ended) continue;
-            if (!held.watched) held.watched = tracker.watch(held.process);
+            held.stopped = true;
+            if (!held.watched and tracker.watch(held.process)) {
+                held.watched = true;
+                // It may have forked between its list and this.
+                held.children = .open;
+            }
             if (held.process.alive()) {
                 if (!held.watched) left = .unwatched else if (left == .ended) left = .noted;
                 _ = held.process.signal(.KILL);
@@ -383,9 +535,17 @@ const Darwin = struct {
         if (left != .ended) return left;
         // One that ended since the look may have forked before it did.
         for (tracker.known.items) |*held| {
-            if (held.children != .closed and !held.process.runs()) return .again;
+            if (held.children == .closed or held.process.runs()) continue;
+            if (!held.process.alive()) return .again;
+            left = .noted;
         }
-        return .ended;
+        return left;
+    }
+
+    /// Whether one that posts no note is still to end.
+    fn unwatched(tracker: *const Darwin) bool {
+        for (tracker.known.items) |*held| if (!held.watched and held.children != .closed) return true;
+        return false;
     }
 
     fn run(tracker: *Darwin, io: std.Io) void {
@@ -396,22 +556,24 @@ const Darwin = struct {
         while (true) {
             if (builtin.is_test) while (testing_hook.notes.load(.acquire) == .held) tracker.pause(.fromRaw(1));
             tracker.readNotes();
+            tracker.list() catch tracker.lost();
             tracker.findOrphans() catch tracker.lost();
             tracker.forget();
             const ending = tracker.ending.load(.acquire) == .ending;
-            // Whether one of those still ending has no exit note to wait for.
-            var unwatched = false;
+            var limit: ?aegis.units.Duration(.millisecond, u32) = if (tracker.unwatched()) unwatched_look else null;
             if (ending) switch (tracker.endAll()) {
                 .ended => return,
                 .again => continue,
-                .noted => {},
-                .unwatched => unwatched = true,
-            };
+                .noted => limit = noted_look,
+                .unwatched => limit = unwatched_look,
+            } else if (tracker.unlisted()) continue;
             // The queue's notes, and until ending a request to end. Each one
             // killed above posts its exit note, and a fork first its own; one
-            // that could not be watched is looked at again soon.
+            // that could not be watched is looked at again soon, and the others
+            // in a while, for the note that does not come.
             const members = [_]reactor.Waitable{ .{ .readable = tracker.queue }, .{ .wake = &tracker.end } };
-            _ = reactor.waitAny(io, members[0 .. @as(usize, 1) + @intFromBool(!ending)], if (unwatched) Deadline.within(unwatched_look.toIoDuration()) else .none) catch |err| switch (err) {
+            const timeout: std.Io.Timeout = if (limit) |span| Deadline.within(span.toIoDuration()) else .none;
+            _ = reactor.waitAny(io, members[0 .. @as(usize, 1) + @intFromBool(!ending)], timeout) catch |err| switch (err) {
                 // Nobody cancels the task but its own end: taken as one.
                 error.Canceled => tracker.ending.store(.ending, .release),
                 error.Timeout => {},
@@ -446,3 +608,25 @@ const Darwin = struct {
         gpa.destroy(tracker);
     }
 };
+
+test "a note of a fork opens the list again in whatever state, and an exit alone closes a complete one" {
+    if (!supported) return error.SkipZigTest;
+    const sys = door.of(std.testing.io).?;
+    const own = tree.DarwinProcess.capture(sys, sys.call(c.getpid, .{})).?;
+    const Case = struct { before: Darwin.Children, what: u32, after: Darwin.Children };
+    for ([_]Case{
+        .{ .before = .listed, .what = c.NOTE.FORK, .after = .open },
+        .{ .before = .closed, .what = c.NOTE.FORK, .after = .open },
+        .{ .before = .closed, .what = c.NOTE.FORK | c.NOTE.EXIT, .after = .open },
+        .{ .before = .open, .what = c.NOTE.EXIT, .after = .open },
+        .{ .before = .listed, .what = c.NOTE.EXIT, .after = .closed },
+        .{ .before = .listed, .what = c.NOTE.EXEC | c.NOTE.EXIT, .after = .closed },
+    }) |case| {
+        var known = [_]Darwin.Known{.{ .process = own, .watched = true, .children = case.before }};
+        // No queue and no task: a note is all it is given.
+        var tracker: Darwin = .{ .sys = own.sys, .queue = -1, .end = undefined, .finished = undefined, .known = .fromOwnedSlice(&known) };
+        tracker.note(&known[0], case.what);
+        try std.testing.expectEqual(case.after, known[0].children);
+        try std.testing.expectEqual(case.what & c.NOTE.EXIT != 0, known[0].ended);
+    }
+}

@@ -315,22 +315,29 @@ pub const TreeError = Error || error{
     OutOfMemory,
 };
 
+/// What one look at a tree read.
+pub const Seen = struct {
+    by: TreeMemory.CountedBy,
+    current: u64,
+    /// The peak, where the system says one.
+    kept: ?u64 = null,
+};
+
 /// The highest figure seen for one tree, for where the system keeps none.
 /// Guarded by whatever guards the tree's identity. Figures counted two ways do
 /// not compare, so each way has its own.
 pub const Looks = struct {
     highest: std.EnumArray(TreeMemory.CountedBy, u64) = .initFill(0),
 
-    /// The answer for a tree that holds `current`, whose peak the system says
-    /// was `kept`, if it says one.
-    fn answer(looks: *Looks, by: TreeMemory.CountedBy, current: u64, kept: ?u64) TreeMemory {
-        const highest = looks.highest.getPtr(by);
-        highest.* = @max(highest.*, current);
+    /// The answer for a tree of which `seen` was read.
+    pub fn answer(looks: *Looks, seen: Seen) TreeMemory {
+        const highest = looks.highest.getPtr(seen.by);
+        highest.* = @max(highest.*, seen.current);
         return .{
-            .current = current,
-            .peak = @max(highest.*, kept orelse 0),
-            .current_by = by,
-            .peak_by = if (kept == null) .looks else .system,
+            .current = seen.current,
+            .peak = @max(highest.*, seen.kept orelse 0),
+            .current_by = seen.by,
+            .peak_by = if (seen.kept == null) .looks else .system,
         };
     }
 };
@@ -355,28 +362,26 @@ const Sum = struct {
         sum.counted = true;
     }
 
-    fn answer(sum: Sum, looks: *Looks) error{ProcessEnded}!TreeMemory {
+    fn seen(sum: Sum) error{ProcessEnded}!Seen {
         if (!sum.counted) return error.ProcessEnded;
-        return looks.answer(.sum, sum.bytes, null);
+        return .{ .by = .sum, .current = sum.bytes };
     }
 };
 
-/// The memory of `child`, which the caller holds unreaped, and of `others`,
-/// each held by its identity; `child` may be among them. One that has ended
-/// counts nothing, and `error.ProcessEnded` is that all of them have.
-pub fn sumOf(sys: door.System, child: ?posix.pid_t, others: []const tree.Process, looks: *Looks) TreeError!TreeMemory {
+/// The memory of `processes`, each held by its identity and there once. One
+/// that has ended counts nothing, and `error.ProcessEnded` is that all of them
+/// have.
+pub fn sumOf(sys: door.System, processes: []const tree.Process) TreeError!Seen {
     testing_hook.atListed();
     var sum: Sum = .{};
-    if (child) |pid| if (try unlessEnded(of(sys, pid))) |own| try sum.add(own.current);
-    for (others) |*process| {
-        if (process.pid == child) continue;
+    for (processes) |*process| {
         const read = unlessEnded(of(sys, process.pid));
         // Read by number: an answer, an error too, is this process's only if
         // the process still has it.
         if (!process.alive()) continue;
         if (try read) |own| try sum.add(own.current);
     }
-    return sum.answer(looks);
+    return sum.seen();
 }
 
 /// Null for a process that has ended.
@@ -390,9 +395,9 @@ fn unlessEnded(read: Error!Memory) Error!?Memory {
 /// The memory of everything in `cgroup`, as the kernel counts it, or without
 /// the memory controller as the sum over its processes. Null where there is no
 /// cgroup, where it cannot be read, and where nothing that runs is in it.
-pub fn ofCgroup(sys: door.System, cgroup: *const cgroups.Cgroup, looks: *Looks) TreeError!?TreeMemory {
+pub fn ofCgroup(sys: door.System, cgroup: *const cgroups.Cgroup) TreeError!?Seen {
     if (!cgroup.active()) return null;
-    if (try cgroup.charged()) |charged| return looks.answer(.system, charged.current, charged.peak);
+    if (try cgroup.charged()) |charged| return .{ .by = .system, .current = charged.current, .kept = charged.peak };
 
     const gpa = std.heap.page_allocator;
     var members: std.ArrayList(posix.pid_t) = .empty;
@@ -415,7 +420,7 @@ pub fn ofCgroup(sys: door.System, cgroup: *const cgroups.Cgroup, looks: *Looks) 
         if (index > 0 and members.items[index - 1] == pid) continue;
         if (try own) |memory| try sum.add(memory.current);
     }
-    return if (sum.counted) try sum.answer(looks) else null;
+    return if (sum.counted) try sum.seen() else null;
 }
 
 fn orderPid(key: posix.pid_t, item: posix.pid_t) std.math.Order {
@@ -424,7 +429,7 @@ fn orderPid(key: posix.pid_t, item: posix.pid_t) std.math.Order {
 
 /// What the processes in `job` have committed, and the most the job ever had.
 /// A job that holds no process any more still has its peak.
-pub fn ofJob(sys: door.System, job: windows.HANDLE, looks: *Looks) TreeError!TreeMemory {
+pub fn ofJob(sys: door.System, job: windows.HANDLE) TreeError!Seen {
     const gpa = std.heap.page_allocator;
     const List = win32.JobObjectBasicProcessIdList;
     const header = @divExact(@offsetOf(List, "ProcessIdList"), @sizeOf(windows.ULONG_PTR));
@@ -453,7 +458,7 @@ pub fn ofJob(sys: door.System, job: windows.HANDLE, looks: *Looks) TreeError!Tre
         return door.unexpectedWin32(sys.call(windows.GetLastError, .{}));
     // A job in which something has run has a peak: zero is one not kept.
     const peak: u64 = limits.PeakJobMemoryUsed;
-    return looks.answer(.sum, sum.bytes, if (peak == 0) null else peak);
+    return .{ .by = .sum, .current = sum.bytes, .kept = if (peak == 0) null else peak };
 }
 
 /// What the process `id` has committed; null once it has ended, or where the
@@ -479,25 +484,24 @@ fn committedBy(sys: door.System, job: windows.HANDLE, id: windows.DWORD) TreeErr
 
 test "a tree's peak is the system's where it keeps one, and else the highest look of the same kind" {
     var looks: Looks = .{};
-    const first = looks.answer(.sum, 40, null);
+    const first = looks.answer(.{ .by = .sum, .current = 40 });
     try std.testing.expectEqual(TreeMemory{ .current = 40, .peak = 40, .current_by = .sum, .peak_by = .looks }, first);
-    try std.testing.expectEqual(@as(u64, 70), looks.answer(.sum, 70, null).peak);
-    const lower = looks.answer(.sum, 10, null);
+    try std.testing.expectEqual(@as(u64, 70), looks.answer(.{ .by = .sum, .current = 70 }).peak);
+    const lower = looks.answer(.{ .by = .sum, .current = 10 });
     try std.testing.expectEqual(TreeMemory{ .current = 10, .peak = 70, .current_by = .sum, .peak_by = .looks }, lower);
     // The kernel's count of the same tree is another measure.
-    try std.testing.expectEqual(@as(u64, 20), looks.answer(.system, 20, null).peak);
+    try std.testing.expectEqual(@as(u64, 20), looks.answer(.{ .by = .system, .current = 20 }).peak);
     // A peak read before the present figure rose is never below it.
-    try std.testing.expectEqual(TreeMemory{ .current = 90, .peak = 90, .current_by = .sum, .peak_by = .system }, looks.answer(.sum, 90, 80));
-    try std.testing.expectEqual(@as(u64, 95), looks.answer(.sum, 5, 95).peak);
+    try std.testing.expectEqual(TreeMemory{ .current = 90, .peak = 90, .current_by = .sum, .peak_by = .system }, looks.answer(.{ .by = .sum, .current = 90, .kept = 80 }));
+    try std.testing.expectEqual(@as(u64, 95), looks.answer(.{ .by = .sum, .current = 5, .kept = 95 }).peak);
 }
 
 test "a tree of which nothing ran any more has ended, and a sum past any figure is unreadable" {
-    var looks: Looks = .{};
     var sum: Sum = .{};
-    try std.testing.expectError(error.ProcessEnded, sum.answer(&looks));
+    try std.testing.expectError(error.ProcessEnded, sum.seen());
     try sum.add(std.math.maxInt(u64));
     try std.testing.expectError(error.Unexpected, sum.add(1));
-    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), (try sum.answer(&looks)).peak);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), (try sum.seen()).current);
 }
 
 test "a Linux status gives its resident set and its peak, and a zombie's is ended" {

@@ -146,7 +146,7 @@ another task uses it. While a wait or a `Reaper` runs on another task,
 | `Child.spawn(gpa, io, options)` | Start it. `gpa` owns the lifecycle until `deinit` and must outlive the child. |
 | `child.processId()` | A numeric process id on either platform, or `null` after retirement. A snapshot; `kill` holds the identity through signalling. |
 | `child.memory()` | What the child holds now and the most it has held, in bytes (`current`, `peak`), its descendants' not counted. `ProcessEnded` once it has ended, `Unsupported` for a simulated child and on the other BSDs. |
-| `child.treeMemory()` | What the child and every process below it hold now and the most they have held together, in bytes, and who says so: `current_by` is `.system` or a `.sum` over the processes, `peak_by` is `.system` or `.looks`, the highest figure any call has seen, which misses what rose and fell between two calls. Linux: the cgroup's `memory.current` and `memory.peak`, page cache included, where the cgroup this process runs in gives its children the memory controller, and otherwise the sum of the resident sets. macOS: the sum of the footprints. Windows: what the job's processes have committed, and the job's peak. FreeBSD: the sum of the resident sets. `ProcessEnded` once all of it has ended, but where a job or a cgroup keeps the figures: there they are answered until `deinit`. |
+| `child.treeMemory()` | What the child and every process below it hold now and the most they have held together, in bytes, and who says so: `current_by` is `.system` or a `.sum` over the processes, `peak_by` is `.system` or `.looks`, the highest figure any call has seen, which misses what rose and fell between two calls. Linux: the cgroup's `memory.current` and `memory.peak`, page cache included, where the cgroup this process runs in gives its children the memory controller, and otherwise the sum of the resident sets; what is in the cgroup now, so without a process that was moved to another. macOS: the sum of the footprints. Windows: what the job's processes have committed, and the job's peak. FreeBSD: the sum of the resident sets. `ProcessEnded` once all of it has ended, but where a job or a cgroup keeps the figures: there they are answered until `deinit`. |
 | `child.usage()` | Once it is reaped, the processor time it used (`user`, `system`) and the most memory it held (`peak_memory`, in bytes); `null` before. On POSIX the times include every descendant that was waited for and the peak is the largest single process; on Windows both are the child's alone. `Output.usage()` is the same. |
 | `child.stdinFile()`, `child.stdoutFile()`, `child.stderrFile()` | Lent `std.Io.File`s: the pipes, or for input and output the master of a child on a pair. The `Child` keeps owning its pipes, and the `Pty` its master. On Windows the output pipes are for overlapped reads, as std's are, and the files say so. |
 | `child.takeStdin()`, `child.takeStdout()`, `child.takeStderr()` | Transfer a created pipe to the caller as an `OwnedFile`, closed with `deinit(io)`; the `Child` no longer closes it. A pair has no pipe to transfer. |
@@ -293,10 +293,16 @@ A parent can fork and exit before the observer has registered its child.
 The kernel keeps the unique id of the parent that started a process, whoever
 its parent is now, so when a known process has ended and may have had a child
 that no enumeration showed, the observer looks through the running processes
-for those that name it, and for theirs, until a look finds nothing new. One
-look answers for all that ended together; a process whose children were all
-listed while it ran costs none, and neither does a child that is not
-contained. What is found is in the one list that cleanup and `treeMemory` read.
+for those that name it, and in the next round for theirs. One look answers for
+all that ended together; a process whose children were all listed while it ran
+costs none, and neither does a child that is not contained. What is found is in
+the one list that cleanup and `treeMemory` read.
+
+Each round of the observer has an end, however fast the tree forks: a number
+of batches of notes, one list of each process that may have new children, one
+look. Cleanup begins in the round after it is asked for. Every round of it
+stops the known descendants, lists once more what they have started, and kills
+them all, until none is left.
 
 This is observed lineage, not a kernel container, and two kinds of process
 can still escape it, with whatever they start. One is a process whose parent
@@ -304,7 +310,10 @@ the observer never saw, because that parent too had been started, had ended
 and been reaped before the observer looked. The other is an orphan that
 replaced its program after its parent had ended and before the observer
 looked: at an `exec` the kernel writes down the parent of that moment, which
-is then launchd. Neither is guessed at by name, pid or time.
+is then launchd. Neither is guessed at by name, pid or time. One way is known
+by which a process that is not the child's is taken for one of its: a debugger
+in the tree that is attached to it while it replaces its program, and then
+lets it go, for the kernel writes down the debugger as its parent.
 The native test measures immediate double-forks and repeats them with a
 controlled observer delay; successful runs do not prove the race absent.
 

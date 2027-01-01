@@ -8,6 +8,7 @@ const daemon = @import("../testing/daemon.zig");
 const door = @import("door");
 const memory_impl = @import("../memory.zig");
 const tree = @import("../tree.zig");
+const spin = @import("../spin.zig");
 const Deadline = @import("../deadline.zig").Deadline;
 const Child = conduit.Child;
 const reap = @import("../testing/support.zig").reap;
@@ -212,8 +213,8 @@ test "the memory of a contained child's tree has a descendant whose parent has e
     var nest: Nest = try .startAs(.orphan, .contain);
     defer nest.deinit();
     const child = &nest.child;
-    // Darwin's tracker has to have seen the descendant while its parent ran:
-    // one it never saw is not in the sum, as `treeMemory` says.
+    // Darwin's tracker finds it below its parent, or by it: waited for, as
+    // neither has to have been by now.
     if (comptime builtin.target.os.tag.isDarwin()) try expectTracked(child, nest.holder);
     var between = try daemon.Process.capture(nest.between.?);
     between.end();
@@ -246,11 +247,73 @@ test "a process that this one may not ask about fails the sum, rather than be le
     if (std.c.geteuid() == 0) return error.SkipZigTest;
     const sys = door.of(io).?;
     const first = tree.DarwinProcess.capture(sys, 1) orelse return error.SkipZigTest;
-    var looks: memory_impl.Looks = .{};
-    try testing.expectError(error.Unexpected, memory_impl.sumOf(sys, std.c.getpid(), &.{first}, &looks));
-    // Nothing was seen of it, so nothing is remembered.
-    const own = try memory_impl.sumOf(sys, std.c.getpid(), &.{}, &looks);
-    try testing.expectEqual(own.current, own.peak);
+    const own = tree.DarwinProcess.capture(sys, std.c.getpid()).?;
+    try testing.expectError(error.Unexpected, memory_impl.sumOf(sys, &.{ own, first }));
+    try testing.expect((try memory_impl.sumOf(sys, &.{own})).current > 0);
+}
+
+/// Notes at each stop of a look whether the child could be ended or reaped
+/// then.
+const Unheld = struct {
+    var identity: *spin.Lock = undefined;
+    var walks: usize = 0;
+    var reads: usize = 0;
+    var refused: usize = 0;
+
+    fn ask() void {
+        if (identity.tryLock()) identity.unlock() else refused += 1;
+    }
+
+    fn atWalk() void {
+        walks += 1;
+        ask();
+    }
+
+    fn atRead() void {
+        reads += 1;
+        ask();
+    }
+};
+
+fn expectUnheld(descendants: Child.Descendants) !void {
+    var nest: Nest = try .start(descendants);
+    defer nest.deinit();
+    _ = try nest.look();
+    Unheld.walks = 0;
+    Unheld.reads = 0;
+    Unheld.refused = 0;
+    Unheld.identity = &nest.child.state.identity;
+    tree.testing_hook.found.store(Unheld.atWalk, .release);
+    defer tree.testing_hook.found.store(null, .release);
+    memory_impl.testing_hook.listed.store(Unheld.atRead, .release);
+    defer memory_impl.testing_hook.listed.store(null, .release);
+    const whole = try nest.child.treeMemory();
+    try testing.expectEqual(0, Unheld.refused);
+    if (whole.current_by == .system) return;
+    try testing.expectEqual(1, Unheld.reads);
+    // A job and a cgroup list what is in them, without a walk.
+    const walked = !is_windows and !nest.child.state.cgroup.active();
+    try testing.expectEqual(@intFromBool(walked), Unheld.walks);
+}
+
+test "the child can be ended and reaped while the memory of its tree is read" {
+    try expectUnheld(.survive);
+    try expectUnheld(.contain);
+}
+
+test "a process whose parent ends while it is asked for is asked for again, and then not known" {
+    if (is_windows) return error.SkipZigTest;
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    var nest: Nest = try .start(.survive);
+    defer nest.deinit();
+    _ = try nest.look();
+    defer tree.testing_hook.unsettled.store(.fromRaw(0), .release);
+    tree.testing_hook.unsettled.store(.fromRaw(1), .release);
+    try testing.expect((try nest.child.treeMemory()).current >= kept);
+    // Not without it, for the figure would say nothing of that.
+    tree.testing_hook.unsettled.store(.fromRaw(1000), .release);
+    try testing.expectError(error.Unexpected, nest.child.treeMemory());
 }
 
 const shakedown = @import("shakedown");

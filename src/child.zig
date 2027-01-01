@@ -494,14 +494,16 @@ pub const Child = struct {
     /// others: what a supervisor needs to decide which job to start or end.
     ///
     /// **Linux**: everything born in the child's cgroup, where it was given
-    /// one. The kernel's own count, now and at its peak, is to be had only
+    /// one, unless it was moved to a cgroup outside that one: what is there
+    /// now is counted. The kernel's own count, now and at its peak, is to be had only
     /// where the cgroup this process runs in gives those below it the memory
     /// controller; conduit enables none. Without it the answer is the sum over
     /// the cgroup's processes. **Windows**: the processes in the child's job.
     /// **Otherwise**: the sum over the child and the descendants that `kill`
-    /// would find. On macOS one whose parent ended before conduit saw it is not
-    /// among them, of a contained child too: the sum is without it and does not
-    /// say so.
+    /// would find. On macOS the sum is without a process that `kill` cannot
+    /// find, and does not say so: of a child that is not contained one whose
+    /// parent has ended, and of a contained one the two kinds that
+    /// `Descendants.contain` names.
     ///
     /// Where the peak is kept by looking (`TreeMemory.KeptBy.looks`) only
     /// these calls are looks: no task and no timer looks in between.
@@ -516,7 +518,8 @@ pub const Child = struct {
     ///
     /// A process that this one may not ask about, as one of another user's on
     /// macOS, is `Unexpected`: the sum without it would be too small and not
-    /// say so. Linux has one case that cannot be told apart: where `/proc` is
+    /// say so. So is a tree whose parents end so fast that it cannot be told
+    /// whether a process is still in it. Linux has one case that cannot be told apart: where `/proc` is
     /// mounted with `hidepid`, another user's process looks like one that has
     /// ended, and the sum is without it. A simulated child is `Unsupported`,
     /// and so are the other BSDs.
@@ -524,25 +527,52 @@ pub const Child = struct {
         const state = child.state;
         if (state.simulated != null) return error.Unsupported;
         const sys = state.sys.?;
-        state.identity.lock();
-        defer state.identity.unlock();
-        const looks = &state.memory_looks;
-        if (is_windows) return memory_impl.ofJob(sys, state.job orelse return error.ProcessEnded, looks);
-        if (try memory_impl.ofCgroup(sys, &state.cgroup, looks)) |held| return held;
-        if (state.reaped.load(.acquire) == .reaped or state.identity_retired) return error.ProcessEnded;
+        // Neither the job nor the cgroup ends before `deinit`.
+        if (is_windows) return child.remembered(try memory_impl.ofJob(sys, state.job orelse return error.ProcessEnded));
+        if (try memory_impl.ofCgroup(sys, &state.cgroup)) |seen| return child.remembered(seen);
+        if (comptime !tree.holds_processes) return error.Unsupported;
 
         const gpa = std.heap.page_allocator;
-        var below: std.ArrayList(tree.Process) = .empty;
+        var processes: std.ArrayList(tree.Process) = .empty;
         defer {
-            for (below.items) |*process| process.deinit();
-            below.deinit(gpa);
+            for (processes.items) |*process| process.deinit();
+            processes.deinit(gpa);
         }
-        // Those whose parent has ended are below the child no more: the
-        // tracker still knows them, and a supervisor has adopted them.
-        if (state.lineage) |tracker| try tracker.copyKnown(gpa, &below);
         const supervised = if (comptime State.supervised) state.supervisor != null else false;
-        if (supervised or child.mayHaveDescendants()) try tree.holdDescendants(sys, gpa, state.spawned.pid(), &below);
-        return memory_impl.sumOf(sys, if (supervised) null else state.process_id, below.items, looks);
+        // The child's number is its own only until the reap, which the lock
+        // holds off, and a kill with it. So nothing is read under it but who
+        // the child is: a walk beside a tree that goes on forking is long.
+        const top: ?tree.Process, const has_others = named: {
+            state.identity.lock();
+            defer state.identity.unlock();
+            if (state.reaped.load(.acquire) == .reaped or state.identity_retired) return error.ProcessEnded;
+            // Those whose parent has ended are below the child no more: the
+            // tracker still knows them, and a supervisor has adopted them.
+            if (state.lineage) |tracker| try tracker.copyKnown(gpa, &processes);
+            break :named .{ try tree.holdProcess(sys, state.spawned.pid()), supervised or child.mayHaveDescendants() };
+        };
+        if (top) |held| {
+            var root = held;
+            // The tracker has named the child itself, and a supervisor is no
+            // part of the tree.
+            const counted = !supervised and state.lineage == null;
+            {
+                errdefer root.deinit();
+                if (has_others) try tree.holdDescendants(sys, gpa, &root, &processes);
+                if (counted) try processes.append(gpa, root);
+            }
+            if (!counted) root.deinit();
+        }
+        return child.remembered(try memory_impl.sumOf(sys, processes.items));
+    }
+
+    /// The answer for a tree of which `seen` was read, with the highest of
+    /// them all.
+    fn remembered(child: *const Child, seen: memory_impl.Seen) TreeMemory {
+        const state = child.state;
+        state.identity.lock();
+        defer state.identity.unlock();
+        return state.memory_looks.answer(seen);
     }
 
     pub const RecordError = contract.RecordError;
