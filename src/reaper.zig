@@ -414,7 +414,7 @@ pub const Reaper = struct {
         switch (contained.populated()) {
             .none => return,
             .others => {
-                const asked = if (contained.signalMembers(.TERM, reaper.child.state.spawned.pid(), null)) |_| true else |err| switch (err) {
+                const asked = if (contained.signalMembers(.TERM, reaper.child.state.spawned.pid(), null)) |reached| reached != null else |err| switch (err) {
                     // No list of the members, so none was asked and there is no
                     // grace to give them: the kill below needs no list.
                     error.OutOfMemory => false,

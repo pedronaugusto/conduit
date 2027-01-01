@@ -452,6 +452,82 @@ test "a tree there are no descriptors to hold is told, never passed over as gone
     try testing.expectEqual(Child.Term{ .signal = .KILL }, (try fixture.child.waitTimeout(io, within_budget)).?);
 }
 
+test "a child that the system refuses to hold is said to run, and its tree is left" {
+    if (windows) return error.SkipZigTest;
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    var fixture = try daemon.Fixture.start(.survive, "");
+    defer fixture.deinit();
+    var path: [Record.path_max]u8 = undefined;
+    const record = try recordOf(&fixture.child, &path);
+    {
+        tree.testing_hook.refuse(record.pid);
+        defer tree.testing_hook.refuse(null);
+        try testing.expectError(error.UnableToEnd, record.end(io, soon));
+        try expectRunning(&fixture);
+    }
+    try testing.expectEqual(Record.Outcome.ended, try record.end(io, soon));
+}
+
+test "a descendant that the system refuses to hold leaves the answer unproven" {
+    // A walk on FreeBSD is never refused one.
+    if (windows or builtin.target.os.tag == .freebsd) return error.SkipZigTest;
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    var fixture = try daemon.Fixture.start(.survive, "");
+    defer fixture.deinit();
+    var path: [Record.path_max]u8 = undefined;
+    const record = try recordOf(&fixture.child, &path);
+    tree.testing_hook.refuse(fixture.daemon.held.processId());
+    defer tree.testing_hook.refuse(null);
+    try testing.expectEqual(Record.Outcome.unproven, try record.end(io, soon));
+    try testing.expect((try fixture.child.waitTimeout(io, within_budget)) != null);
+    try testing.expect(fixture.daemon.alive());
+}
+
+test "a supervisor that the system refuses to hold is waited for, and said to run" {
+    if (comptime !supervised) return error.SkipZigTest;
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    var fixture = try daemon.Fixture.start(.contain, "");
+    defer fixture.deinit();
+    var path: [Record.path_max]u8 = undefined;
+    var record = try recordOf(&fixture.child, &path);
+    tree.testing_hook.refuse(record.supervisor.?.pid);
+    defer tree.testing_hook.refuse(null);
+    // The supervisor alone: the root's start is made another's.
+    record.start +%= 1;
+    try testing.expectError(error.UnableToEnd, record.end(io, soon));
+    try expectRunning(&fixture);
+    // Its scope ends without it, and it goes.
+    record.start -%= 1;
+    try testing.expectEqual(Record.Outcome.ended, try record.end(io, soon));
+    try daemon.expectDead(&fixture.daemon);
+}
+
+test "a cgroup whose supervisor has gone is asked to end, and given the grace" {
+    if (comptime !cgroups.supported) return error.SkipZigTest;
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "trap 'exit 7' TERM; echo ready; while :; do sleep 0.1; done" },
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    var buffer: [32]u8 = undefined;
+    var reader = child.stdoutReader(io, &buffer).?;
+    try testing.expectEqualStrings("ready", (try reader.interface.takeDelimiter('\n')).?);
+    var path: [Record.path_max]u8 = undefined;
+    var record = try recordOf(&child, &path);
+    if (record.cgroup == null) {
+        if (test_options.require_root) return error.TestNoCgroupCouldBeMade;
+        return error.SkipZigTest;
+    }
+    // Nothing runs there that started then.
+    record.supervisor = .{ .pid = record.pid, .start = record.start +% 1 };
+    try testing.expectEqual(Record.Outcome.ended, try record.end(io, .{ .grace = .fromSeconds(5) }));
+    try testing.expectEqual(Child.Term{ .exited = 7 }, (try child.waitTimeout(io, within_budget)).?);
+}
+
 test "what a gone child left in its group is unproven" {
     if (windows) return error.SkipZigTest;
     // In a cgroup it would be proven the child's, and ended.

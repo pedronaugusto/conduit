@@ -115,6 +115,23 @@ pub fn signalDescendants(sys: door.System, root: posix.pid_t, sig: posix.SIG, in
     return signalDescendantsGuarded(sys, root, null, sig, in_group);
 }
 
+/// Stops the child at `pid` ahead of its KILL, so that it neither acts on the
+/// end of what runs below it nor starts more. Says whether it was sent the
+/// STOP: one that refuses it is left as it is, and so is one that a debugger
+/// traces on Darwin and FreeBSD, where a KILL sent to it once it is stopped
+/// waits for the debugger. By number, as `signalDescendants`: only while
+/// holding an unreaped child.
+pub fn stopBeforeKill(sys: door.System, pid: posix.pid_t) bool {
+    // Nothing below it is signalled ahead of it there.
+    if (comptime !holds_processes) return false;
+    switch (comptime builtin.target.os.tag) {
+        .linux => {},
+        .freebsd => if ((freebsd.process(sys, pid) orelse return false).traced) return false,
+        else => if (standingNow(sys, pid) != .running) return false,
+    }
+    return sys.call(c.kill, .{ pid, .STOP }) == 0;
+}
+
 /// This process's own id: never a target.
 pub fn ownPid(sys: door.System) posix.pid_t {
     return sys.call(c.getpid, .{});
@@ -402,11 +419,30 @@ const Except = struct {
     /// more of it than was found. Where it is null that is
     /// `error.OutOfMemory`.
     unfinished: ?*bool = null,
+    /// Set where the system refuses to hold one that the walk found.
+    unheld: ?*bool = null,
 
     fn missed(except: Except) void {
         if (except.unread) |unread| unread.* = true;
     }
+
+    fn refused(except: Except) void {
+        except.missed();
+        if (except.unheld) |unheld| unheld.* = true;
+    }
 };
+
+/// `holdProcess` for one that a walk found: null where it is not there any
+/// more, and where the system refuses to hold it, which `except` is told.
+fn holdNamed(sys: door.System, pid: posix.pid_t, except: Except) std.mem.Allocator.Error!?Process {
+    return holdProcess(sys, pid) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Unexpected => {
+            except.refused();
+            return null;
+        },
+    };
+}
 
 /// Fills `into` with the descendants of `root` but those of `except`, each
 /// after its parent, which makes walking it backwards the deepest-first order
@@ -532,14 +568,7 @@ fn holdFound(
     for (below) |record| {
         if (except.group) |pgid| if (record.pgrp == pgid) continue;
         if (holds(except.held, record.pid)) continue;
-        const held = holdProcess(sys, record.pid) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Unexpected => {
-                except.missed();
-                continue;
-            },
-        };
-        var process = held orelse continue;
+        var process = (try holdNamed(sys, record.pid, except)) orelse continue;
         into.append(gpa, process) catch |err| {
             process.deinit();
             return err;
@@ -1029,6 +1058,35 @@ fn relationLinux(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?Li
     return parseLinuxStat(text[0..@intCast(n)]);
 }
 
+/// `relationLinux`, which answers null both where there is no such process and
+/// where `/proc` does not show it: the number tells the two apart.
+/// `error.Unsupported` for a process that is not shown.
+fn relationShown(comptime Stat: type, sys: door.System, pid: posix.pid_t) StartTimeError!?LinuxRelation {
+    // Twice, for a number given to a new process after the first read.
+    for (0..2) |_| {
+        const relation = Stat.read(sys, pid) catch return error.SystemResources;
+        if (relation) |shown| return shown;
+        if (!numberTaken(sys, pid)) return null;
+    }
+    return error.Unsupported;
+}
+
+const ProcStat = struct {
+    fn read(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?LinuxRelation {
+        if (builtin.is_test and testing_hook.hides(pid)) return null;
+        return relationLinux(sys, pid);
+    }
+};
+
+/// Whether any process has the number, one this may not signal among them.
+fn numberTaken(sys: door.System, pid: posix.pid_t) bool {
+    if (pid <= 0) return false;
+    return switch (door.errno(sys.call(c.kill, .{ pid, @fromBackingInt(@intCast(0)) }))) {
+        .SUCCESS, .PERM => true,
+        else => false,
+    };
+}
+
 fn parseLinuxStat(text: []const u8) ?LinuxRelation {
     // The command name is parenthesized and may itself contain spaces or a
     // closing parenthesis. The final one is the separator before the state,
@@ -1069,9 +1127,10 @@ pub fn adoptedAs(sys: door.System, pid: posix.pid_t) ?Adopted {
 /// What `startTime` can meet.
 pub const StartTimeError = error{
     /// The system has no cheap way to ask: everywhere but Linux, Darwin and
-    /// 64-bit FreeBSD, on Darwin a sandbox that hides the process, or the
-    /// `Io` is `conduit.testing`'s, a simulation, whose processes are none
-    /// of the system's.
+    /// 64-bit FreeBSD; a process that runs and is hidden, by a sandbox on
+    /// Darwin or by how `/proc` is mounted on Linux; or the `Io` is
+    /// `conduit.testing`'s, a simulation, whose processes are none of the
+    /// system's.
     Unsupported,
     /// This process or the system has no descriptor left to ask with, which
     /// says nothing of the process.
@@ -1121,7 +1180,7 @@ pub const Start = struct {
 pub fn startOf(sys: door.System, pid: posix.pid_t) StartTimeError!?Start {
     switch (builtin.target.os.tag) {
         .linux => {
-            const relation = (relationLinux(sys, pid) catch return error.SystemResources) orelse return null;
+            const relation = (try relationShown(ProcStat, sys, pid)) orelse return null;
             return .{ .time = relation.start orelse return null, .ended = relation.ended() };
         },
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
@@ -1211,21 +1270,26 @@ pub const CapturedPid = struct {
 
 /// What `captureStarted` can meet.
 pub const CaptureError = error{
-    /// Everywhere but Linux, Darwin and 64-bit FreeBSD; and under
+    /// Everywhere but Linux, Darwin and 64-bit FreeBSD; for a process whose
+    /// start the system hides, as `StartTimeError.Unsupported` says; and under
     /// `conduit.testing`'s `Io`, a simulation, whose processes are none of
     /// the system's.
     Unsupported,
     /// This process or the system has no descriptor left to hold it by, which
     /// says nothing of the process.
     SystemResources,
+    /// The process runs, and the system refuses to hold it, as a Linux sandbox
+    /// without `pidfd_open` does.
+    Unexpected,
 };
 
 /// Holds the process `pid` names if it is the one that started at `since`
 /// (a `startTime` answer written down earlier), so that a program sweeping
 /// up after a crashed run of itself can signal what it recorded with no
 /// window in which the number could be given to someone else. `null` when
-/// nothing runs at `pid` or what does started at another time. One that runs
-/// and that this process may not signal is held as any other.
+/// nothing runs at `pid` or what does started at another time, and never for
+/// one that runs and cannot be held: that is an error. One that runs and that
+/// this process may not signal is held as any other.
 ///
 /// **Linux**: the pidfd is opened first and the start time read after it;
 /// the pidfd is then asked whether its process is still there, so a start
@@ -1250,6 +1314,14 @@ fn captureStartedProcess(sys: door.System, pid: posix.pid_t, since: u64) Capture
         .freebsd => if (freebsd.supported) null else error.Unsupported,
         else => error.Unsupported,
     };
+    if (try holdStarted(sys, pid, since)) |process| return process;
+    // Not held, and yet still there: the system gave nothing to hold it by.
+    return if (try startTimeOf(sys, pid) == since) error.Unexpected else null;
+}
+
+/// The process at `pid` if it started at `since`; null where it did not, and
+/// where the system refuses to hold it.
+fn holdStarted(sys: door.System, pid: posix.pid_t, since: u64) StartTimeError!?Process {
     switch (builtin.target.os.tag) {
         .linux => {
             var process = (LinuxProcess.openReachable(sys, pid) catch return error.SystemResources) orelse return null;
@@ -1279,7 +1351,8 @@ fn captureStartedProcess(sys: door.System, pid: posix.pid_t, since: u64) Capture
 /// What `endStarted` can meet.
 pub const EndStartedError = error{
     /// The process, or one proven to be below it, did not end after its KILL,
-    /// or may not be signalled by this one.
+    /// or may not be signalled by this one; or the system refuses to hold the
+    /// process, and nothing was signalled.
     UnableToEnd,
     /// The walk could not hold the tree. Nothing was signalled.
     OutOfMemory,
@@ -1293,9 +1366,10 @@ pub const EndedStarted = enum {
     ended,
     /// No process that started then runs at that number.
     gone,
-    /// The process ran, and something the walk met could not be proven to be
-    /// below it, or the process ended before its tree could be. What was
-    /// proven has ended.
+    /// The process ran, and something the walk met could not be held or not be
+    /// proven to be below it, or the process ended before its tree could be.
+    /// What was proven has ended. Or the system does not say whether the
+    /// process runs, and nothing was signalled.
     unproven,
 };
 
@@ -1312,14 +1386,8 @@ pub fn endStarted(io: std.Io, sys: door.System, pid: posix.pid_t, since: u64, gr
     var root = (captureStartedProcess(sys, pid, since) catch |err| switch (err) {
         error.Unsupported => return .unproven,
         error.SystemResources => return error.OutOfMemory,
-    }) orelse {
-        // Not held, and yet still there: the system gave nothing to hold it by.
-        const there = startTimeOf(sys, pid) catch |err| switch (err) {
-            error.Unsupported => return .unproven,
-            error.SystemResources => return error.OutOfMemory,
-        };
-        return if (pid > 1 and there == since) error.UnableToEnd else .gone;
-    };
+        error.Unexpected => return error.UnableToEnd,
+    }) orelse return .gone;
     var storage: [64 * 1024]u8 = undefined;
     var scratch = std.heap.FixedBufferAllocator.init(&storage);
     var held: HeldTree = .{ .sys = sys, .gpa = scratch.allocator() };
@@ -1399,7 +1467,7 @@ const HeldTree = struct {
             for (found.items[next..]) |*process| process.deinit();
             found.deinit(gpa);
         }
-        try collect(sys, gpa, from.pid, .{ .held = tree.processes.items }, &found);
+        try collect(sys, gpa, from.pid, .{ .held = tree.processes.items, .unheld = &tree.unproven }, &found);
 
         const own = sys.call(c.getpid, .{});
         while (next < found.items.len) : (next += 1) {
@@ -1757,7 +1825,7 @@ fn captureChildren(
         // an escapee needs a separate identity retained for the later signal.
         if (except.group) |pgid| if (sys.call(libc.getpgid, .{pid}) == pgid) continue;
         if (holds(except.held, pid)) continue;
-        var process = Process.capture(sys, pid) orelse continue;
+        var process = (try holdNamed(sys, pid, except)) orelse continue;
         into.append(gpa, process) catch |err| {
             process.deinit();
             return err;
@@ -1770,7 +1838,7 @@ fn captureChildren(
 /// `error.Unexpected` where it refuses. A walk that took one of them for none
 /// would leave a running process out.
 pub fn holdProcess(sys: door.System, pid: posix.pid_t) TreeError!?Process {
-    if (comptime builtin.target.os.tag == .linux) return LinuxProcess.open(sys, pid);
+    if (comptime Process == LinuxProcess or Process == DarwinProcess) return Process.open(sys, pid);
     return Process.capture(sys, pid);
 }
 
@@ -1827,6 +1895,7 @@ const LinuxProcess = struct {
 
     const PidfdOpen = struct {
         fn open(sys: door.System, pid: posix.pid_t) usize {
+            if (builtin.is_test and testing_hook.refuses(pid)) return @bitCast(-@as(isize, @backingInt(std.os.linux.E.PERM)));
             return sys.call(std.os.linux.pidfd_open, .{ pid, 0 });
         }
     };
@@ -1945,7 +2014,16 @@ pub const DarwinProcess = struct {
         return hold(sys, pid, .running);
     }
 
+    /// The process that runs at `pid`; null where there is none, and
+    /// `error.Unexpected` where the system refuses, as a sandbox does.
+    fn open(sys: door.System, pid: posix.pid_t) TreeError!?DarwinProcess {
+        if (builtin.is_test and testing_hook.refuses(pid)) return error.Unexpected;
+        if (capture(sys, pid)) |process| return process;
+        return if (door.cErrno(@as(c_int, -1)) == .PERM) error.Unexpected else null;
+    }
+
     fn hold(sys: door.System, pid: posix.pid_t, look: Look) ?DarwinProcess {
+        if (builtin.is_test and testing_hook.refuses(pid)) return null;
         var info: ProcUniqueInfo = undefined;
         const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pid_unique_info, @backingInt(look), &info, @sizeOf(ProcUniqueInfo) });
         if (written != @sizeOf(ProcUniqueInfo)) return null;
@@ -1955,6 +2033,7 @@ pub const DarwinProcess = struct {
     /// The process at `pid` if it started at `since`, from one lookup that
     /// answers the start time and stable unique process id together.
     fn captureStarted(sys: door.System, pid: posix.pid_t, since: u64) error{Unsupported}!?DarwinProcess {
+        if (builtin.is_test and testing_hook.refuses(pid)) return null;
         var info: BsdInfoWithUniqueId = undefined;
         const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pidt_bsdinfowithuniqid, @backingInt(Look.all), &info, @sizeOf(BsdInfoWithUniqueId) });
         if (written != @sizeOf(BsdInfoWithUniqueId)) {
@@ -2178,6 +2257,7 @@ const FreeBsdProcess = struct {
     start: u64,
 
     fn capture(sys: door.System, pid: posix.pid_t) ?FreeBsdProcess {
+        if (builtin.is_test and testing_hook.refuses(pid)) return null;
         return held(sys, freebsd.process(sys, pid) orelse return null);
     }
 
@@ -2600,6 +2680,37 @@ pub const testing_hook = struct {
     pub const Copies = aegis.units.Count(CopiedTable, usize);
     /// Called once `holdDescendants` has found a tree and proved none of it.
     pub var found: aegis.Atomic(?*const fn () void) = .init(null);
+    /// Called once `Child.kill` has signalled the descendants, before it
+    /// signals the child.
+    pub var walked: aegis.Atomic(?*const fn () void) = .init(null);
+    /// The process that the system refuses to hold.
+    var refused: aegis.Atomic(Witness) = .init(.none);
+    /// The process that Linux's `/proc` does not show.
+    var hidden: aegis.Atomic(Witness) = .init(.none);
+
+    pub fn refuse(pid: ?posix.pid_t) void {
+        refused.store(if (pid) |one| @fromBackingInt(one) else .none, .release);
+    }
+
+    pub fn hide(pid: ?posix.pid_t) void {
+        hidden.store(if (pid) |one| @fromBackingInt(one) else .none, .release);
+    }
+
+    fn refuses(pid: posix.pid_t) bool {
+        return names(&refused, pid);
+    }
+
+    fn hides(pid: posix.pid_t) bool {
+        return names(&hidden, pid);
+    }
+
+    fn names(witness: *const aegis.Atomic(Witness), pid: posix.pid_t) bool {
+        return switch (witness.load(.acquire)) {
+            .none => false,
+            else => |one| @backingInt(one) == pid,
+        };
+    }
+
     /// How many of the next proofs of a descent find a parent ending.
     pub var unsettled: aegis.Atomic(Unsettled) = .init(.fromRaw(0));
     pub const Unsettled = aegis.units.Count(Process, usize);
@@ -2898,6 +3009,7 @@ pub const test_access = if (builtin.is_test) struct {
     pub const ended = fixtureEnded;
     pub const aliveWith = fixtureAliveWith;
     pub const openWith = fixtureOpenWith;
+    pub const relationShown = fixtureRelationShown;
     pub const captureStartedProcess = fixtureCaptureStartedProcess;
     pub const killHeld = fixtureKillHeld;
     pub const ProcBsdInfo = FixtureProcBsdInfo;
@@ -2939,6 +3051,7 @@ const fixtureParseLinuxStat = parseLinuxStat;
 const fixtureEnded = LinuxRelation.ended;
 const fixtureAliveWith = LinuxProcess.aliveWith;
 const fixtureOpenWith = LinuxProcess.openWith;
+const fixtureRelationShown = relationShown;
 const fixtureCaptureStartedProcess = captureStartedProcess;
 const fixtureKillHeld = killHeld;
 const FixtureProcBsdInfo = ProcBsdInfo;

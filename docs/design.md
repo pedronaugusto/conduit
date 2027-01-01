@@ -261,7 +261,10 @@ descendant the system will name — one `/proc` process-table pass on Linux,
 64-bit FreeBSD, and on the other BSDs and illumos none, where the process group
 is the whole of the reach. Descendants are signalled deepest
 first and before the child, because a process signalled before the ones below
-it leaves them orphaned and an orphan is related to nothing. A descendant that
+it leaves them orphaned and an orphan is related to nothing. For `.kill` the
+child is stopped before them, so that it cannot see them end and exit by itself
+ahead of its own signal; a traced child is not stopped on Darwin and FreeBSD,
+where its end would then wait for the debugger. A descendant that
 gave itself a process group with `setsid` or `setpgid` is reached, and for
 `.kill` so is one started while the first signal was being delivered: the group
 and the walk are asked again until a pass names nothing. A process that has

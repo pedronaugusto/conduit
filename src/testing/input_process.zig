@@ -154,8 +154,13 @@ fn stay(init: std.process.Init, args: []const [:0]const u8) !void {
 
 /// Has its parent for a debugger, says its id and stays.
 fn traced(io: std.Io) !void {
-    if (comptime !builtin.target.os.tag.isDarwin()) return error.Unsupported;
-    if (std.c.ptrace(.TRACE_ME, 0, null, 0) != 0) return error.FixtureNotTraced;
+    const asked = switch (comptime builtin.target.os.tag) {
+        .macos => std.c.ptrace(.TRACE_ME, 0, null, 0),
+        // `PT_TRACE_ME` from `<sys/ptrace.h>`.
+        .freebsd => std.c.ptrace(0, 0, null, 0),
+        else => return error.Unsupported,
+    };
+    if (asked != 0) return error.FixtureNotTraced;
     var buffer: [32]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{d}\n", .{std.c.getpid()}));
     try io.sleep(.fromSeconds(30), .awake);

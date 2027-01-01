@@ -29,6 +29,7 @@ const at = struct {
     const sid = 88;
     const rssize = 264; // segsz_t (long), pages
     const start = 336; // struct timeval: tv_sec (time_t), tv_usec (long)
+    const flag = 368; // long, P_* flags
     const stat = 388; // char, an S* state
     const rusage = 608; // struct rusage: two timevals, then ru_maxrss (long, KiB)
     const maxrss = rusage + 32;
@@ -36,6 +37,9 @@ const at = struct {
 
 /// `ki_stat` of a process that has ended and waits to be reaped.
 const szomb = 5;
+
+/// `P_TRACED` from `<sys/proc.h>`: a debugger traces the process.
+const p_traced = 0x800;
 
 const ctl_kern = 1;
 const kern_boottime = 21;
@@ -55,6 +59,8 @@ pub const Process = struct {
     start: ?u64,
     /// Ended and waiting to be reaped: it runs nothing and holds no memory.
     zombie: bool,
+    /// A debugger traces it.
+    traced: bool,
     /// Resident pages now, and the most resident memory it has held, in KiB.
     resident_pages: u64,
     max_resident_kib: u64,
@@ -69,6 +75,7 @@ pub const Process = struct {
             .session = field(posix.pid_t, entry, at.sid),
             .start = sinceBoot(field(i64, entry, at.start), field(i64, entry, at.start + 8), boot),
             .zombie = entry[at.stat] == szomb,
+            .traced = field(c_long, entry, at.flag) & p_traced != 0,
             .resident_pages = std.math.cast(u64, field(i64, entry, at.rssize)) orelse return null,
             .max_resident_kib = std.math.cast(u64, field(i64, entry, at.maxrss)) orelse return null,
         };

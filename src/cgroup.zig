@@ -243,9 +243,10 @@ pub const testing_hook = struct {
     /// `prepare` answers `null` while this is `.off`.
     pub var cgroups: aegis.Atomic(Cgroups) = .init(.on);
     pub const Cgroups = enum(u8) { on, off };
-    /// `.full` makes every member list fail as one too large to hold would.
+    /// `.full` makes every member list fail as one too large to hold would,
+    /// `.refused` makes the system refuse to hold any member for a signal.
     pub var members: aegis.Atomic(Members) = .init(.normal);
-    pub const Members = enum(u8) { normal, full };
+    pub const Members = enum(u8) { normal, full, refused };
 };
 
 /// Whether anything but the leader's zombie is left: `tree.Members` in all
@@ -1156,6 +1157,13 @@ const LinuxRecorded = struct {
     }
 };
 
+const PidfdOpen = struct {
+    fn open(sys: door.System, pid: posix.pid_t) usize {
+        if (builtin.is_test and testing_hook.members.load(.monotonic) == .refused) return @bitCast(-@as(isize, @backingInt(std.os.linux.E.PERM)));
+        return sys.call(std.os.linux.pidfd_open, .{ pid, 0 });
+    }
+};
+
 const MemberOps = struct {
     dir: posix.fd_t,
     /// The leave of the cgroup's owner; null for none, whose directory is -1.
@@ -1179,7 +1187,8 @@ const MemberOps = struct {
     /// `leader` and those in the process group `in_group` (the caller signals
     /// those itself), each through a pidfd opened before the member is
     /// confirmed still in one of them. How many it reached, or `null` when the
-    /// members could not be read and the caller has the walk.
+    /// members could not be read, or the system refuses to hold one, and the
+    /// caller has the walk; nobody has been signalled then.
     /// `error.OutOfMemory` when they could not all be held or listed, a cgroup
     /// past the bounds of `Below` among them, with nobody signalled.
     pub fn signalMembers(
@@ -1206,12 +1215,14 @@ const MemberOps = struct {
         for (named.items) |pid| {
             if (pid == leader or pid <= 1 or pid == sys.call(c.getpid, .{})) continue;
             if (in_group) |pgid| if (sys.call(libc.getpgid, .{pid}) == pgid) continue;
-            const rc = sys.call(std.os.linux.pidfd_open, .{ pid, 0 });
-            const refused = door.linuxErrno(rc);
+            const rc = PidfdOpen.open(sys, pid);
             // Nobody has been signalled yet: a member that runs and cannot be
             // held is told, not passed over as one that has ended.
-            if (door.isShortage(refused)) return error.OutOfMemory;
-            if (refused != .SUCCESS) continue;
+            switch (door.linuxErrno(rc)) {
+                .SUCCESS => {},
+                .SRCH, .INVAL, .NOENT => continue,
+                else => |refused| return if (door.isShortage(refused)) error.OutOfMemory else null,
+            }
             captured.append(gpa, .{ .pid = pid, .pidfd = @intCast(rc) }) catch |err| {
                 _ = sys.call(c.close, .{@intCast(rc)});
                 return err;

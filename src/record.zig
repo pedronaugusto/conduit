@@ -133,7 +133,9 @@ pub const Record = struct {
     };
 
     pub const EndError = error{
-        /// A process or cgroup proven to be the record's did not end after its kill.
+        /// A process or cgroup proven to be the record's did not end after its
+        /// kill, or the system refuses to hold the process, so that it cannot
+        /// be ended safely.
         UnableToEnd,
         /// The child, its supervisor or its descendants could not all be held,
         /// for want of memory or descriptors, so neither the child nor they
@@ -192,35 +194,60 @@ pub const Record = struct {
         if (contained) |*held| if (held.holdsSelf()) return .unproven;
 
         const grace = span(options.grace);
-        var ended = false;
-        if (owner) |supervisor| {
-            if (try endSupervisor(io, supervisor, grace)) ended = true;
-        }
+        const scope: Scope = if (owner) |supervisor| try endSupervisor(io, supervisor, grace) else .gone;
+        var ended = scope == .ended;
+        var unproven = scope == .unproven;
         if (contained) |*held| {
-            if (try endCgroup(io, held, if (owner == null) grace else null)) ended = true;
+            if (try endCgroup(io, held, if (scope == .ended) null else grace)) ended = true;
         }
-        var unproven = false;
         switch (try tree.endStarted(io, sys, record.pid, record.start, grace)) {
             .ended => ended = true,
             .gone => {},
             .unproven => unproven = true,
         }
+        if (scope == .refused and !try wentByItself(io, sys, owner.?)) return error.UnableToEnd;
         if (record.leads_group and try groupLeft(io, sys, record, ended)) unproven = true;
         return if (unproven) .unproven else if (ended) .ended else .gone;
     }
 };
 
+/// What became of a supervisor's scope.
+const Scope = enum {
+    /// The supervisor ended it, and is gone.
+    ended,
+    /// There is no supervisor.
+    gone,
+    /// The system does not say whether the supervisor runs.
+    unproven,
+    /// The supervisor runs, and was not asked: the system refuses to hold it.
+    refused,
+};
+
 /// Asks the supervisor to end its scope, and waits until it has: it goes only
-/// once the scope is empty, so it is never killed. False when it is not there.
-fn endSupervisor(io: std.Io, supervisor: Record.Process, grace: Duration) Record.EndError!bool {
+/// once the scope is empty, so it is never killed.
+fn endSupervisor(io: std.Io, supervisor: Record.Process, grace: Duration) Record.EndError!Scope {
     var held = (tree.captureStarted(io, supervisor.pid, supervisor.start) catch |err| switch (err) {
-        error.Unsupported => return false,
+        error.Unsupported => return .unproven,
         error.SystemResources => return error.OutOfMemory,
-    }) orelse return false;
+        error.Unexpected => return .refused,
+    }) orelse return .gone;
     defer held.deinit();
     if (!held.signal(.TERM) and held.alive()) return error.UnableToEnd;
     if (!try held.wait(io, Deadline.within(grace.saturatingAdd(tree.after_kill).toIoDuration()))) return error.UnableToEnd;
-    return true;
+    return .ended;
+}
+
+/// Whether a supervisor that could not be asked has gone: it does once its
+/// scope is empty, which ending the child and its cgroup may have made it.
+fn wentByItself(io: std.Io, sys: door.System, supervisor: Record.Process) std.Io.Cancelable!bool {
+    const until: Deadline = .after(io, tree.after_kill);
+    while (true) {
+        // No answer is not one that it has gone.
+        const there = tree.startTimeOf(sys, supervisor.pid) catch supervisor.start;
+        if (there != supervisor.start) return true;
+        if (until.remainingMs(io) == 0) return false;
+        try std.Io.sleep(io, group_look.toIoDuration(), .awake);
+    }
 }
 
 /// Ends everything in the cgroup, asking first where there is a grace. False
@@ -240,7 +267,7 @@ fn endCgroup(io: std.Io, contained: *cgroups.Cgroup.Recorded, grace: ?Duration) 
     return true;
 }
 
-/// How long between two looks at a group that has not emptied yet.
+/// How long between two looks at a group or a supervisor that is still there.
 const group_look = aegis.units.Duration(.millisecond, u32).fromRaw(2);
 
 /// Whether something still runs in the group the child led. After an `ended`

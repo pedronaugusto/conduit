@@ -209,6 +209,97 @@ test "a captured pid stays bound to the recorded process, and a start time that 
     try testing.expect((try captureStarted(std.testing.io, child.state.spawned.pid(), started)) == null);
 }
 
+test "a process that runs and that the system refuses to hold is an error, and none that has ended is" {
+    const testing = std.testing;
+    const Child = @import("child.zig").Child;
+    const hook = @import("tree.zig").testing_hook;
+    var child = try Child.spawn(testing.allocator, testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "read x" },
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .ignore, .stderr = .ignore } },
+    });
+    defer child.deinit(testing.io);
+    defer reap(&child, testing.io);
+    const pid = child.state.spawned.pid();
+    const started = (startTime(testing.io, pid) catch |err| switch (err) {
+        error.Unsupported => return error.SkipZigTest,
+        else => |other| return other,
+    }) orelse return error.TestChildHasNoStart;
+    hook.refuse(pid);
+    defer hook.refuse(null);
+    try testing.expectError(error.Unexpected, captureStarted(testing.io, pid, started));
+    // Another process than the one meant: that one has gone.
+    try testing.expect((try captureStarted(testing.io, pid, started + 1)) == null);
+    child.closeStdin(testing.io);
+    _ = try child.wait(testing.io);
+    try testing.expect((try captureStarted(testing.io, pid, started)) == null);
+}
+
+test "a process that /proc does not show is not taken for one that has gone" {
+    const testing = std.testing;
+    const Child = @import("child.zig").Child;
+    const Stat = struct {
+        var hidden: usize = 0;
+        pub fn read(_: door.System, _: posix.pid_t) std.mem.Allocator.Error!?access.LinuxRelation {
+            if (hidden == 0) return parseLinuxStat("7 (sh) S 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 4711 0 0");
+            hidden -= 1;
+            return null;
+        }
+    };
+    const Short = struct {
+        pub fn read(_: door.System, _: posix.pid_t) std.mem.Allocator.Error!?access.LinuxRelation {
+            return error.OutOfMemory;
+        }
+    };
+    var child = try Child.spawn(testing.allocator, testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "read x" },
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .ignore, .stderr = .ignore } },
+    });
+    defer child.deinit(testing.io);
+    defer reap(&child, testing.io);
+    const pid = child.state.spawned.pid();
+    Stat.hidden = 2;
+    try testing.expectError(error.Unsupported, access.relationShown(Stat, leave(), pid));
+    // A new process that took the number after the first read.
+    Stat.hidden = 1;
+    try testing.expectEqual(@as(?u64, 4711), (try access.relationShown(Stat, leave(), pid)).?.start);
+    try testing.expectError(error.SystemResources, access.relationShown(Short, leave(), pid));
+
+    if (builtin.target.os.tag == .linux) {
+        const hook = @import("tree.zig").testing_hook;
+        const started = (try startTime(testing.io, pid)).?;
+        hook.hide(pid);
+        defer hook.hide(null);
+        try testing.expectError(error.Unsupported, startTime(testing.io, pid));
+        try testing.expectError(error.Unsupported, captureStarted(testing.io, pid, started));
+        try testing.expectEqual(EndedStarted.unproven, try endStarted(testing.io, leave(), pid, started, .fromRaw(0)));
+        try testing.expectEqual(@as(?Child.Term, null), try child.tryWait(testing.io));
+    }
+    child.closeStdin(testing.io);
+    _ = try child.wait(testing.io);
+    Stat.hidden = 2;
+    try testing.expect((try access.relationShown(Stat, leave(), pid)) == null);
+}
+
+test "a process that a debugger traces is not stopped before its kill where that would keep it" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .freebsd) return error.SkipZigTest;
+    const testing = std.testing;
+    const Child = @import("child.zig").Child;
+    const stopBeforeKill = @import("tree.zig").stopBeforeKill;
+    var child = try Child.spawn(testing.allocator, testing.io, .{
+        // Its debugger is the shell.
+        .argv = &.{ "/bin/sh", "-c", "\"$0\" traced & read x", test_options.input_fixture },
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .inherit } },
+    });
+    defer child.deinit(testing.io);
+    defer reap(&child, testing.io);
+    var buffer: [32]u8 = undefined;
+    var reader = child.stdoutReader(testing.io, &buffer).?;
+    // It says so once it is traced.
+    const said = (try reader.interface.takeDelimiter('\n')) orelse return error.TestChildSaidNothing;
+    try testing.expect(!stopBeforeKill(leave(), try std.fmt.parseInt(posix.pid_t, said, 10)));
+    try testing.expect(stopBeforeKill(leave(), child.state.spawned.pid()));
+}
+
 test "a process that has ended holds no lock any more, by every word for it" {
     switch (builtin.target.os.tag) {
         .linux, .macos => {},

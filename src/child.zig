@@ -603,7 +603,8 @@ pub const Child = struct {
         };
 
         const started = (tree.startOf(sys, state.process_id) catch |err| return switch (err) {
-            error.Unsupported => error.Unsupported,
+            // Hidden, on a system where a process has an identity.
+            error.Unsupported => if (tree.holds_processes) error.IdentityUnavailable else error.Unsupported,
             error.SystemResources => error.IdentityUnavailable,
         }) orelse {
             // A supervisor reaps the root last, once nothing else is left.
@@ -1132,7 +1133,10 @@ pub const Child = struct {
     /// the process table on 64-bit FreeBSD. The descendants are signalled
     /// deepest first and before the child, because a process signalled before
     /// the ones below it leaves them orphaned, and an orphan belongs to `init`
-    /// and is related to nothing.
+    /// and is related to nothing. For `.kill` the child is stopped before them,
+    /// so that it cannot see them end and exit by itself ahead of its own
+    /// signal. One that a debugger traces is not stopped on Darwin and FreeBSD,
+    /// where its end would then wait for the debugger, and may still exit so.
     ///
     /// So a descendant that gave itself a process group of its own with `setsid`
     /// or `setpgid` is still reached, and — for `.kill`, which is the request that
@@ -1251,9 +1255,20 @@ pub const Child = struct {
         // it, so the ordinary tree gets the one signal it always did.
         // A walk that cannot hold the tree still leaves the child and its group
         // to be signalled; the incomplete pass is reported after that.
-        const walked = tree.signalDescendants(sys.?, child.state.spawned.pid(), sig, child.state.pgid);
+        //
+        // For `.kill` the child is stopped first: a shell that saw its program
+        // killed would exit by itself before its own signal came, and the
+        // child be told as one that exited.
+        const pid = child.state.spawned.pid();
+        const stopped = sig == .KILL and tree.stopBeforeKill(sys.?, pid);
+        const walked = tree.signalDescendants(sys.?, pid, sig, child.state.pgid);
+        if (builtin.is_test) if (tree.testing_hook.walked.load(.acquire)) |then| then();
 
         const answer = child.signalTarget(target, sig);
+        // Not ended, so not left stopped either.
+        if (stopped) answer catch {
+            _ = sys.?.call(c.kill, .{ pid, .CONT });
+        };
         const passes = if (sig == .KILL) child.killPasses(target, sig) else {};
         try answer;
         _ = try walked;

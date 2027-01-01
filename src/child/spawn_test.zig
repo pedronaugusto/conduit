@@ -1226,6 +1226,32 @@ test "a negative grace is none, and the longest does not overflow" {
     try expectKilled(try obliging.killWait(io, longest), .TERM);
 }
 
+test "a child that would exit as its program is killed is told as killed" {
+    if (!tree.holds_processes) return error.SkipZigTest;
+    cgroup.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroup.testing_hook.cgroups.store(.on, .monotonic);
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 100 & echo ready; wait; exit 9" },
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .pipe, .stderr = .ignore } },
+    });
+    defer child.deinit(io);
+    errdefer reap(&child, io);
+    var sink: Sink = .{};
+    defer sink.deinit();
+    try sink.start(child.stdoutFile().?);
+    try sink.expect("ready");
+    // Time for the shell to see its program end, before its own signal comes.
+    const Slow = struct {
+        fn wait() void {
+            io.sleep(.fromMilliseconds(300), .awake) catch return;
+        }
+    };
+    tree.testing_hook.walked.store(Slow.wait, .release);
+    defer tree.testing_hook.walked.store(null, .release);
+    try child.kill(io, .kill);
+    try testing.expectEqual(Child.Term{ .signal = .KILL }, try waitWithin(&child));
+}
+
 test "killWait reaches what the child started, not only the child" {
     // Both systems, by different means: a job object on Windows, the child's
     // process group on POSIX. The fixture is a shell waiting on a program of
@@ -2206,6 +2232,39 @@ test "the members of every cgroup below a held one are signalled with its own" {
     try testing.expectEqual(@as(?usize, 2), try held.signalMembers(.TERM, 0, null));
     try testing.expectEqual(Child.Term{ .exited = 7 }, try waitWithin(&own));
     try testing.expectEqual(Child.Term{ .exited = 7 }, try waitWithin(&nested));
+}
+
+test "a member that the system refuses to hold leaves its cgroup to the walk, with no member signalled" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var own = try spawnAsked();
+    defer own.deinit(io);
+    defer reap(&own, io);
+    var laid: Laid = try .init("populated 1\n");
+    defer laid.deinit();
+    var text: [32]u8 = undefined;
+    try laid.write("held/cgroup.procs", try std.mem.print(&text, "{d}\n", .{own.state.spawned.pid()}));
+    var held = try laid.open();
+    defer held.close();
+    {
+        cgroup.testing_hook.members.store(.refused, .monotonic);
+        defer cgroup.testing_hook.members.store(.normal, .monotonic);
+        try testing.expectEqual(@as(?usize, null), try held.signalMembers(.KILL, 0, null));
+    }
+    try testing.expectEqual(@as(?Child.Term, null), try own.tryWait(io));
+}
+
+test "a reaper gives no grace to a cgroup whose members could not be asked" {
+    if (is_windows or !try cgroupsHere()) return error.SkipZigTest;
+    var child = try Child.spawn(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 100 & exit 0" }, .stdio = .ignore });
+    defer child.deinit(io);
+    defer reap(&child, io);
+    try testing.expect(child.state.cgroup.active());
+    cgroup.testing_hook.members.store(.refused, .monotonic);
+    defer cgroup.testing_hook.members.store(.normal, .monotonic);
+    var reaper: conduit.Reaper = .init(&child, .{ .end_tree = true, .tree_grace = .fromSeconds(60) });
+    try reaper.start(io);
+    defer reaper.deinit(io);
+    try testing.expectEqual(Child.Term{ .exited = 0 }, (try reaper.waitTimeout(io, within_budget)) orelse return error.TestReaperGaveTheGrace);
 }
 
 test "cgroups nested deeper than are read are an error, with no member signalled" {

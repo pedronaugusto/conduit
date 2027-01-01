@@ -583,7 +583,7 @@ switch (try kept.end(io, .{})) {
 | `.ended` | Something of it ran, and all of it that could be found was ended. |
 | `.gone` | Nothing of it runs on this boot of this machine. |
 | `.unproven` | What could be proven its own was ended. Something else may be its own, nothing proves it, and it was left alone. |
-| `error.UnableToEnd` | A process or cgroup proven to be the record's did not end after its kill. |
+| `error.UnableToEnd` | A process or cgroup proven to be the record's did not end after its kill, or the child or its supervisor runs and the system refuses to hold it, so that it cannot be ended safely. |
 | `error.OutOfMemory` | The child or its descendants could not all be held, for want of memory or descriptors, so neither they nor the child were signalled. |
 
 - A record is a plain value with no handle and nothing to release. Only
@@ -632,7 +632,10 @@ are there on their own, POSIX only but for `processExists` and `hostName`:
   Linux, a stable unique process id on macOS, its start on 64-bit FreeBSD. The
   signal it sends reaches that process or nothing. It is `null` where nothing
   runs at the pid, or what does started at another time. A process this one may
-  not signal is held too: it runs, and `signal` answers `false`.
+  not signal is held too: it runs, and `signal` answers `false`. One that runs
+  and that the system refuses to hold is `error.Unexpected`, and one whose
+  start it hides, as Linux does under `hidepid`, is `error.Unsupported`:
+  neither has gone.
 - `conduit.processExists(io, pid)` says whether any process has an id now. One
   that has ended but is not yet reaped still has it, and a reused id is told
   apart only by the start time written down beside it.

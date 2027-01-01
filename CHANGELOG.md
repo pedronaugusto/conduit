@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `conduit.CaptureError` has `Unexpected`: `conduit.captureStarted` returns it for a process that runs and that the system refuses to hold, as a Linux sandbox without `pidfd_open` does, where it returned `null`, which reads as a process that has gone. Migration: a switch on it names it, and takes the process for one that still runs.
+
 ### Added
 
 - `Child.treeMemory`, with `Child.TreeMemory` and `Child.TreeMemoryError`: the memory of a child and every process below it, now and at its peak. It is the cgroup's own count on Linux where the memory controller is there and the sum of the resident sets where it is not, the sum of the footprints on macOS, the commit charge of the job on Windows and the sum of the resident sets on FreeBSD; `current_by` and `peak_by` say whether the system counted or conduit did, and a peak that the system does not keep is the highest figure any call has seen.
@@ -14,6 +18,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - On macOS, waiting for a contained child ends once its descendants have ended, although the kernel may tell of no exit for one that a debugger traced: conduit looks for itself after a while. The wait had no end. One that a debugger keeps stopped is still waited for, until the debugger lets it go or ends.
 - On macOS, `.descendants = .contain` also ends a descendant whose parent ended before conduit had registered the child, with everything below it: it is found by its parent's unique id, which the kernel keeps. Two kinds can still escape, and the README names them: a process whose parent was never seen either, and an orphan that replaced its program after its parent had ended and before it was looked for.
+- `Record.end` answers `error.UnableToEnd` where the supervisor still runs and the system refuses to hold it, and `.unproven` where a process below the child cannot be held: both read as if nothing ran there. What it can end is ended all the same.
+- `Record.end` asks a cgroup's members to end and gives them the grace where the recorded supervisor has gone: it killed them at once.
+- On Linux, `conduit.startTime` and `conduit.captureStarted` return `error.Unsupported` for a process that runs and that `/proc` does not show, as under `hidepid`, where they returned `null`, and `Record.end` answers `.unproven` for it and no longer `.gone`. `Child.record` is `error.IdentityUnavailable` for a hidden child, on macOS too.
+- On Linux, a child in a cgroup with a member that the system refuses to hold is asked to end by the walk over its tree; that member was passed over. A `Reaper` gives such a cgroup no grace, as nobody in it was asked.
+- `Child.kill` with `.kill` stops the child before it ends what runs below it, so that a shell cannot see its program killed and exit by itself first: its `Term` is the signal. A child that a debugger traces is not stopped on macOS and FreeBSD, and may still exit so.
 
 ## [0.15.0] - 2027-01-01
 
