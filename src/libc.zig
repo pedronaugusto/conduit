@@ -84,11 +84,11 @@ pub extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
 /// The session whose controlling terminal this is, asked of either end of a
 /// pair; -1 and `ENOTTY` where it is no session's.
 pub extern "c" fn tcgetsid(fd: posix.fd_t) posix.pid_t;
-/// The POSIX 98 pseudo-terminal interface.
 /// Throws away what a terminal holds on its way out (`flush_output`).
 pub extern "c" fn tcflush(fd: posix.fd_t, which: c_int) c_int;
 /// `TCOFLUSH`, as Darwin numbers it.
 pub const flush_output: c_int = 2;
+/// The POSIX 98 pseudo-terminal interface.
 pub extern "c" fn posix_openpt(oflag: std.c.O) posix.fd_t;
 pub extern "c" fn grantpt(fd: posix.fd_t) c_int;
 pub extern "c" fn unlockpt(fd: posix.fd_t) c_int;
