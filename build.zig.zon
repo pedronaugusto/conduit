@@ -1,6 +1,6 @@
 .{
     .name = .conduit,
-    .version = "0.14.1",
+    .version = "0.15.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0xfdbb5281ef00b2e2,
     .paths = .{
@@ -30,8 +30,8 @@
     },
     .tools = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.28.0#6ef048d5c2f5d3f937fe89c0f96263605af78f65",
-            .hash = "preflight-0.28.0-LX1ZwnHYSwBgs451HqRB_6d2sg_12VjDCaTaHfd7G8Lf",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.28.1#33f5b90fee310441ec88ee654b5074f76d8b14ad",
+            .hash = "preflight-0.28.1-LX1Zwnz7SwCjm9fUlSsgExoFMLZKirYMukAoWeVVS1C-",
         },
     },
 }

@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.0] - 2027-01-01
+
 ### Breaking
 
 - conduit is on reactor 0.14: a program that uses reactor beside it moves to it.
@@ -14,6 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `lint_rules`: in a program that imports conduit, glint's rule CD001 names each use of `std.process.spawn`, `std.process.run` and `std.process.Child`, and conduit's answer to it: `Child.spawn`, `run` and `Child`.
+
+### Changed
+
+- Pins reactor 0.14.0; developed on preflight 0.28.1.
 
 ### Fixed
 
@@ -1413,7 +1419,8 @@ First release. Requires Zig 0.16.0. POSIX only: Linux, macOS, the BSDs.
   terminal ioctls on a descriptor, for either end of a pair or for the
   program's own standard input.
 
-[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/pedronaugusto/conduit/compare/v0.14.1...v0.15.0
 [0.14.1]: https://github.com/pedronaugusto/conduit/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/pedronaugusto/conduit/compare/v0.13.2...v0.14.0
 [0.11.2]: https://github.com/pedronaugusto/conduit/compare/v0.11.1...v0.11.2
