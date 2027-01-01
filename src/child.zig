@@ -499,7 +499,9 @@ pub const Child = struct {
     /// controller; conduit enables none. Without it the answer is the sum over
     /// the cgroup's processes. **Windows**: the processes in the child's job.
     /// **Otherwise**: the sum over the child and the descendants that `kill`
-    /// would find.
+    /// would find. On macOS one whose parent ended before conduit saw it is not
+    /// among them, of a contained child too: the sum is without it and does not
+    /// say so.
     ///
     /// Where the peak is kept by looking (`TreeMemory.KeptBy.looks`) only
     /// these calls are looks: no task and no timer looks in between.

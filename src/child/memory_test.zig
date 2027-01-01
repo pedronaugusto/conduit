@@ -8,6 +8,7 @@ const daemon = @import("../testing/daemon.zig");
 const door = @import("door");
 const memory_impl = @import("../memory.zig");
 const tree = @import("../tree.zig");
+const Deadline = @import("../deadline.zig").Deadline;
 const Child = conduit.Child;
 const reap = @import("../testing/support.zig").reap;
 const testing = std.testing;
@@ -49,10 +50,19 @@ const kept = 64 << 20;
 const Nest = struct {
     child: Child,
     holder: Child.Id,
+    /// The process that started the holder, where that is not the child.
+    between: ?Child.Id,
+
+    /// Whether the child starts the holder itself, or another that does.
+    const Shape = enum { nest, orphan };
 
     fn start(descendants: Child.Descendants) !Nest {
+        return startAs(.nest, descendants);
+    }
+
+    fn startAs(shape: Shape, descendants: Child.Descendants) !Nest {
         var child = Child.spawn(testing.allocator, io, .{
-            .argv = &.{ test_options.input_fixture, "nest", "64" },
+            .argv = &.{ test_options.input_fixture, @tagName(shape), "64" },
             .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
             .descendants = descendants,
         }) catch |err| switch (err) {
@@ -66,8 +76,12 @@ const Nest = struct {
         // fails ends its output instead, so the read cannot hang.
         var buffer: [64]u8 = undefined;
         var stdout = child.stdoutReader(io, &buffer).?;
-        const line = try stdout.interface.takeDelimiterExclusive('\n');
-        return .{ .child = child, .holder = try std.fmt.parseInt(Child.Id, line, 10) };
+        const between = if (shape == .orphan) try takeId(&stdout.interface) else null;
+        return .{ .child = child, .holder = try takeId(&stdout.interface), .between = between };
+    }
+
+    fn takeId(reader: *std.Io.Reader) !Child.Id {
+        return std.fmt.parseInt(Child.Id, (try reader.takeDelimiter('\n')) orelse return error.EndOfStream, 10);
     }
 
     fn deinit(nest: *Nest) void {
@@ -195,19 +209,36 @@ test "a tree too large to hold has no memory to say, rather than a part of it" {
 }
 
 test "the memory of a contained child's tree has a descendant whose parent has ended" {
-    var fixture = daemon.Fixture.start(.contain, "--race") catch |err| switch (err) {
-        error.Unsupported => return error.SkipZigTest,
-        else => |other| return other,
-    };
-    defer fixture.deinit();
-    const whole = fixture.child.treeMemory() catch |err| switch (err) {
-        error.Unsupported => return error.SkipZigTest,
-        else => |other| return other,
-    };
-    // Windows' two figures are of two kinds, and so are a cgroup's.
-    if (is_windows or whole.current_by == .system) return;
-    const own = try fixture.child.memory();
-    try testing.expect(whole.current > own.current);
+    var nest: Nest = try .startAs(.orphan, .contain);
+    defer nest.deinit();
+    const child = &nest.child;
+    // Darwin's tracker has to have seen the descendant while its parent ran:
+    // one it never saw is not in the sum, as `treeMemory` says.
+    if (comptime builtin.target.os.tag.isDarwin()) try expectTracked(child, nest.holder);
+    var between = try daemon.Process.capture(nest.between.?);
+    between.end();
+    const whole = try nest.look();
+    const own = try child.memory();
+    try testing.expect(own.current < kept);
+    // Nothing else below the child holds so much.
+    try testing.expect(whole.current >= kept);
+
+    child.closeStdin(io);
+    try testing.expect(Child.succeeded(try child.wait(io)));
+}
+
+/// Fails unless `child`'s tracker comes to know the process that is `id` now.
+fn expectTracked(child: *const Child, id: Child.Id) !void {
+    const process = tree.DarwinProcess.capture(door.of(io).?, id) orelse return error.TestDescendantNotFound;
+    const deadline: Deadline = .in(io, .fromSeconds(5));
+    while (true) {
+        var known: std.ArrayList(tree.Process) = .empty;
+        defer known.deinit(testing.allocator);
+        try child.state.lineage.?.copyKnown(testing.allocator, &known);
+        for (known.items) |held| if (held.unique_id == process.unique_id) return;
+        if (deadline.remainingMs(io) == 0) return error.TestDescendantNotTracked;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
 }
 
 test "a process that this one may not ask about fails the sum, rather than be left out of it" {

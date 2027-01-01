@@ -2,12 +2,13 @@
 //! that says its number into each descriptor it was given above the
 //! standard three, one that answers over the channel its parent named, one
 //! that held some memory and stays until its input ends, one that holds some
-//! until then, one that starts such a one below it, one that says its input
-//! on its standard error once the input has ended, one that never stops
-//! writing, one that writes its number to a file and stays, with another
-//! below it that does the same, one that says whether its console has a
-//! window, one that says the name it was started by, one that keeps a
-//! processor busy for a while, or one that says its priority.
+//! until then, one that starts such a one below it, one that starts it below
+//! another that can be ended, one that says its input on its standard error
+//! once the input has ended, one that never stops writing, one that writes
+//! its number to a file and stays, with another below it that does the same,
+//! one that says whether its console has a window, one that says the name it
+//! was started by, one that keeps a processor busy for a while, or one that
+//! says its priority.
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = std.os.windows;
@@ -25,6 +26,8 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "hold")) return hold(init.io, try std.fmt.parseInt(usize, args[2], 10));
     if (std.mem.eql(u8, args[1], "keep")) return keep(init.io, try std.fmt.parseInt(usize, args[2], 10));
     if (std.mem.eql(u8, args[1], "nest")) return nest(init.io, args);
+    if (std.mem.eql(u8, args[1], "orphan")) return orphan(init.io, args);
+    if (std.mem.eql(u8, args[1], "between")) return between(init.io, args);
     if (std.mem.eql(u8, args[1], "said")) return said(init.io);
     if (std.mem.eql(u8, args[1], "flood")) return flood(init.io);
     if (std.mem.eql(u8, args[1], "stay")) return stay(init, args);
@@ -167,11 +170,15 @@ fn keep(io: std.Io, mib: usize) !void {
     var random: std.Random.DefaultPrng = .init(0);
     random.random().bytes(block);
     std.mem.doNotOptimizeAway(block.ptr);
+    try sayId(io);
+    try untilInputEnds(io);
+    std.mem.doNotOptimizeAway(block.ptr);
+}
+
+fn sayId(io: std.Io) !void {
     const id = if (builtin.target.os.tag == .windows) windows.GetCurrentProcessId() else std.c.getpid();
     var line: [32]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&line, "{d}\n", .{id}));
-    try untilInputEnds(io);
-    std.mem.doNotOptimizeAway(block.ptr);
 }
 
 /// Starts one of itself that keeps the MiB its second argument says and
@@ -182,6 +189,23 @@ fn nest(io: std.Io, args: []const [:0]const u8) !void {
     try untilInputEnds(io);
     below.stdin.?.close(io);
     below.stdin = null;
+    _ = try below.wait(io);
+}
+
+/// Starts a `between`, and stays until its own input ends, though the
+/// `between` be ended first. All three read the one input, so its end ends
+/// each that is left.
+fn orphan(io: std.Io, args: []const [:0]const u8) !void {
+    var below = try std.process.spawn(io, .{ .argv = &.{ args[0], "between", args[2] } });
+    _ = try below.wait(io);
+    try untilInputEnds(io);
+}
+
+/// Says its process id, and then starts one that keeps the MiB its second
+/// argument says and speaks on the same output.
+fn between(io: std.Io, args: []const [:0]const u8) !void {
+    try sayId(io);
+    var below = try std.process.spawn(io, .{ .argv = &.{ args[0], "keep", args[2] } });
     _ = try below.wait(io);
 }
 
