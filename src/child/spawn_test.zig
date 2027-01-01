@@ -723,7 +723,7 @@ test "end_tree: what a child leaves in its group ends with it, before the child 
     var child = try Child.spawn(gpa, io, .{
         .argv = &.{
             "/bin/sh", "-c",
-            "sleep 100 & a=$!; (trap '' TERM; sleep 100) & b=$!; " ++
+            "sleep 100 & a=$!; (trap '' TERM; exec sleep 100) & b=$!; " ++
                 "printf 'pid %d.\\n' \"$a\"; printf 'pid %d.\\n' \"$b\"; read x; exit 3",
         },
         .stdio = .{ .pipes = .{ .stderr = false } },
@@ -791,7 +791,11 @@ test "end_tree: a child that ended before its Reaper started still takes what it
     var sink: Sink = .{};
     defer sink.deinit();
     try sink.start(child.stdoutFile().?);
-    const left = try readPid(&sink);
+    const left = readPid(&sink) catch |err| {
+        // `reap` signals no group of a child that has ended, as this one may have.
+        _ = c.kill(-child.state.pgid.?, .KILL);
+        return err;
+    };
     defer _ = c.kill(left, .KILL);
 
     var deadline: Deadline = .in(io, budget);
