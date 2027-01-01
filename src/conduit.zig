@@ -63,6 +63,7 @@
 //! same call means less on Windows than on POSIX, and both say exactly how
 //! much less.
 
+const std = @import("std");
 const builtin = @import("builtin");
 const tty = @import("conduit.tty");
 const environ_impl = @import("environ.zig");
@@ -303,3 +304,21 @@ pub const captureStarted = tree.captureStarted;
 pub const CaptureError = tree.CaptureError;
 /// What `CapturedPid.signalGroupSince` can meet, the same on every system.
 pub const SignalGroupError = tree.SignalGroupError;
+
+/// What glint replaces in a program that imports conduit: std's ways to start
+/// and await a child, by `Child` and `run`.
+pub const lint_rules = .{
+    .version = 2,
+    .rules = .{
+        .{ .id = .CD001, .name = "std's child process", .kind = .ban, .reads = .replaces, .default = true, .purpose = "std's child is waited for without a deadline and signalled alone: conduit's Child is waited for up to a time and ended with what it started, and its run bounds the time and the output" },
+    },
+    .replaces = .{
+        .{ .rule = .CD001, .decl = std.process.spawn, .with = Child.spawn, .why = "a child of std's is waited for without a deadline, and a signal to end it reaches it alone: Child.spawn starts one that is waited for up to a time, and whose end takes what it started along where the system can name it" },
+        .{ .rule = .CD001, .decl = std.process.run, .with = run, .why = "std's run holds output without a limit unless given one, and reads on while anything the program started holds a stream: run has a limit by default and stops reading soon after the program has ended" },
+        .{ .rule = .CD001, .decl = std.process.Child, .with = Child, .why = "std's Child has no wait with a timeout, and on POSIX its kill sends SIGTERM and waits for as long as the child ignores it: Child.waitTimeout has a deadline, and Child.killWait forces the end once its grace has passed" },
+    },
+};
+
+test "lint_rules names declarations that are there" {
+    _ = lint_rules;
+}

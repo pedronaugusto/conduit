@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `lint_rules`: in a program that imports conduit, glint's rule CD001 names each use of `std.process.spawn`, `std.process.run` and `std.process.Child`, and conduit's answer to it: `Child.spawn`, `run` and `Child`.
+
 ## [0.14.1] - 2026-12-31
 
 ### Changed

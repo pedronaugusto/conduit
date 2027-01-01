@@ -19,6 +19,7 @@ const restore = conduit.restore;
 const winSize = conduit.winSize;
 const isTty = conduit.isTty;
 test {
+    _ = conduit;
     _ = @import("child.zig");
     _ = @import("handles.zig");
     _ = @import("pty.zig");
