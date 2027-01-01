@@ -193,6 +193,50 @@ fn signalDescendantsGuarded(sys: door.System, root: posix.pid_t, guard: ?*const 
     return reached;
 }
 
+/// What holding a whole tree can meet.
+pub const TreeError = error{
+    /// The processes could not all be held, for want of memory or descriptors.
+    OutOfMemory,
+    /// The system would not say what runs below one of them.
+    Unexpected,
+};
+
+/// Adds to `into` every running descendant of `root` that is not in it, each
+/// held by its identity and proved to be below `root` as for a signal. None
+/// where `root` has ended. What was added is the caller's to `deinit`, after an
+/// error too. Unlike a signal's walk, one that could not read a part of the
+/// tree is an error: the caller is to say something of all of it.
+///
+/// By number, so only while holding an unreaped child, as `signalDescendants`.
+pub fn holdDescendants(sys: door.System, gpa: std.mem.Allocator, root: posix.pid_t, into: *std.ArrayList(Process)) TreeError!void {
+    var anchor = (try holdProcess(sys, root)) orelse return;
+    defer anchor.deinit();
+    if (builtin.is_test and testing_hook.walk.load(.monotonic) == .full) return error.OutOfMemory;
+    var found: std.ArrayList(Process) = .empty;
+    defer {
+        for (found.items) |*process| process.deinit();
+        found.deinit(gpa);
+    }
+    var unread = false;
+    try collect(sys, gpa, root, .{ .held = into.items, .unread = &unread }, &found);
+    if (unread) return error.Unexpected;
+    while (found.pop()) |candidate| {
+        var process = candidate;
+        const proven = provenBelow(sys, gpa, &anchor, &process) catch |err| {
+            process.deinit();
+            return err;
+        };
+        if (!proven) {
+            process.deinit();
+            continue;
+        }
+        into.append(gpa, process) catch |err| {
+            process.deinit();
+            return err;
+        };
+    }
+}
+
 /// Wait for a held process to end without reaping it. Linux waits on the held
 /// pidfd; Darwin has reactor watch `NOTE_EXIT` while the unique process id
 /// still matches. Where no watch can be had it is looked at between 1–4 ms
@@ -295,6 +339,13 @@ const Except = struct {
     group: ?posix.pid_t = null,
     /// Those held already.
     held: []const Process = &.{},
+    /// Set where a part of the process table could not be read, so that the
+    /// walk may have missed some. Null for a walk that reaches whom it can.
+    unread: ?*bool = null,
+
+    fn missed(except: Except) void {
+        if (except.unread) |unread| unread.* = true;
+    }
 };
 
 /// Fills `into` with the descendants of `root` but those of `except`, each
@@ -340,7 +391,7 @@ fn collectFreeBsd(
     freebsd.list(sys, std.heap.page_allocator, gpa, null, &table) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // A table that cannot be read reaches nothing past the group.
-        error.Unexpected => return,
+        error.Unexpected => return except.missed(),
     };
     var parents: std.ArrayList(posix.pid_t) = .empty;
     defer parents.deinit(gpa);
@@ -367,11 +418,12 @@ fn collectLinux(
     except: Except,
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
-    var table = (try ProcTable.open(sys)) orelse return;
+    var table = (try ProcTable.open(sys)) orelse return except.missed();
     defer table.close();
     var below: std.ArrayList(TableRecord) = .empty;
     defer below.deinit(gpa);
     try treeFromTable(ProcTable, gpa, &table, root, &below);
+    if (table.cut) except.missed();
     for (below.items) |record| {
         if (except.group) |pgid| if (record.pgrp == pgid) continue;
         if (holds(except.held, record.pid)) continue;
@@ -398,6 +450,8 @@ const ProcTable = struct {
     dir: c.fd_t,
     entries: [4096]u8 align(@alignOf(std.os.linux.dirent64)) = undefined,
     names: Dirents = .{ .bytes = &.{} },
+    /// Whether a pass ended before the directory did.
+    cut: bool = false,
 
     fn open(sys: door.System) std.mem.Allocator.Error!?ProcTable {
         const dir = sys.callVariadic(c.open, .{ "/proc", std.c.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true } });
@@ -427,7 +481,11 @@ const ProcTable = struct {
                 return .{ .pid = pid, .ppid = relation.ppid, .pgrp = relation.pgrp };
             }
             const rc = sys.call(std.os.linux.getdents64, .{ table.dir, &table.entries, table.entries.len });
-            if (door.linuxErrno(rc) != .SUCCESS or rc == 0) return null;
+            if (door.linuxErrno(rc) != .SUCCESS) {
+                table.cut = true;
+                return null;
+            }
+            if (rc == 0) return null;
             table.names = .{ .bytes = table.entries[0..rc] };
         }
     }
@@ -1225,7 +1283,10 @@ fn captureChildren(
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
     const first = descendants.items.len;
-    try childrenOf(sys, gpa, parent, descendants);
+    childrenOf(sys, gpa, parent, descendants) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SystemResources => return except.missed(),
+    };
     for (descendants.items[first..]) |pid| {
         // The group signal is already a stable address for this process. Only
         // an escapee needs a separate identity retained for the later signal.
@@ -1255,7 +1316,8 @@ fn startToSignal(sys: door.System, pid: posix.pid_t) SignalGroupError!?u64 {
     };
 }
 
-const Process = switch (builtin.target.os.tag) {
+/// A process held by a stable identity: `CapturedPid`'s, for a walk.
+pub const Process = switch (builtin.target.os.tag) {
     .linux => LinuxProcess,
     .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => DarwinProcess,
     .freebsd => if (freebsd.supported) FreeBsdProcess else NoProcess,
@@ -1687,10 +1749,11 @@ const NoProcess = struct {
 
 const proc_pid_unique_info = 17;
 
-/// The immediate children of `pid`.
-fn childrenOf(sys: door.System, gpa: std.mem.Allocator, pid: posix.pid_t, into: *std.ArrayList(posix.pid_t)) std.mem.Allocator.Error!void {
+/// The immediate children of `pid`. `error.SystemResources` where they could
+/// not be read.
+fn childrenOf(sys: door.System, gpa: std.mem.Allocator, pid: posix.pid_t, into: *std.ArrayList(posix.pid_t)) error{ OutOfMemory, SystemResources }!void {
     return switch (builtin.target.os.tag) {
-        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => childrenOfDarwin(sys, gpa, pid, into),
+        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => observedChildrenOfDarwin(sys, gpa, pid, into),
         // No cheap way to ask, so the process group is the whole of the reach.
         else => childrenOfNobody(sys, gpa, pid, into),
     };
@@ -1711,13 +1774,6 @@ fn childrenOfNobody(
 //======================================================================
 // Darwin.
 //======================================================================
-
-fn childrenOfDarwin(sys: door.System, gpa: std.mem.Allocator, pid: posix.pid_t, into: *std.ArrayList(posix.pid_t)) std.mem.Allocator.Error!void {
-    observedChildrenOfDarwin(sys, gpa, pid, into) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.SystemResources => return,
-    };
-}
 
 /// An observer must distinguish an unreadable list from an empty one.
 pub fn observedChildrenOfDarwin(
@@ -2260,7 +2316,6 @@ pub const test_access = if (builtin.is_test) struct {
     pub const proc_pid_unique_info = fixture_proc_pid_unique_info;
     pub const childrenOf = fixtureChildrenOf;
     pub const childrenOfNobody = fixtureChildrenOfNobody;
-    pub const childrenOfDarwin = fixtureChildrenOfDarwin;
     pub const DarwinForks = FixtureDarwinForks;
     pub const NoForks = FixtureNoForks;
     pub const membersLinux = fixtureMembersLinux;
@@ -2301,7 +2356,6 @@ const FixtureNoProcess = NoProcess;
 const fixture_proc_pid_unique_info = proc_pid_unique_info;
 const fixtureChildrenOf = childrenOf;
 const fixtureChildrenOfNobody = childrenOfNobody;
-const fixtureChildrenOfDarwin = childrenOfDarwin;
 const FixtureDarwinForks = DarwinForks;
 const FixtureNoForks = NoForks;
 const fixtureMembersLinux = membersLinux;

@@ -17,6 +17,7 @@ const c = std.c;
 const posix = std.posix;
 const tree = @import("tree.zig");
 const reactor = @import("reactor");
+const spin = @import("spin.zig");
 const Deadline = @import("deadline.zig").Deadline;
 
 /// The tracker's own allocator, not the spawn's: its task allocates while the
@@ -59,6 +60,7 @@ const NoTracker = struct {
     pub fn failedTracking(_: *const NoTracker) bool {
         return false;
     }
+    pub fn copyKnown(_: *NoTracker, _: std.mem.Allocator, _: *std.ArrayList(tree.Process)) std.mem.Allocator.Error!void {}
     pub fn destroy(tracker: *NoTracker, _: std.Io) void {
         tracker.* = undefined;
     }
@@ -71,7 +73,11 @@ const Darwin = struct {
     /// Signaled once `ending` is set, for the task that waits on the queue.
     end: reactor.Wake,
     task: std.Io.Future(void) = undefined,
+    /// The task's own. It alone adds and removes, with `listing` held, and
+    /// reads without.
     known: std.ArrayList(Known) = .empty,
+    /// Held while `known` is added to, taken from or copied.
+    listing: spin.Lock = .{},
     ending: aegis.Atomic(Ending) = .init(.running),
     done: aegis.Atomic(Watching) = .init(.watching),
     /// Signaled once `done` is set, for a reap that waits on it.
@@ -141,6 +147,15 @@ const Darwin = struct {
         return tracker.failed.load(.acquire) == .failed;
     }
 
+    /// Adds to `into` the root and every descendant known now, one whose exit
+    /// has not been noted yet among them.
+    pub fn copyKnown(tracker: *Darwin, into_gpa: std.mem.Allocator, into: *std.ArrayList(tree.Process)) std.mem.Allocator.Error!void {
+        tracker.listing.lock();
+        defer tracker.listing.unlock();
+        try into.ensureUnusedCapacity(into_gpa, tracker.known.items.len);
+        for (tracker.known.items) |*held| into.appendAssumeCapacity(held.process);
+    }
+
     fn discover(tracker: *Darwin, parent: tree.DarwinProcess) error{ OutOfMemory, SystemResources }!void {
         if (builtin.is_test) {
             if (testing_hook.enumeration.load(.acquire) == .fail) return error.SystemResources;
@@ -163,11 +178,19 @@ const Darwin = struct {
                 break;
             };
             if (found) continue;
-            try tracker.known.ensureUnusedCapacity(gpa, 1);
+            {
+                tracker.listing.lock();
+                defer tracker.listing.unlock();
+                try tracker.known.ensureUnusedCapacity(gpa, 1);
+            }
             // If registration loses to exit, still expand its current children.
             // No delay between discovering an edge and watching the next fork.
             const watching = tracker.watch(child);
-            tracker.known.appendAssumeCapacity(.{ .process = child, .watched = watching });
+            {
+                tracker.listing.lock();
+                defer tracker.listing.unlock();
+                tracker.known.appendAssumeCapacity(.{ .process = child, .watched = watching });
+            }
             // Its brothers are still looked for, so that ending finds them.
             if (!watching and child.runs()) missed = true;
             if (builtin.is_test and watching) _ = tracker.observed.fetchAddWrapping(.fromRaw(1), .release);
@@ -243,6 +266,8 @@ const Darwin = struct {
                     if (event.fflags & c.NOTE.EXIT != 0 and parent.unique_id != tracker.known.items[0].process.unique_id) {
                         for (tracker.known.items, 0..) |held, index| {
                             if (held.process.unique_id == parent.unique_id) {
+                                tracker.listing.lock();
+                                defer tracker.listing.unlock();
                                 _ = tracker.known.orderedRemove(index);
                                 break;
                             }
