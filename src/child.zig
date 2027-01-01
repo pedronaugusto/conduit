@@ -514,7 +514,10 @@ pub const Child = struct {
     ///
     /// A process that this one may not ask about, as one of another user's on
     /// macOS, is `Unexpected`: the sum without it would be too small and not
-    /// say so. A simulated child is `Unsupported`, and so are the other BSDs.
+    /// say so. Linux has one case that cannot be told apart: where `/proc` is
+    /// mounted with `hidepid`, another user's process looks like one that has
+    /// ended, and the sum is without it. A simulated child is `Unsupported`,
+    /// and so are the other BSDs.
     pub fn treeMemory(child: *const Child) TreeMemoryError!TreeMemory {
         const state = child.state;
         if (state.simulated != null) return error.Unsupported;

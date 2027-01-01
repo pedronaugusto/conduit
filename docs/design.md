@@ -193,7 +193,9 @@ matters. `TreeMemory.current_by` and `TreeMemory.peak_by` say which it was. A
 sum is read by process id, so each process is held by its identity (a pidfd, a
 unique id, a start time) or, in a cgroup, has to be listed again after the
 reading, and a figure read from a stranger that was given the number is
-dropped.
+dropped. A process that may not be asked about fails the whole answer, but for
+one of another user's under a `/proc` mounted with `hidepid`: it cannot be told
+from one that has ended, and the sum is without it.
 
 **On Linux, orphans can be made this process's own, beneath the cgroup and
 the walk.** A process whose parent ends goes to `init`, or to the nearest
