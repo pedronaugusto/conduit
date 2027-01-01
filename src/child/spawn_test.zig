@@ -3839,6 +3839,89 @@ test "what a detached child wrote to its terminal is read though it was exiting 
     }
 }
 
+/// A shell that leads its own terminal, writes a word there and runs on.
+fn speaksUnread(pty: *Pty) !Child {
+    var child = try Child.spawn(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf unread; while :; do sleep 1; done" },
+        .stdio = .{ .pty = pty },
+        .detach = true,
+        .descendants = .contain,
+    });
+    errdefer child.deinit(io);
+    try testing.expect(unreadWithin(pty, budget_ms));
+    return child;
+}
+
+/// Whether the master has something to read before `ms` have passed.
+fn unreadWithin(pty: *const Pty, ms: i32) bool {
+    var fds = [_]posix.pollfd{.{ .fd = pty.readHandle().?, .events = posix.POLL.IN, .revents = 0 }};
+    return (posix.poll(&fds, ms) catch 0) == 1 and fds[0].revents & posix.POLL.IN != 0;
+}
+
+test "a contained child is finished and deinitialized though nobody reads its terminal" {
+    if (is_windows) return error.SkipZigTest;
+
+    for ([_]bool{ true, false }) |finishes| {
+        var pty = try Pty.open(gpa, io, .{ .rows = 24, .cols = 80 });
+        defer pty.close(io);
+        var child = try speaksUnread(&pty);
+        var watchdog: Watchdog = .init(@src(), budget_ms);
+        try watchdog.start(io);
+        defer watchdog.deinit(io);
+        defer child.deinit(io);
+        if (finishes) {
+            try child.finish(io);
+            try testing.expect(child.state.term != null);
+        }
+    }
+}
+
+test "killWait leaves unread output to its reader, however late that comes" {
+    const terminals = @import("terminal.zig");
+    if (comptime !terminals.holds_exit) return error.SkipZigTest;
+
+    var pty = try Pty.open(gpa, io, .{ .rows = 24, .cols = 80 });
+    defer pty.close(io);
+    var child = try speaksUnread(&pty);
+    defer child.deinit(io);
+
+    const Ending = struct {
+        fn run(ch: *Child, ended: *std.atomic.Value(bool)) Child.KillWaitError!Child.Term {
+            defer ended.store(true, .release);
+            return ch.killWait(io, .zero);
+        }
+    };
+    var ended: std.atomic.Value(bool) = .init(false);
+    var ending = try io.concurrent(Ending.run, .{ &child, &ended });
+    defer if (ending.cancel(io)) |_| {} else |err| log.debug("the end was not awaited: {t}", .{err});
+    try std.Io.sleep(io, .fromMilliseconds(1000), .awake);
+    try testing.expect(!ended.load(.acquire));
+
+    var sink: Sink = .{};
+    defer sink.deinit();
+    try sink.start(pty.readFile());
+    try sink.expect("unread");
+    try testing.expect(!conduit.succeeded(try ending.await(io)));
+}
+
+test "only the terminal of the child that is ended loses its unread output" {
+    const terminals = @import("terminal.zig");
+    if (comptime !terminals.holds_exit) return error.SkipZigTest;
+
+    var pty = try Pty.open(gpa, io, .{ .rows = 24, .cols = 80 });
+    defer pty.close(io);
+    var child = try speaksUnread(&pty);
+    defer child.deinit(io);
+    const terminal = &child.state.terminal.?;
+    const sys = child.state.sys.?;
+    const leader = child.state.spawned.pid();
+
+    terminal.discardUnread(sys, leader + 1);
+    try testing.expect(unreadWithin(&pty, 0));
+    terminal.discardUnread(sys, leader);
+    try testing.expect(!unreadWithin(&pty, 0));
+}
+
 test "a terminal whose output nobody read closes whole, and waits for no reader" {
     if (is_windows) return error.SkipZigTest;
 

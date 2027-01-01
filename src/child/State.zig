@@ -19,6 +19,7 @@ const Supervisor = @import("../supervisor.zig").Supervisor;
 pub const supervised = @import("../supervisor.zig").supported;
 const Tracker = @import("../lineage.zig").Tracker;
 const Usage = @import("usage.zig").Usage;
+const terminals = @import("terminal.zig");
 const ProcessGroupId = Child.ProcessGroupId;
 const Term = Child.Term;
 
@@ -29,6 +30,8 @@ stderr: ?OwnedFile = null,
 /// The streams whose end here takes synchronous reads, as spawned.
 synchronous_reads: Child.SynchronousReads = .{},
 pty: ?Pty.Master = null,
+/// Darwin: the terminal the child leads, for an end that nobody reads it to.
+terminal: if (terminals.holds_exit) ?terminals.Terminal else void = if (terminals.holds_exit) null else {},
 gpa: std.mem.Allocator,
 /// The leave the child was spawned under, for every call made on it; null
 /// for a simulation's child, which the route answers for.

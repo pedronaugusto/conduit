@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- On macOS, `Child.finish` and `Child.deinit` end a contained child whose terminal holds output that nobody reads: the output is thrown away 0.6 s after the kill.
 - On macOS, a cancel that arrives while a contained spawn fails is kept: the spawn returns its own error, and the task's next call that can be canceled returns `error.Canceled`.
 
 ## [0.16.0] - 2027-01-01

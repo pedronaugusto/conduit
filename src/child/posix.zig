@@ -27,6 +27,7 @@ const Orphans = @import("../orphans.zig").Orphans;
 const supervisor = @import("../supervisor.zig");
 const lineage = @import("../lineage.zig");
 const signals = @import("signals.zig");
+const terminals = @import("terminal.zig");
 const spin = @import("../spin.zig");
 const aegis = @import("aegis");
 
@@ -600,6 +601,9 @@ fn started(
             .pty => |pty| pty.master(),
             else => null,
         },
+    };
+    if (comptime terminals.holds_exit) if (takesTerminal(options)) {
+        state.terminal = .of(sys, options.stdio.pty.readHandle().?);
     };
     return state;
 }

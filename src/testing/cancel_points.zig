@@ -55,6 +55,18 @@ pub fn everyPoint(round: Round, others: Others) !void {
     }
 }
 
+/// Runs `round` once, which has to meet no point and to end with `expected`.
+pub fn noPoint(round: Round, expected: anyerror) !void {
+    switch (try cancelAt(round, .{ .target = 0, .moment = .during, .others = .run })) {
+        .not_reached => |result| try testing.expectError(expected, result),
+        .kept => return error.TestPointMet,
+        .lost => |call| {
+            std.debug.print("the round has a point, {t}\n", .{call});
+            return error.TestPointMet;
+        },
+    }
+}
+
 /// The calls a cancel can land in: those that return `error.Canceled`, and
 /// `await`, which hands the cancel on to the task it waits for.
 const points = blk: {
@@ -66,7 +78,12 @@ const points = blk: {
     break :blk calls;
 };
 
-const Outcome = union(enum) { not_reached, kept, lost: IoCall };
+const Outcome = union(enum) {
+    /// The round ended before the point, with this.
+    not_reached: anyerror!void,
+    kept,
+    lost: IoCall,
+};
 
 const Plan = struct { target: usize, moment: Moment, others: Others };
 
@@ -131,7 +148,7 @@ fn whole(run: *Run, round: Round, io: Io, gpa: std.mem.Allocator) Outcome {
     const result = round(io, gpa);
     const met = run.met orelse {
         run.reached.set(base);
-        return .not_reached;
+        return .{ .not_reached = result };
     };
     if (result) |_| {} else |err| if (err == error.Canceled) return .kept;
     return if (comes(.fromSeconds(2))) .kept else .{ .lost = met };

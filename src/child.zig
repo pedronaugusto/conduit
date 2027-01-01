@@ -68,6 +68,7 @@ const completion = @import("child/windows/completion.zig");
 const contract = @import("child/contract.zig");
 const child_output = @import("child/output.zig");
 const child_posix = @import("child/posix.zig");
+const terminals = @import("child/terminal.zig");
 const child_windows = @import("child/windows.zig");
 const child_simulated = @import("child/simulated.zig");
 const seam = @import("seam");
@@ -380,12 +381,15 @@ pub const Child = struct {
     /// reporting what its cleanup met. The Child stays valid either way, and
     /// `deinit` is still owed: a failure keeps the Child and its scope whole,
     /// so the call can be made again. A survival-policy child, or a scope
-    /// already confirmed, has nothing to finish. Join every task borrowing
-    /// this Child before finishing it.
+    /// already confirmed, has nothing to finish. Output on the child's
+    /// terminal that nobody reads does not hold this up: on Darwin, where it
+    /// would, what is unread 0.6 s after the kill is lost. Read on before
+    /// this call if the output is wanted. Join every task
+    /// borrowing this Child before finishing it.
     pub fn finish(child: *Child, io: std.Io) FinishError!void {
         const state = child.state;
         if (state.descendants == .contain and !state.scope_complete) {
-            _ = try child.killWait(io, .zero);
+            _ = try child.endWithin(io, .zero, .discarded);
         }
     }
 
@@ -395,6 +399,9 @@ pub const Child = struct {
     /// will finish is: `.kill` and the reap, with cancelation held off, and
     /// with nothing returned: a failure goes to the program's log (`std.log`,
     /// scope `conduit`, at warn). Call `finish` first to hear what that met.
+    /// Output on the child's terminal that nobody reads does not hold this up:
+    /// on Darwin, where it would, what is unread 0.6 s after the kill is lost.
+    /// Read on before this call if the output is wanted.
     /// Join every task borrowing this Child first. A reaped survival-policy
     /// child leaves descendants alone. Linux cgroups with surviving members
     /// remain until empty and a later cleanup removes them.
@@ -1421,7 +1428,18 @@ pub const Child = struct {
     ///
     /// `error.OutOfMemory` is `kill`'s: the walk could not hold the child's
     /// tree. The child itself was killed and has been reaped when it returns.
+    ///
+    /// The last wait is `wait`'s, which output nobody reads can hold up on
+    /// Darwin: read on, or close the pair first. `finish` and `deinit` need neither.
     pub fn killWait(child: *Child, io: std.Io, grace: std.Io.Duration) KillWaitError!Term {
+        return child.endWithin(io, grace, .kept);
+    }
+
+    /// What becomes of the output on the child's terminal that nobody reads
+    /// while it ends, where that holds it up (`terminal.zig`).
+    const Unread = enum { kept, discarded };
+
+    fn endWithin(child: *Child, io: std.Io, grace: std.Io.Duration, unread: Unread) KillWaitError!Term {
         // A child that has already ended is reaped rather than signalled.
         if (try child.tryWait(io)) |term| return term;
 
@@ -1434,10 +1452,20 @@ pub const Child = struct {
         // reaped before the incomplete walk is reported.
         child.kill(io, .kill) catch |err| switch (err) {
             error.OutOfMemory => {
-                _ = try child.wait(io);
+                _ = try child.waitKilled(io, unread);
                 return err;
             },
             else => return err,
+        };
+        return child.waitKilled(io, unread);
+    }
+
+    fn waitKilled(child: *Child, io: std.Io, unread: Unread) KillWaitError!Term {
+        if (comptime terminals.holds_exit) if (unread == .discarded) if (child.state.terminal) |*terminal| {
+            while (true) {
+                if (try child.waitWithin(io, .after(io, terminals.left_for))) |term| return term;
+                terminal.discardUnread(child.state.sys.?, child.state.spawned.pid());
+            }
         };
         return child.wait(io);
     }
@@ -2006,7 +2034,7 @@ pub const Child = struct {
         } else if (state.cgroup.active()) _ = state.cgroup.kill();
         // The run's own error is the one returned, and `deinit` returns none:
         // a child that cannot be killed or reaped here goes to the program's log.
-        _ = child.killWait(io, .zero) catch |err|
+        _ = child.endWithin(io, .zero, .discarded) catch |err|
             log.warn("an abandoned run's child could not be ended and reaped ({t}): it may still run", .{err});
     }
 

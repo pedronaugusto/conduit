@@ -5,7 +5,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const conduit = @import("conduit.zig");
-const everyPoint = @import("testing/cancel_points.zig").everyPoint;
+const cancel_points = @import("testing/cancel_points.zig");
+const everyPoint = cancel_points.everyPoint;
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -84,6 +85,9 @@ fn missing(io: Io, gpa: Allocator) !void {
 }
 
 test "a cancel is kept at every point of a contained spawn that fails" {
+    // Where a supervisor holds the child, its word that the program is not
+    // there is read and its end waited for in no call a cancel can land in.
+    if (@import("supervisor.zig").supported) return cancel_points.noPoint(missing, error.FileNotFound);
     try everyPoint(missing, .run);
     try everyPoint(missing, .wait);
 }

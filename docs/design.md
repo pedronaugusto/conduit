@@ -50,6 +50,8 @@ output blocks *inside exit* until the master is read — so a parent that waits
 first and reads afterwards waits forever. It is any unread byte that does it,
 not a full buffer. `child.output` reads and waits at once, through the grace
 of a child whose time is up as well, `Proxy` keeps reading, and `Expect` reads on a task from `start`.
+`Child.finish` and `deinit` need no reader: they end a contained child themselves, and throw away what the terminal still
+holds 0.6 s after the kill, as Darwin does at a terminal's last close.
 
 **A program says when no further child goes on a pair.** While this process holds
 the terminal, a read of the master blocks instead of reporting the end when the
