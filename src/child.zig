@@ -9,7 +9,8 @@
 //! One task at a time may call the methods of a given `Child`, with one
 //! exception that is the whole point of `Reaper`: a wait may be in flight on
 //! another task while the owner calls `kill`, `killWait`, `wait`,
-//! `waitTimeout`, `tryWait`, `result` or `processId`, or collects the output.
+//! `waitTimeout`, `tryWait`, `result`, `processId`, `memory` or `treeMemory`,
+//! or collects the output.
 //! Exactly one of them is inside the operating system's wait at a time and it
 //! publishes the term to the others, so the child is reaped once however many
 //! ask. `output` is the supported way to read two streams at once.
@@ -480,6 +481,63 @@ pub const Child = struct {
         defer state.identity.unlock();
         if (state.reaped.load(.acquire) == .reaped or state.identity_retired) return error.ProcessEnded;
         return memory_impl.of(state.sys.?, if (is_windows) state.spawned else state.process_id);
+    }
+
+    /// What a child and everything running below it hold in memory now and
+    /// have held at most: each system's own measure, and who counted it, said
+    /// on `TreeMemory`.
+    pub const TreeMemory = memory_impl.TreeMemory;
+
+    pub const TreeMemoryError = memory_impl.TreeError;
+
+    /// The memory of the child and everything it started, directly or through
+    /// others: what a supervisor needs to decide which job to start or end.
+    ///
+    /// **Linux**: everything born in the child's cgroup, where it was given
+    /// one. The kernel's own count, now and at its peak, is to be had only
+    /// where the cgroup this process runs in gives those below it the memory
+    /// controller; conduit enables none. Without it the answer is the sum over
+    /// the cgroup's processes. **Windows**: the processes in the child's job.
+    /// **Otherwise**: the sum over the child and the descendants that `kill`
+    /// would find.
+    ///
+    /// Where the peak is kept by looking (`TreeMemory.KeptBy.looks`) only
+    /// these calls are looks: no task and no timer looks in between.
+    ///
+    /// Processes that end while they are read count nothing. The child may be
+    /// one of them: what it left running is still answered for while it can be
+    /// found, by the cgroup or the job, and of a contained child until it is
+    /// reaped. Once the whole tree has ended the cgroup with the controller
+    /// and the job go on answering until `deinit`, with the peak and what is
+    /// still counted: no memory, or a cgroup's page cache. Everywhere else
+    /// that is `ProcessEnded`.
+    ///
+    /// A process that this one may not ask about, as one of another user's on
+    /// macOS, is `Unexpected`: the sum without it would be too small and not
+    /// say so. A simulated child is `Unsupported`, and so are the other BSDs.
+    pub fn treeMemory(child: *const Child) TreeMemoryError!TreeMemory {
+        const state = child.state;
+        if (state.simulated != null) return error.Unsupported;
+        const sys = state.sys.?;
+        state.identity.lock();
+        defer state.identity.unlock();
+        const looks = &state.memory_looks;
+        if (is_windows) return memory_impl.ofJob(sys, state.job orelse return error.ProcessEnded, looks);
+        if (try memory_impl.ofCgroup(sys, &state.cgroup, looks)) |held| return held;
+        if (state.reaped.load(.acquire) == .reaped or state.identity_retired) return error.ProcessEnded;
+
+        const gpa = std.heap.page_allocator;
+        var below: std.ArrayList(tree.Process) = .empty;
+        defer {
+            for (below.items) |*process| process.deinit();
+            below.deinit(gpa);
+        }
+        // Those whose parent has ended are below the child no more: the
+        // tracker still knows them, and a supervisor has adopted them.
+        if (state.lineage) |tracker| try tracker.copyKnown(gpa, &below);
+        const supervised = if (comptime State.supervised) state.supervisor != null else false;
+        if (supervised or child.mayHaveDescendants()) try tree.holdDescendants(sys, gpa, state.spawned.pid(), &below);
+        return memory_impl.sumOf(sys, if (supervised) null else state.process_id, below.items, looks);
     }
 
     pub const RecordError = contract.RecordError;
@@ -1177,7 +1235,7 @@ pub const Child = struct {
     /// after a `.kill` has been sent, as long as its parent has not yet gone.
     ///
     /// **Elsewhere** it cannot be said, and the answer is the walk.
-    fn mayHaveDescendants(child: *Child) bool {
+    fn mayHaveDescendants(child: *const Child) bool {
         const sys = child.state.sys;
         if (builtin.target.os.tag == .linux) return tree.hasChildren(sys.?, child.state.spawned.pid());
         return child.state.forks.any();
@@ -3273,7 +3331,7 @@ pub const Child = struct {
     }
 
     test "Child lifecycle cannot be read or rewritten through public fields" {
-        inline for (.{ "id", "spawned", "job", "job_events", "tree_ended", "pgid", "forks", "cgroup", "term", "reaped", "reaping", "identity", "identity_retired" }) |name| {
+        inline for (.{ "id", "spawned", "job", "job_events", "tree_ended", "pgid", "forks", "cgroup", "term", "reaped", "reaping", "identity", "identity_retired", "memory_looks" }) |name| {
             try std.testing.expect(!@hasField(Child, name));
         }
     }

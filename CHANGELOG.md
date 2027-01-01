@@ -16,6 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `lint_rules`: in a program that imports conduit, glint's rule CD001 names each use of `std.process.spawn`, `std.process.run` and `std.process.Child`, and conduit's answer to it: `Child.spawn`, `run` and `Child`.
+- `Child.treeMemory`, with `Child.TreeMemory` and `Child.TreeMemoryError`: the memory of a child and every process below it, now and at its peak. It is the cgroup's own count on Linux where the memory controller is there and the sum of the resident sets where it is not, the sum of the footprints on macOS, the commit charge of the job on Windows and the sum of the resident sets on FreeBSD; `current_by` and `peak_by` say whether the system counted or conduit did, and a peak that the system does not keep is the highest figure any call has seen.
 
 ### Changed
 

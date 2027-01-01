@@ -1,11 +1,12 @@
 //! A native input reader, a child that stays alive without reading, one
 //! that says its number into each descriptor it was given above the
 //! standard three, one that answers over the channel its parent named, one
-//! that held some memory and stays until its input ends, one that says its
-//! input on its standard error once the input has ended, one that never
-//! stops writing, one that writes its number to a file and stays, with
-//! another below it that does the same, one that says whether its console
-//! has a window, one that says the name it was started by, one that keeps a
+//! that held some memory and stays until its input ends, one that holds some
+//! until then, one that starts such a one below it, one that says its input
+//! on its standard error once the input has ended, one that never stops
+//! writing, one that writes its number to a file and stays, with another
+//! below it that does the same, one that says whether its console has a
+//! window, one that says the name it was started by, one that keeps a
 //! processor busy for a while, or one that says its priority.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -22,6 +23,8 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "channel")) return channel(init, args[2]);
     if (std.mem.eql(u8, args[1], "inherited")) return inherited(try std.fmt.parseInt(usize, args[2], 10));
     if (std.mem.eql(u8, args[1], "hold")) return hold(init.io, try std.fmt.parseInt(usize, args[2], 10));
+    if (std.mem.eql(u8, args[1], "keep")) return keep(init.io, try std.fmt.parseInt(usize, args[2], 10));
+    if (std.mem.eql(u8, args[1], "nest")) return nest(init.io, args);
     if (std.mem.eql(u8, args[1], "said")) return said(init.io);
     if (std.mem.eql(u8, args[1], "flood")) return flood(init.io);
     if (std.mem.eql(u8, args[1], "stay")) return stay(init, args);
@@ -144,11 +147,42 @@ fn hold(io: std.Io, mib: usize) !void {
     std.mem.doNotOptimizeAway(block.ptr);
     std.heap.page_allocator.free(block);
     try std.Io.File.stdout().writeStreamingAll(io, "held\n");
+    try untilInputEnds(io);
+}
+
+fn untilInputEnds(io: std.Io) !void {
     var buffer: [64]u8 = undefined;
     while (true) _ = std.Io.File.stdin().readStreaming(io, &.{&buffer}) catch |err| switch (err) {
         error.EndOfStream => return,
         else => return err,
     };
+}
+
+/// Touches every page of `mib` MiB, says its process id once it holds them,
+/// and keeps them until its input ends.
+fn keep(io: std.Io, mib: usize) !void {
+    const block = try std.heap.page_allocator.alloc(u8, mib << 20);
+    defer std.heap.page_allocator.free(block);
+    // No two pages alike, so that none is shared or packed away.
+    var random: std.Random.DefaultPrng = .init(0);
+    random.random().bytes(block);
+    std.mem.doNotOptimizeAway(block.ptr);
+    const id = if (builtin.target.os.tag == .windows) windows.GetCurrentProcessId() else std.c.getpid();
+    var line: [32]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&line, "{d}\n", .{id}));
+    try untilInputEnds(io);
+    std.mem.doNotOptimizeAway(block.ptr);
+}
+
+/// Starts one of itself that keeps the MiB its second argument says and
+/// speaks on the same output, and ends it once this one's input has ended.
+/// The pipe between them ends with this process, and the other one with it.
+fn nest(io: std.Io, args: []const [:0]const u8) !void {
+    var below = try std.process.spawn(io, .{ .argv = &.{ args[0], "keep", args[2] }, .stdin = .pipe });
+    try untilInputEnds(io);
+    below.stdin.?.close(io);
+    below.stdin = null;
+    _ = try below.wait(io);
 }
 
 /// Writes `fd <n>\n` into descriptors 3 through `2 + count`. On Windows the

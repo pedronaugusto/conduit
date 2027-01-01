@@ -137,14 +137,16 @@ what was cut.
 A `Child` is a handle to its lifecycle: its fields are private, copies name
 the same child, and exactly one of them is deinited, never while
 another task uses it. While a wait or a `Reaper` runs on another task,
-`processId` and `result` are safe to read, `kill`, `killWait`, `wait`,
-`waitTimeout` and `tryWait` to call, and `output` or `exchange` to collect with.
+`processId`, `result`, `memory` and `treeMemory` are safe to read, `kill`,
+`killWait`, `wait`, `waitTimeout` and `tryWait` to call, and `output` or
+`exchange` to collect with.
 
 | | |
 |---|---|
 | `Child.spawn(gpa, io, options)` | Start it. `gpa` owns the lifecycle until `deinit` and must outlive the child. |
 | `child.processId()` | A numeric process id on either platform, or `null` after retirement. A snapshot; `kill` holds the identity through signalling. |
 | `child.memory()` | What the child holds now and the most it has held, in bytes (`current`, `peak`), its descendants' not counted. `ProcessEnded` once it has ended, `Unsupported` for a simulated child and on the other BSDs. |
+| `child.treeMemory()` | What the child and every process below it hold now and the most they have held together, in bytes, and who says so: `current_by` is `.system` or a `.sum` over the processes, `peak_by` is `.system` or `.looks`, the highest figure any call has seen, which misses what rose and fell between two calls. Linux: the cgroup's `memory.current` and `memory.peak`, page cache included, where the cgroup this process runs in gives its children the memory controller, and otherwise the sum of the resident sets. macOS: the sum of the footprints. Windows: what the job's processes have committed, and the job's peak. FreeBSD: the sum of the resident sets. `ProcessEnded` once all of it has ended, but where a job or a cgroup keeps the figures: there they are answered until `deinit`. |
 | `child.usage()` | Once it is reaped, the processor time it used (`user`, `system`) and the most memory it held (`peak_memory`, in bytes); `null` before. On POSIX the times include every descendant that was waited for and the peak is the largest single process; on Windows both are the child's alone. `Output.usage()` is the same. |
 | `child.stdinFile()`, `child.stdoutFile()`, `child.stderrFile()` | Lent `std.Io.File`s: the pipes, or for input and output the master of a child on a pair. The `Child` keeps owning its pipes, and the `Pty` its master. On Windows the output pipes are for overlapped reads, as std's are, and the files say so. |
 | `child.takeStdin()`, `child.takeStdout()`, `child.takeStderr()` | Transfer a created pipe to the caller as an `OwnedFile`, closed with `deinit(io)`; the `Child` no longer closes it. A pair has no pipe to transfer. |

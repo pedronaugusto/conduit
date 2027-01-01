@@ -49,6 +49,7 @@ fn childEntries(io: Io, gpa: std.mem.Allocator) !void {
     defer child.deinit(io);
     try testing.expectEqual(@as(?conduit.Term, null), try child.tryWait(io));
     try testing.expectError(error.Unsupported, child.memory());
+    try testing.expectError(error.Unsupported, child.treeMemory());
     var record_path: [conduit.Record.path_max]u8 = undefined;
     try testing.expectError(error.Unsupported, child.record(&record_path));
     var one: [1]u8 = undefined;

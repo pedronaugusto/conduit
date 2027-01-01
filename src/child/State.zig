@@ -8,6 +8,7 @@ const windows = std.os.windows;
 const is_windows = builtin.target.os.tag == .windows;
 const tree = @import("../tree.zig");
 const spin = @import("../spin.zig");
+const memory = @import("../memory.zig");
 const cgroups = @import("../cgroup.zig");
 const reactor = @import("reactor");
 const Spawned = @import("../exit.zig").Spawned;
@@ -150,6 +151,9 @@ force_tree: bool = false,
 /// An identity retired without a term, because something else reaped it.
 /// Guarded by `identity`; once set, no signal uses the child's name again.
 identity_retired: bool = false,
+/// The most the child's tree was seen to hold, for `Child.treeMemory` where
+/// the system keeps no peak. Guarded by `identity`.
+memory_looks: memory.Looks = .{},
 
 /// Whether `term` has been written: `reaped` publishes it.
 pub const Reaped = enum(u8) { running, reaped };

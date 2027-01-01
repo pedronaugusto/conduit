@@ -171,6 +171,30 @@ their directory handles so later cleanup verifies the identity before removal.
 A descendant that moves itself to another cgroup it may write to — asks
 systemd for a scope of its own — has left the reach.
 
+**The memory of a child's tree is the system's own count where it has one,
+and a sum that says so where it has not.** `Child.treeMemory` is for a
+supervisor that has to choose what to start and what to end, so each figure is
+the one the system itself goes by: what Linux counts for a cgroup, the
+footprint on macOS, the commit charge on Windows. Linux writes that count
+(`memory.current`, and `memory.peak` from 5.19 on) only in a cgroup with the
+memory controller. The child's cgroup has it where the one above, which is
+this process's own, gives it to those below. conduit turns no controller on:
+the kernel refuses that in a cgroup that holds processes, and this one holds
+this process, so the program would first have to move itself into a cgroup
+further down. That is for whoever set the cgroup up. Without the files the
+answer is the sum of `VmRSS` over the processes of the cgroup, or of the walk.
+Windows counts a job's peak (`PeakJobMemoryUsed`) and documents no class for
+what it holds at present, so that is a sum over the job's processes. macOS
+counts nothing for a tree: both figures come from looking, and the peak is the
+highest sum any look found. The peaks each process had are not added up, since
+they need not have been at one time, and there is no task or timer that looks
+on its own: how often is the caller's to say, who alone knows how short a peak
+matters. `TreeMemory.current_by` and `TreeMemory.peak_by` say which it was. A
+sum is read by process id, so each process is held by its identity (a pidfd, a
+unique id, a start time) or, in a cgroup, has to be listed again after the
+reading, and a figure read from a stranger that was given the number is
+dropped.
+
 **On Linux, orphans can be made this process's own, beneath the cgroup and
 the walk.** A process whose parent ends goes to `init`, or to the nearest
 ancestor that asked for orphans, and is then related to nothing a walk can
