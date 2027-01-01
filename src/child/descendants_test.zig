@@ -136,6 +136,20 @@ test "a walk too large to hold still kills and reaps the child itself" {
     }
 }
 
+test "a tree that grew for as long as it was read is signalled as far as it was found, and kill says so" {
+    if (windows) return error.SkipZigTest;
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    tree.testing_hook.walk.store(.unfinished, .monotonic);
+    defer tree.testing_hook.walk.store(.normal, .monotonic);
+    var fixture = try Fixture.start(.survive, "--escape");
+    defer fixture.deinit();
+    try std.testing.expectError(error.OutOfMemory, fixture.child.kill(io, .kill));
+    const term = (try fixture.child.waitTimeout(io, within_budget)) orelse return error.TestChildDidNotExit;
+    try std.testing.expectEqual(Child.Term{ .signal = .KILL }, term);
+    try fixture.expectEnded();
+}
+
 test "containment ends a double-forked session after normal exit" {
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux and !supervised and !windows) return error.SkipZigTest;
     inline for (.{ "wait", "tryWait", "output", "Reaper" }) |method| {

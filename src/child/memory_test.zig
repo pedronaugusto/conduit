@@ -301,6 +301,27 @@ test "the child can be ended and reaped while the memory of its tree is read" {
     try expectUnheld(.contain);
 }
 
+test "without a cgroup the child can be ended and reaped while its tree is walked" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest; // Elsewhere it is always walked, or never.
+    cgroups.testing_hook.cgroups.store(.off, .monotonic);
+    defer cgroups.testing_hook.cgroups.store(.on, .monotonic);
+    try expectUnheld(.survive);
+    try expectUnheld(.contain);
+}
+
+test "one answer copies the process table twice at most, however large the tree" {
+    if (comptime !builtin.target.os.tag.isDarwin() and builtin.target.os.tag != .freebsd) return error.SkipZigTest;
+    for ([_]Child.Descendants{ .survive, .contain }) |descendants| {
+        var nest: Nest = try .start(descendants);
+        defer nest.deinit();
+        _ = try nest.look();
+        tree.testing_hook.copies.store(.fromRaw(0), .release);
+        try testing.expect((try nest.child.treeMemory()).current >= kept);
+        const copies = tree.testing_hook.copies.load(.acquire).raw();
+        try testing.expect(copies == 1 or copies == 2);
+    }
+}
+
 test "a process whose parent ends while it is asked for is asked for again, and then not known" {
     if (is_windows) return error.SkipZigTest;
     cgroups.testing_hook.cgroups.store(.off, .monotonic);

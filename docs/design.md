@@ -205,9 +205,9 @@ had ended and before the tracker looked, for the kernel then names launchd as
 its parent.
 
 **No tree can hold off the answer about it, or its own end, by starting
-processes.** The sum is taken from one read of the process table on Linux, with
-a second only where a process's parent had gone from the first, and what starts
-later is in the next answer. It is read with no lock held but for the moment in
+processes.** The sum is taken from one read of the process table, with a second
+only where a process's parent had gone from the first, and what starts later is
+in the next answer. It is read with no lock held but for the moment in
 which the child is named, so `kill` and the reap go on beside it. The Darwin
 tracker goes in rounds, each of which has an end, and asks between them whether
 it is to end the tree; from then on every round kills all that is known.

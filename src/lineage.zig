@@ -27,9 +27,11 @@
 //! The notes arrive on a kqueue of the tracker's own, which its task waits
 //! on through reactor (the queue is readable while it holds events) beside
 //! a `Wake` that asks it to end. Ending stops every known descendant, lists
-//! what they have started, kills them all, and does so in every round until
-//! none is left. It waits for their exit notes, but never for those alone: a
-//! process that a debugger holds may end and post none.
+//! what they have started until nothing new comes, kills them all, and does so
+//! in every round until none is left. One that a debugger traces is not
+//! stopped. It waits for their exit notes, but never for those alone: a
+//! process that a debugger traced may end and post none. One that a debugger
+//! keeps stopped takes no kill before it is let go of, and is waited for.
 const std = @import("std");
 const door = @import("door");
 const aegis = @import("aegis");
@@ -72,10 +74,18 @@ pub const testing_hook = struct {
     pub var exiting: aegis.Atomic(Kept) = .init(.fromRaw(0));
     /// How many of the next STOPs of an ending come to nothing.
     pub var lost_stops: aegis.Atomic(Stops) = .init(.fromRaw(0));
+    /// How many of the next STOPs of an ending the system refuses.
+    pub var refused_stops: aegis.Atomic(Stops) = .init(.fromRaw(0));
+    /// How many of the next descendants asked are taken to be stopped.
+    pub var mistaken_stops: aegis.Atomic(Stops) = .init(.fromRaw(0));
+    /// How many of the next KILLs of the root come to nothing.
+    pub var lost_kills: aegis.Atomic(Stops) = .init(.fromRaw(0));
     pub const Stops = aegis.units.Count(@This(), usize);
     /// Whether the exit of a descendant is told.
     pub var exits: aegis.Atomic(Exits) = .init(.told);
     pub const Exits = enum(u8) { told, lost };
+    /// Called after each list of what the stopped have started.
+    pub var at_list: aegis.Atomic(?*const fn () void) = .init(null);
     /// Called by each round of an ending, before it kills.
     pub var at_kill: aegis.Atomic(?*const fn () void) = .init(null);
     pub const Notes = enum(u8) { read, held };
@@ -99,9 +109,12 @@ const noted_look = aegis.units.Duration(.millisecond, u32).fromRaw(100);
 /// How many batches of notes one round takes.
 const batches_max = 4;
 
-/// How often one round stops what the last time showed. A stopped process
-/// starts nothing more, so each further time is for a fork already begun.
+/// How often one round stops all it knows and lists what they started.
 const stops_max = 8;
+
+/// How many lists in a row have to add nothing before a round kills. A process
+/// amid an exec may read as stopped and run on, so one list is no proof.
+const quiet_lists = 2;
 
 /// How often a round asks whether what it stopped has, giving its processor
 /// back in between. One that cannot stop yet is in the kernel, or waits for a
@@ -167,9 +180,12 @@ const Darwin = struct {
         /// known again, until it is reaped.
         ended: bool = false,
         children: Children = .open,
-        /// Whether an ending has stopped it, or has killed it since and is to
-        /// stop it no more.
-        stopped: bool = false,
+        /// Whether an ending has killed it, and is to stop it no more. That it
+        /// was stopped is not kept: it is asked again each time.
+        killed: bool = false,
+        /// Whether it is left running until the kill: a debugger traces it, or
+        /// the system refused the STOP.
+        left_running: bool = false,
         /// Whether an ending found that it had ended while no note said so. All
         /// its notes were in the queue by then.
         unnoted: bool = false,
@@ -475,36 +491,60 @@ const Darwin = struct {
     /// ending a parent does not leave a child which nothing names any more.
     /// Whoever calls this kills them all next, and waits for nothing before.
     fn stopAll(tracker: *Darwin) void {
+        for (tracker.known.items) |*held| held.left_running = false;
+        var quiet: u8 = 0;
         for (0..stops_max) |_| {
+            // One that had run on may have forked after the last list.
+            if (!tracker.halt()) quiet = 0;
+            if (quiet == quiet_lists) return;
             const before = tracker.known.items.len;
-            for (0..halts_max) |_| {
-                if (tracker.halted()) break;
-                spin.yield();
-            }
             for (0..before) |index| {
                 const held = &tracker.known.items[index];
                 // The note of one in its exit says whether it forked since.
                 if (held.ended or !held.process.runs()) continue;
                 tracker.discover(index) catch tracker.failed.store(.failed, .release);
             }
-            if (tracker.known.items.len == before) return;
+            if (builtin.is_test) if (testing_hook.at_list.load(.acquire)) |then| then();
+            quiet = if (tracker.known.items.len == before) quiet + 1 else 0;
         }
     }
 
-    /// Stops every known descendant that runs on: whether none did. The system
-    /// takes a STOP for a process amid an exec and nothing comes of it, so it
-    /// is sent again until the process has stopped.
-    fn halted(tracker: *Darwin) bool {
-        var all = true;
-        for (tracker.known.items[1..]) |*held| {
-            if (held.stopped or held.ended) continue;
-            held.stopped = held.process.halted();
-            if (held.stopped) continue;
-            all = false;
-            if (builtin.is_test and testing_hook.take(testing_hook.Stops, &testing_hook.lost_stops)) continue;
-            _ = held.process.signal(.STOP);
+    /// Sees to it that every known descendant is stopped: whether each was
+    /// before this did anything. The system takes a STOP for a process amid an
+    /// exec and nothing comes of it, so it is sent again until the process has
+    /// stopped.
+    fn halt(tracker: *Darwin) bool {
+        if (tracker.stopRunning()) return true;
+        for (1..halts_max) |_| {
+            spin.yield();
+            if (tracker.stopRunning()) break;
         }
-        return all;
+        return false;
+    }
+
+    /// Sends a STOP to every known descendant that runs on: whether none did.
+    fn stopRunning(tracker: *Darwin) bool {
+        var none = true;
+        for (tracker.known.items[1..]) |*held| {
+            if (held.killed or held.ended or held.left_running) continue;
+            if (builtin.is_test and testing_hook.take(testing_hook.Stops, &testing_hook.mistaken_stops)) continue;
+            switch (held.process.standing()) {
+                .halted => continue,
+                // Stopped, it would be its debugger's to let go of, and a KILL
+                // would wait for that.
+                .traced => held.left_running = true,
+                .running => {
+                    if (builtin.is_test and testing_hook.take(testing_hook.Stops, &testing_hook.lost_stops)) {
+                        none = false;
+                        continue;
+                    }
+                    const refused = builtin.is_test and testing_hook.take(testing_hook.Stops, &testing_hook.refused_stops);
+                    if (refused or !held.process.signal(.STOP)) held.left_running = true;
+                },
+            }
+            none = false;
+        }
+        return none;
     }
 
     /// Kills every known descendant after listing what is below it.
@@ -515,12 +555,14 @@ const Darwin = struct {
             if (testing_hook.exits.load(.acquire) == .lost) tracker.unregisterAll();
         }
         var left: Left = .ended;
+        // One KILL is not enough: amid an exec it can be lost as a STOP can.
+        if (tracker.failed.load(.acquire) == .failed and tracker.known.items[0].process.runs() and tracker.killRoot()) left = .noted;
         var reverse = tracker.known.items.len;
         while (reverse > 1) {
             reverse -= 1;
             const held = &tracker.known.items[reverse];
             if (held.ended) continue;
-            held.stopped = true;
+            held.killed = true;
             if (!held.watched and tracker.watch(held.process)) {
                 held.watched = true;
                 // It may have forked between its list and this.
@@ -592,8 +634,14 @@ const Darwin = struct {
     /// child cannot keep spawning unobserved descendants.
     fn lost(tracker: *Darwin) void {
         tracker.failed.store(.failed, .release);
-        _ = tracker.known.items[0].process.signal(.KILL);
+        _ = tracker.killRoot();
         tracker.ending.store(.ending, .release);
+    }
+
+    /// Whether the system took the signal.
+    fn killRoot(tracker: *const Darwin) bool {
+        if (builtin.is_test and testing_hook.take(testing_hook.Stops, &testing_hook.lost_kills)) return true;
+        return tracker.known.items[0].process.signal(.KILL);
     }
 
     /// Stops the task, closes the queue and frees the tracker: `tracker` is

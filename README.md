@@ -222,7 +222,7 @@ including `output` and `Reaper`, follows the same policy.
 | --- | --- |
 | Linux with a writable cgroup | A private supervisor ends the cgroup and reaps its root and adoptees before completion. It also contains descendants that leave the cgroup. |
 | Linux without a writable cgroup | A private supervisor is the subreaper of this child alone. Normal exit, force and loss of the caller end and reap its tree, including detached orphans. |
-| macOS | Observation of lineage, without kernel enforcement. Ends the private group and observed descendants before reaping. A descendant whose parent ended before its registration is found by the parent's unique id, which the kernel keeps with it. Two kinds can still escape: one whose parent was never seen either, and an orphan that replaced its program (`exec`) before it was looked for. The first was measured with a parent that forks, ends and is reaped at once: 0/100 escapes with no added delay and 99/100 with the observer held back 20 ms, in one run; counts depend on scheduling. A descendant that runs as another user, such as a `sudo`, cannot be ended and is waited for. |
+| macOS | Observation of lineage, without kernel enforcement. Ends the private group and observed descendants before reaping. A descendant whose parent ended before its registration is found by the parent's unique id, which the kernel keeps with it. Two kinds can still escape: one whose parent was never seen either, and an orphan that replaced its program (`exec`) before it was looked for. The first was measured with a parent that forks, ends and is reaped at once: 0/100 escapes with no added delay and 99/100 with the observer held back 20 ms, in one run; counts depend on scheduling. A descendant that runs as another user, such as a `sudo`, cannot be ended and is waited for. So is one that a debugger keeps stopped, which ends only when the debugger lets it go or ends itself. |
 | Windows | The Job Object retains descendants across separate consoles and intermediate exits; every contained wait ends its members and returns the root status once the Job counts no active process and each member's own handle says that it has ended. |
 | FreeBSD (64-bit) | A private supervisor is the reaper of this child's tree (`procctl(PROC_REAP_ACQUIRE)`): every descendant stays in that tree however it is reparented, and the kernel ends the whole of it at once (`PROC_REAP_KILL`) before the root's status is returned. |
 | Other POSIX systems | Ends the private group before reaping; descendants that leave it can escape. |
@@ -301,8 +301,9 @@ the one list that cleanup and `treeMemory` read.
 Each round of the observer has an end, however fast the tree forks: a number
 of batches of notes, one list of each process that may have new children, one
 look. Cleanup begins in the round after it is asked for. Every round of it
-stops the known descendants, lists once more what they have started, and kills
-them all, until none is left.
+stops the known descendants, but one that a debugger traces, lists what they
+have started until nothing new comes or it has listed a number of times, and
+kills them all. The rounds go on until none is left.
 
 This is observed lineage, not a kernel container, and two kinds of process
 can still escape it, with whatever they start. One is a process whose parent

@@ -911,8 +911,9 @@ pub const Signal = union(enum) {
 pub const KillError = error{
     /// POSIX: the descendant walk could not hold the whole tree, for want of
     /// memory or, on Linux, of descriptors, so no descendant outside the
-    /// child's group was signalled. The child, and its
-    /// group if it has one, were signalled all the same.
+    /// child's group was signalled; or, on Linux, the tree grew for as long as
+    /// it was read, and only the descendants found by then were. The child,
+    /// and its group if it has one, were signalled all the same.
     OutOfMemory,
     /// This process may not signal the child.
     PermissionDenied,

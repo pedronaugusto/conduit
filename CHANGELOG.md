@@ -12,7 +12,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- On macOS, waiting for a contained child ends although a debugger holds one of its descendants, whose exit the kernel then may not tell of: conduit looks for itself after a while. The wait had no end.
+- On macOS, waiting for a contained child ends once its descendants have ended, although the kernel may tell of no exit for one that a debugger traced: conduit looks for itself after a while. The wait had no end. One that a debugger keeps stopped is still waited for, until the debugger lets it go or ends.
 - On macOS, `.descendants = .contain` also ends a descendant whose parent ended before conduit had registered the child, with everything below it: it is found by its parent's unique id, which the kernel keeps. Two kinds can still escape, and the README names them: a process whose parent was never seen either, and an orphan that replaced its program after its parent had ended and before it was looked for.
 
 ## [0.15.0] - 2027-01-01

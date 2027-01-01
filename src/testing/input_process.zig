@@ -7,7 +7,8 @@
 //! once the input has ended, one that never stops writing, one that starts a
 //! process which ends at once and reaps none, again for each line, one that writes
 //! its number to a file and stays, with another below it that does the same,
-//! one that says whether its console has a window, one that says the name it
+//! one that has itself traced, says its id and stays, one that says whether its
+//! console has a window, one that says the name it
 //! was started by, one that keeps a processor busy for a while, or one that
 //! says its priority.
 const std = @import("std");
@@ -33,6 +34,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "flood")) return flood(init.io);
     if (std.mem.eql(u8, args[1], "litter")) return litter(init.io, args[0]);
     if (std.mem.eql(u8, args[1], "stay")) return stay(init, args);
+    if (std.mem.eql(u8, args[1], "traced")) return traced(init.io);
     if (std.mem.eql(u8, args[1], "window")) return window(init.io);
     if (std.mem.eql(u8, args[1], "priority")) return priority(init.io);
     if (std.mem.eql(u8, args[1], "busy")) return busy(init.io, try std.fmt.parseInt(i64, args[2], 10));
@@ -148,6 +150,15 @@ fn stay(init: std.process.Init, args: []const [:0]const u8) !void {
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[2], .data = try std.mem.print(&buffer, "{d}\n", .{id}) });
     if (args.len > 3) _ = try std.process.spawn(init.io, .{ .argv = &.{ args[0], "stay", args[3] } });
     try init.io.sleep(.fromSeconds(30), .awake);
+}
+
+/// Has its parent for a debugger, says its id and stays.
+fn traced(io: std.Io) !void {
+    if (comptime !builtin.target.os.tag.isDarwin()) return error.Unsupported;
+    if (std.c.ptrace(.TRACE_ME, 0, null, 0) != 0) return error.FixtureNotTraced;
+    var buffer: [32]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{d}\n", .{std.c.getpid()}));
+    try io.sleep(.fromSeconds(30), .awake);
 }
 
 /// Touches every page of `mib` MiB, gives them back, says `held`, and stays

@@ -1644,6 +1644,8 @@ test "a cgroup's memory with no descriptor to read it by is a shortage, not an a
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // A cgroup is held by a descriptor.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    // A system may look the name up before it takes a descriptor.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "memory.current", .data = "4096\n" });
     const ops: MemberOps = .{ .dir = tmp.dir.handle, .sys = door.of(std.testing.io).? };
     const descriptors: @import("testing/support.zig").Descriptors = try .leave(0);
     const looked = ops.charged();

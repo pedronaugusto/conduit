@@ -422,6 +422,27 @@ test "a captured process is alive until its pidfd says otherwise, whatever inter
     try std.testing.expect(!access.aliveWith(&process, Ended));
 }
 
+test "a process that the system refuses to hold is not taken for one that has ended" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Answer = struct {
+        var errno: linux.E = .SUCCESS;
+        pub fn open(_: door.System, _: posix.pid_t) usize {
+            return @bitCast(-@as(isize, @backingInt(errno)));
+        }
+    };
+    for ([_]linux.E{ .SRCH, .INVAL, .NOENT }) |none| {
+        Answer.errno = none;
+        try std.testing.expect(try access.openWith(Answer, leave(), 2) == null);
+    }
+    for ([_]linux.E{ .NOSYS, .PERM, .ACCES }) |refusal| {
+        Answer.errno = refusal;
+        try std.testing.expectError(error.Unexpected, access.openWith(Answer, leave(), 2));
+    }
+    Answer.errno = .MFILE;
+    try std.testing.expectError(error.OutOfMemory, access.openWith(Answer, leave(), 2));
+}
+
 test "a group that cannot be read for want of a descriptor is not taken for empty" {
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     const testing = std.testing;

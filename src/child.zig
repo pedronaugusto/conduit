@@ -495,10 +495,11 @@ pub const Child = struct {
     ///
     /// **Linux**: everything born in the child's cgroup, where it was given
     /// one, unless it was moved to a cgroup outside that one: what is there
-    /// now is counted. The kernel's own count, now and at its peak, is to be had only
-    /// where the cgroup this process runs in gives those below it the memory
-    /// controller; conduit enables none. Without it the answer is the sum over
-    /// the cgroup's processes. **Windows**: the processes in the child's job.
+    /// now is counted. The kernel's own count, now and at its peak, is to be
+    /// had only where the cgroup this process runs in gives those below it the
+    /// memory controller; conduit enables none. Without it the answer is the
+    /// sum over the cgroup's processes. **Windows**: the processes in the
+    /// child's job.
     /// **Otherwise**: the sum over the child and the descendants that `kill`
     /// would find. On macOS the sum is without a process that `kill` cannot
     /// find, and does not say so: of a child that is not contained one whose
@@ -519,10 +520,12 @@ pub const Child = struct {
     /// A process that this one may not ask about, as one of another user's on
     /// macOS, is `Unexpected`: the sum without it would be too small and not
     /// say so. So is a tree whose parents end so fast that it cannot be told
-    /// whether a process is still in it. Linux has one case that cannot be told apart: where `/proc` is
-    /// mounted with `hidepid`, another user's process looks like one that has
-    /// ended, and the sum is without it. A simulated child is `Unsupported`,
-    /// and so are the other BSDs.
+    /// whether a process is still in it, and on Linux one of which the system
+    /// refuses to hold a process, as a sandbox without `pidfd_open` does. Linux
+    /// has one case that cannot be told apart: where `/proc` is mounted with
+    /// `hidepid`, another user's process looks like one that has ended, and the
+    /// sum is without it. A simulated child is `Unsupported`, and so are the
+    /// other BSDs.
     pub fn treeMemory(child: *const Child) TreeMemoryError!TreeMemory {
         const state = child.state;
         if (state.simulated != null) return error.Unsupported;

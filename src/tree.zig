@@ -136,7 +136,7 @@ pub fn forceHeldGroup(sys: door.System, pgid: posix.pid_t, leader: posix.pid_t) 
 /// recycled before capture cannot authorize a signal just by being in the
 /// snapshot. On Darwin `alive` checks the stable process unique id.
 fn signalDescendantsGuarded(sys: door.System, root: posix.pid_t, guard: ?*const Process, sig: posix.SIG, in_group: ?posix.pid_t) std.mem.Allocator.Error!usize {
-    var captured_root: ?Process = if (guard == null) try holdProcess(sys, root) else null;
+    var captured_root: ?Process = if (guard == null) try holdReachable(sys, root) else null;
     defer if (captured_root) |*held| held.deinit();
     const anchor = guard orelse if (captured_root) |*held| held else return 0;
     if (!anchor.alive()) return 0;
@@ -153,7 +153,9 @@ fn signalDescendantsGuarded(sys: door.System, root: posix.pid_t, guard: ?*const 
         for (found.items) |*process| process.deinit();
         found.deinit(gpa);
     }
-    try collect(sys, gpa, root, .{ .group = in_group }, &found);
+    var unfinished = false;
+    try collect(sys, gpa, root, .{ .group = in_group, .unfinished = &unfinished }, &found);
+    if (builtin.is_test and testing_hook.walk.load(.monotonic) == .unfinished) unfinished = true;
     if (builtin.is_test) switch (snapshot_witness.load(.acquire)) {
         .none => {},
         else => |witness| {
@@ -191,6 +193,8 @@ fn signalDescendantsGuarded(sys: door.System, root: posix.pid_t, guard: ?*const 
         if (pid <= 1 or pid == sys.call(c.getpid, .{})) continue;
         if (process.signal(sig)) reached += 1;
     }
+    // What was found has the signal, and there was more.
+    if (unfinished) return error.OutOfMemory;
     return reached;
 }
 
@@ -362,7 +366,7 @@ fn kinship(sys: door.System, gpa: std.mem.Allocator, root: *const Process, candi
 /// too, which has its children until late in it.
 fn holdParent(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?Process {
     if (comptime builtin.target.os.tag.isDarwin()) return DarwinProcess.hold(sys, pid, .all);
-    return holdProcess(sys, pid);
+    return holdReachable(sys, pid);
 }
 
 /// The parent of the process at `pid` now; null where no process is there or
@@ -391,9 +395,13 @@ const Except = struct {
     held: []const Process = &.{},
     /// Set where a part of the process table could not be read, so that the
     /// walk may have missed some. Null for a walk that reaches whom it can.
-    /// On Linux a walk that has it reads the whole table into `gpa`, and one
-    /// without it keeps to the size of the tree.
+    /// A walk that has it reads the whole table into `gpa`, where the system
+    /// has one, and one without it keeps to the size of the tree.
     unread: ?*bool = null,
+    /// Set where the tree grew for as long as it was read, so that there is
+    /// more of it than was found. Where it is null that is
+    /// `error.OutOfMemory`.
+    unfinished: ?*bool = null,
 
     fn missed(except: Except) void {
         if (except.unread) |unread| unread.* = true;
@@ -410,6 +418,9 @@ fn collect(
     except: Except,
     into: *std.ArrayList(Process),
 ) std.mem.Allocator.Error!void {
+    if (comptime WholeTable != NoTable) {
+        if (except.unread != null) return collectWhole(sys, gpa, root, except, into);
+    }
     if (comptime builtin.target.os.tag == .linux) {
         return collectLinux(sys, gpa, root, except, into);
     }
@@ -443,7 +454,7 @@ fn collectFreeBsd(
     freebsd.list(sys, std.heap.page_allocator, gpa, null, &table) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // A table that cannot be read reaches nothing past the group.
-        error.Unexpected => return except.missed(),
+        error.Unexpected => return,
     };
     var parents: std.ArrayList(posix.pid_t) = .empty;
     defer parents.deinit(gpa);
@@ -462,6 +473,35 @@ fn collectFreeBsd(
     }
 }
 
+/// The process table as `collectWhole` reads it: all of it at once.
+const WholeTable = if (builtin.target.os.tag == .linux)
+    ProcTable
+else if (freebsd.supported or (builtin.target.os.tag.isDarwin() and @sizeOf(usize) == 8))
+    CopiedTable
+else
+    NoTable;
+
+/// Where no table says more than the lists of children do.
+const NoTable = struct {};
+
+/// `collect` from the whole table, held in `gpa`. However fast a tree grows,
+/// the walk has an end, and is over what the table had when it was read.
+fn collectWhole(
+    sys: door.System,
+    gpa: std.mem.Allocator,
+    root: posix.pid_t,
+    except: Except,
+    into: *std.ArrayList(Process),
+) std.mem.Allocator.Error!void {
+    var table = (try WholeTable.open(sys)) orelse return except.missed();
+    defer table.close();
+    var below: std.ArrayList(TableRecord) = .empty;
+    defer below.deinit(gpa);
+    try treeFromTable(WholeTable, gpa, &table, root, &below);
+    if (table.cut) except.missed();
+    try holdFound(sys, gpa, below.items, except, into);
+}
+
 /// Linux exposes the parent and process group in every process's `stat` file.
 fn collectLinux(
     sys: door.System,
@@ -474,15 +514,32 @@ fn collectLinux(
     defer table.close();
     var below: std.ArrayList(TableRecord) = .empty;
     defer below.deinit(gpa);
-    if (except.unread == null)
-        try treeFromPasses(ProcTable, gpa, &table, root, &below)
-    else
-        try treeFromTable(ProcTable, gpa, &table, root, &below);
-    if (table.cut) except.missed();
-    for (below.items) |record| {
+    if (!try treeFromPasses(ProcTable, gpa, &table, root, &below)) {
+        const unfinished = except.unfinished orelse return error.OutOfMemory;
+        unfinished.* = true;
+    }
+    try holdFound(sys, gpa, below.items, except, into);
+}
+
+/// Holds each process a table named, but those of `except`.
+fn holdFound(
+    sys: door.System,
+    gpa: std.mem.Allocator,
+    below: []const TableRecord,
+    except: Except,
+    into: *std.ArrayList(Process),
+) std.mem.Allocator.Error!void {
+    for (below) |record| {
         if (except.group) |pgid| if (record.pgrp == pgid) continue;
         if (holds(except.held, record.pid)) continue;
-        var process = (try holdProcess(sys, record.pid)) orelse continue;
+        const held = holdProcess(sys, record.pid) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unexpected => {
+                except.missed();
+                continue;
+            },
+        };
+        var process = held orelse continue;
         into.append(gpa, process) catch |err| {
             process.deinit();
             return err;
@@ -560,10 +617,81 @@ const ProcTable = struct {
             table.names = .{ .bytes = table.entries[0..rc] };
         }
     }
+
+    fn parentOf(table: *const ProcTable, pid: posix.pid_t) std.mem.Allocator.Error!?posix.pid_t {
+        return parentNow(table.sys, pid);
+    }
+};
+
+/// The table of a system that copies all of it out in one call. Those that
+/// have ended are left out: they have no children any more.
+const CopiedTable = struct {
+    sys: door.System,
+    records: std.ArrayList(TableRecord) = .empty,
+    at: usize = 0,
+    /// Whether the next record is to come from a new copy.
+    due: bool = true,
+    /// Whether a copy could not be had.
+    cut: bool = false,
+
+    /// Apart from the caller's workspace: the copy is of the whole system.
+    const raw = std.heap.page_allocator;
+
+    fn open(sys: door.System) std.mem.Allocator.Error!?CopiedTable {
+        return .{ .sys = sys };
+    }
+
+    fn close(table: *CopiedTable) void {
+        table.records.deinit(raw);
+        table.* = undefined;
+    }
+
+    fn rewind(table: *CopiedTable) void {
+        table.due = true;
+    }
+
+    fn next(table: *CopiedTable) std.mem.Allocator.Error!?TableRecord {
+        if (table.due) try table.copy();
+        if (table.at == table.records.items.len) return null;
+        defer table.at += 1;
+        return table.records.items[table.at];
+    }
+
+    fn copy(table: *CopiedTable) std.mem.Allocator.Error!void {
+        if (builtin.is_test) _ = testing_hook.copies.fetchAddWrapping(.fromRaw(1), .release);
+        table.due = false;
+        table.at = 0;
+        table.records.clearRetainingCapacity();
+        if (comptime builtin.target.os.tag.isDarwin()) {
+            DarwinEntry.copyTable(table.sys, raw, &table.records) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Unsupported => table.cut = true,
+            };
+            return;
+        }
+        var entries: std.ArrayList(freebsd.Process) = .empty;
+        defer entries.deinit(raw);
+        freebsd.list(table.sys, raw, raw, null, &entries) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unexpected => {
+                table.cut = true;
+                return;
+            },
+        };
+        for (entries.items) |entry| {
+            if (entry.zombie) continue;
+            try table.records.append(raw, .{ .pid = entry.pid, .ppid = entry.parent, .pgrp = entry.group });
+        }
+    }
+
+    fn parentOf(table: *const CopiedTable, pid: posix.pid_t) std.mem.Allocator.Error!?posix.pid_t {
+        return parentNow(table.sys, pid);
+    }
 };
 
 /// Fills `into` with the descendants of `root`, each after its parent, from a
-/// process table read through `rewind` and `next`.
+/// process table read through `rewind` and `next`. Returns whether that is all
+/// of them: false where the last pass still found some.
 ///
 /// The walk keeps the tree and never the table: a pass keeps each process
 /// whose parent it already holds, and passes repeat until one adds nothing.
@@ -577,7 +705,7 @@ fn treeFromPasses(
     table: *Table,
     root: posix.pid_t,
     into: *std.ArrayList(TableRecord),
-) std.mem.Allocator.Error!void {
+) std.mem.Allocator.Error!bool {
     for (0..passes_max) |_| {
         const before = into.items.len;
         table.rewind();
@@ -586,8 +714,9 @@ fn treeFromPasses(
             if (record.ppid != root and !inTree(into.items, record.ppid)) continue;
             try into.append(gpa, record);
         }
-        if (into.items.len == before) return;
+        if (into.items.len == before) return true;
     }
+    return false;
 }
 
 fn inTree(records: []const TableRecord, pid: posix.pid_t) bool {
@@ -607,7 +736,9 @@ const passes_max = 8;
 ///
 /// A process whose parent the table does not show may have lost it while the
 /// table was read, and be below `root` by the parent it has now. Then the table
-/// is read once more, and that read is the answer.
+/// is read once more, and that read is the answer. One that lost its parent
+/// during that read too is in the answer with what is below it, wherever it is
+/// now: whether that is below `root` is for the caller to prove.
 fn treeFromTable(
     comptime Table: type,
     gpa: std.mem.Allocator,
@@ -624,6 +755,13 @@ fn treeFromTable(
         std.mem.sort(TableRecord, whole.items, {}, TableRecord.byPid);
         if (!parentMissing(whole.items)) break;
     }
+    for (whole.items) |record| {
+        if (record.pid == root or !missesParent(whole.items, record)) continue;
+        // One that still has that parent has one that is not shown, as another
+        // user's under `hidepid`.
+        const now = (try table.parentOf(record.pid)) orelse continue;
+        if (now > 1 and now != record.ppid) try into.append(gpa, record);
+    }
     std.mem.sort(TableRecord, whole.items, {}, TableRecord.byParent);
     var parent = root;
     var next: usize = 0;
@@ -639,12 +777,15 @@ fn treeFromTable(
 const reads_max = 2;
 
 /// Whether a process in `table`, which is sorted by pid, has a parent that is
-/// not. The parent 0 is none: the kernel's own, and one outside this namespace.
+/// not.
 fn parentMissing(table: []const TableRecord) bool {
-    for (table) |record| {
-        if (record.ppid > 0 and std.sort.binarySearch(TableRecord, table, record.ppid, TableRecord.orderPid) == null) return true;
-    }
+    for (table) |record| if (missesParent(table, record)) return true;
     return false;
+}
+
+/// The parent 0 is none: the kernel's own, and one outside this namespace.
+fn missesParent(table: []const TableRecord, record: TableRecord) bool {
+    return record.ppid > 0 and std.sort.binarySearch(TableRecord, table, record.ppid, TableRecord.orderPid) == null;
 }
 
 test "the Linux walk holds the tree, not the process table" {
@@ -680,12 +821,16 @@ test "the Linux walk holds the tree, not the process table" {
             if (fake.at - system < order.len) return tree[order[fake.at - system]];
             return null;
         }
+
+        fn parentOf(_: *const Self, _: posix.pid_t) std.mem.Allocator.Error!?posix.pid_t {
+            return null;
+        }
     };
     var storage: [64 * 1024]u8 = undefined;
     var scratch = std.heap.FixedBufferAllocator.init(&storage);
     var fake: Fake = .{};
     var below: std.ArrayList(TableRecord) = .empty;
-    try treeFromPasses(Fake, scratch.allocator(), &fake, 100, &below);
+    try std.testing.expect(try treeFromPasses(Fake, scratch.allocator(), &fake, 100, &below));
     try std.testing.expectEqual(Fake.tree.len, below.items.len);
     try expectParentsFirst(below.items, 100);
 
@@ -729,16 +874,77 @@ test "a Linux walk has an end beside a tree that starts a process during every r
             if (busy.at > @min(busy.reads, most)) return null;
             return .{ .pid = @intCast(1000 + busy.at), .ppid = 100, .pgrp = 100 };
         }
+
+        fn parentOf(_: *const Self, _: posix.pid_t) std.mem.Allocator.Error!?posix.pid_t {
+            return null;
+        }
     };
     const gpa = std.testing.allocator;
-    inline for (.{ .{ treeFromPasses, passes_max }, .{ treeFromTable, reads_max } }) |walk| {
+    for ([_]usize{ passes_max, reads_max }) |reads| {
         var busy: Busy = .{};
         var below: std.ArrayList(TableRecord) = .empty;
         defer below.deinit(gpa);
-        try walk[0](Busy, gpa, &busy, 100, &below);
-        try std.testing.expect(busy.reads <= walk[1]);
+        // The one that goes by passes says that there was more.
+        if (reads == passes_max)
+            try std.testing.expect(!try treeFromPasses(Busy, gpa, &busy, 100, &below))
+        else
+            try treeFromTable(Busy, gpa, &busy, 100, &below);
+        try std.testing.expect(busy.reads <= reads);
         try std.testing.expectEqual(busy.reads, below.items.len);
     }
+}
+
+test "a process whose parents end during every read of the table is named with what is below it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const Restless = struct {
+        const Self = @This();
+        reads: posix.pid_t = 0,
+        at: usize = 0,
+
+        fn rewind(restless: *Self) void {
+            restless.reads += 1;
+            restless.at = 0;
+        }
+
+        fn next(restless: *Self) std.mem.Allocator.Error!?TableRecord {
+            defer restless.at += 1;
+            const table = [_]TableRecord{
+                .{ .pid = 1, .ppid = 0, .pgrp = 1 },
+                // What the root itself is below has lost its parent too.
+                .{ .pid = 50, .ppid = 902, .pgrp = 50 },
+                .{ .pid = 100, .ppid = 50, .pgrp = 100 },
+                .{ .pid = 101, .ppid = 100, .pgrp = 100 },
+                // Its parent is another in each read, and ends before its turn.
+                .{ .pid = 300, .ppid = 400 + restless.reads, .pgrp = 100 },
+                .{ .pid = 301, .ppid = 300, .pgrp = 100 },
+                // Its parent is hidden, and stays.
+                .{ .pid = 500, .ppid = 900, .pgrp = 500 },
+                // Its parent ended and left it to `init`.
+                .{ .pid = 600, .ppid = 901, .pgrp = 600 },
+            };
+            return if (restless.at < table.len) table[restless.at] else null;
+        }
+
+        fn parentOf(_: *const Self, pid: posix.pid_t) std.mem.Allocator.Error!?posix.pid_t {
+            return switch (pid) {
+                50 => 2,
+                300 => 100,
+                500 => 900,
+                600 => 1,
+                else => null,
+            };
+        }
+    };
+    const gpa = std.testing.allocator;
+    var restless: Restless = .{};
+    var below: std.ArrayList(TableRecord) = .empty;
+    defer below.deinit(gpa);
+    try treeFromTable(Restless, gpa, &restless, 100, &below);
+    // Each once, and the root not at all.
+    std.mem.sort(TableRecord, below.items, {}, TableRecord.byPid);
+    const wanted = [_]posix.pid_t{ 50, 101, 300, 301 };
+    try std.testing.expectEqual(wanted.len, below.items.len);
+    for (wanted, below.items) |pid, record| try std.testing.expectEqual(pid, record.pid);
 }
 
 test "a process whose parent ended while the table was read is found below the parent it has now" {
@@ -763,6 +969,10 @@ test "a process whose parent ended while the table was read is found below the p
             defer moved.at += 1;
             const table = if (moved.reads == 1) &first else &then;
             return if (moved.at < table.len) table[moved.at] else null;
+        }
+
+        fn parentOf(_: *const Self, _: posix.pid_t) std.mem.Allocator.Error!?posix.pid_t {
+            return null;
         }
     };
     const gpa = std.testing.allocator;
@@ -1042,7 +1252,7 @@ fn captureStartedProcess(sys: door.System, pid: posix.pid_t, since: u64) Capture
     };
     switch (builtin.target.os.tag) {
         .linux => {
-            var process = (LinuxProcess.open(sys, pid) catch return error.SystemResources) orelse return null;
+            var process = (LinuxProcess.openReachable(sys, pid) catch return error.SystemResources) orelse return null;
             const started = startTimeOf(sys, pid) catch |err| {
                 process.deinit();
                 return err;
@@ -1350,7 +1560,7 @@ pub fn signalGroupByNumber(sys: door.System, group: posix.pid_t, leader: posix.p
         while (names.next()) |name| {
             const pid = pidOf(name) orelse continue;
             if (pid <= 1 or pid == leader or pid == sys.call(c.getpid, .{})) continue;
-            var process = (try LinuxProcess.open(sys, pid)) orelse continue;
+            var process = (try LinuxProcess.openReachable(sys, pid)) orelse continue;
             defer process.deinit();
             const relation = (try relationLinux(sys, pid)) orelse continue;
             if (relation.pgrp != group or relation.start == null or relation.start.? < since or
@@ -1438,6 +1648,44 @@ const DarwinEntry = struct {
         if (sys.call(c.sysctl, .{ &name, name.len, &bytes, &len, null, 0 }) != 0) return error.Unsupported;
         // No such process: the kernel answers nothing.
         if (len != bytes.len) return null;
+        return read(&bytes);
+    }
+
+    /// Adds each process that has not ended to `into`, from one copy of the
+    /// table. It says of another user's processes what it says of this one's.
+    fn copyTable(sys: door.System, gpa: std.mem.Allocator, into: *std.ArrayList(TableRecord)) error{ OutOfMemory, Unsupported }!void {
+        if (comptime @sizeOf(usize) != 8) return error.Unsupported;
+        const name = [_]c_int{ ctl_kern, kern_proc, kern_proc_all };
+        for (0..copies_max) |_| {
+            var len: usize = 0;
+            if (sys.call(c.sysctl, .{ &name, name.len, null, &len, null, 0 }) != 0) return error.Unsupported;
+            // Room for the processes started while the copy is made.
+            len += len / 4 + kinfo_size * 8;
+            const bytes = try gpa.alloc(u8, len);
+            defer gpa.free(bytes);
+            if (sys.call(c.sysctl, .{ &name, name.len, bytes.ptr, &len, null, 0 }) != 0) {
+                if (door.cErrno(@as(c_int, -1)) == .NOMEM) continue;
+                return error.Unsupported;
+            }
+            if (len % kinfo_size != 0) return error.Unsupported;
+            try into.ensureUnusedCapacity(gpa, len / kinfo_size);
+            var at: usize = 0;
+            while (at < len) : (at += kinfo_size) {
+                const entry = bytes[at..][0..kinfo_size];
+                const process = read(entry);
+                if (process.ended) continue;
+                const pid = std.mem.readInt(posix.pid_t, entry[pid_at..][0..4], builtin.target.cpu.arch.endian());
+                into.appendAssumeCapacity(.{ .pid = pid, .ppid = process.parent, .pgrp = process.group });
+            }
+            return;
+        }
+        return error.Unsupported;
+    }
+
+    /// How often a copy is tried that the table outgrows while it is made.
+    const copies_max = 8;
+
+    fn read(bytes: *const [kinfo_size]u8) DarwinEntry {
         const endian = builtin.target.cpu.arch.endian();
         const seconds = std.mem.readInt(i64, bytes[start_seconds_at..][0..8], endian);
         const microseconds = std.mem.readInt(i32, bytes[start_microseconds_at..][0..4], endian);
@@ -1451,14 +1699,17 @@ const DarwinEntry = struct {
 
     const ctl_kern = 1;
     const kern_proc = 14;
+    const kern_proc_all = 0;
     const kern_proc_pid = 1;
 
     // `struct kinfo_proc` from `<sys/sysctl.h>` on a 64-bit system: its size,
-    // and where `p_starttime`, `p_stat`, `e_ppid` and `e_pgid` are in it.
+    // and where `p_starttime`, `p_stat`, `p_pid`, `e_ppid` and `e_pgid` are in
+    // it.
     const kinfo_size = 648;
     const start_seconds_at = 0;
     const start_microseconds_at = 8;
     const status_at = 36;
+    const pid_at = 40;
     const parent_at = 560;
     const group_at = 564;
 };
@@ -1473,6 +1724,19 @@ test "Darwin's process table says of a process what its own entry does" {
     try std.testing.expectEqual(sys.call(c.getppid, .{}), entry.parent);
     // A number past any the system gives.
     try std.testing.expectEqual(@as(?DarwinEntry, null), try DarwinEntry.inTable(sys, std.math.maxInt(posix.pid_t)));
+
+    // So does the copy of all of it, in which the system's first process is too.
+    const gpa = std.testing.allocator;
+    var table: std.ArrayList(TableRecord) = .empty;
+    defer table.deinit(gpa);
+    try DarwinEntry.copyTable(sys, gpa, &table);
+    var found: usize = 0;
+    for (table.items) |record| {
+        if (record.pid != own and record.pid != 1) continue;
+        found += 1;
+        if (record.pid == own) try std.testing.expectEqualDeep(TableRecord{ .pid = own, .ppid = entry.parent, .pgrp = entry.group }, record);
+    }
+    try std.testing.expectEqual(2, found);
 }
 
 fn captureChildren(
@@ -1501,11 +1765,19 @@ fn captureChildren(
     }
 }
 
-/// Holds the process at `pid` for a walk: null where there is none, and
-/// `error.OutOfMemory` where the system has nothing left to hold it by. A walk
-/// that took the second for the first would leave a running process out.
-pub fn holdProcess(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?Process {
+/// Holds the process at `pid` for a walk: null where there is none,
+/// `error.OutOfMemory` where the system has nothing left to hold it by, and
+/// `error.Unexpected` where it refuses. A walk that took one of them for none
+/// would leave a running process out.
+pub fn holdProcess(sys: door.System, pid: posix.pid_t) TreeError!?Process {
     if (comptime builtin.target.os.tag == .linux) return LinuxProcess.open(sys, pid);
+    return Process.capture(sys, pid);
+}
+
+/// `holdProcess` for a signal, which reaches whom it can: null for one that
+/// the system refuses to hold, too.
+fn holdReachable(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?Process {
+    if (comptime builtin.target.os.tag == .linux) return LinuxProcess.openReachable(sys, pid);
     return Process.capture(sys, pid);
 }
 
@@ -1538,13 +1810,35 @@ const LinuxProcess = struct {
         return open(sys, pid) catch null;
     }
 
-    /// The process at `pid`; null where there is none, and
-    /// `error.OutOfMemory` where there was no descriptor to hold it by.
-    fn open(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?LinuxProcess {
-        const rc = sys.call(std.os.linux.pidfd_open, .{ pid, 0 });
+    /// The process at `pid`; null where there is none, `error.OutOfMemory`
+    /// where there was no descriptor to hold it by, and `error.Unexpected`
+    /// where the system refuses, as one without `pidfd_open` or a sandbox does.
+    fn open(sys: door.System, pid: posix.pid_t) TreeError!?LinuxProcess {
+        return openWith(PidfdOpen, sys, pid);
+    }
+
+    /// `open`, and null too where the system refuses.
+    fn openReachable(sys: door.System, pid: posix.pid_t) std.mem.Allocator.Error!?LinuxProcess {
+        return open(sys, pid) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Unexpected => null,
+        };
+    }
+
+    const PidfdOpen = struct {
+        fn open(sys: door.System, pid: posix.pid_t) usize {
+            return sys.call(std.os.linux.pidfd_open, .{ pid, 0 });
+        }
+    };
+
+    fn openWith(comptime System: type, sys: door.System, pid: posix.pid_t) TreeError!?LinuxProcess {
+        const rc = System.open(sys, pid);
         return switch (door.linuxErrno(rc)) {
             .SUCCESS => .{ .pid = pid, .sys = sys, .pidfd = @intCast(rc) },
-            else => |err| if (door.isShortage(err)) error.OutOfMemory else null,
+            // `INVAL` and `NOENT`: the number is still held, and no process has
+            // it, or a thread does.
+            .SRCH, .INVAL, .NOENT => null,
+            else => |err| if (door.isShortage(err)) error.OutOfMemory else error.Unexpected,
         };
     }
 
@@ -1608,16 +1902,29 @@ const LinuxProcess = struct {
 
 const AuditToken = extern struct { val: [8]c_uint };
 
-/// Whether the process at `pid` is stopped; null where none runs there, and
-/// where this one may not ask.
-fn stoppedNow(sys: door.System, pid: posix.pid_t) ?bool {
+/// How a process stands to a signal that stops it.
+pub const Standing = enum {
+    /// It runs, and nothing but its own doing holds it.
+    running,
+    /// It runs, and a debugger traces it.
+    traced,
+    /// It is stopped, or runs no more.
+    halted,
+};
+
+/// How the process at `pid` stands; null where none runs there, and where this
+/// one may not ask.
+fn standingNow(sys: door.System, pid: posix.pid_t) ?Standing {
     var info: ProcBsdInfo = undefined;
     if (sys.call(libc.proc_pidinfo, .{ pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo) }) != @sizeOf(ProcBsdInfo)) return null;
-    return info.status == proc_status_stopped;
+    if (info.status == proc_status_stopped) return .halted;
+    return if (info.flags & proc_flag_traced != 0) .traced else .running;
 }
 
 /// `SSTOP` from `<sys/proc.h>`.
 const proc_status_stopped = 4;
+/// `PROC_FLAG_TRACED` from `<sys/proc_info.h>`.
+const proc_flag_traced = 2;
 
 pub const DarwinProcess = struct {
     pid: posix.pid_t,
@@ -1671,7 +1978,8 @@ pub const DarwinProcess = struct {
         /// A lineage edge proved by kernel unique ids: the kernel keeps the
         /// parent's as it was at the fork, or at the last exec since, for an
         /// exec writes it down anew. Whoever the parent is now, that one did
-        /// start it, or is launchd.
+        /// start it, or is launchd, or a debugger that had attached to it by
+        /// that exec.
         pub fn of(birth: *const Birth, parent: *const DarwinProcess) bool {
             return birth.parent_unique_id == parent.unique_id;
         }
@@ -1805,13 +2113,13 @@ pub const DarwinProcess = struct {
         return process.ids(.running) != null;
     }
 
-    /// Whether it starts nothing for now: it is stopped, or runs no more. A
-    /// signal to stop is taken by the process itself, a moment after it was
-    /// sent.
-    pub fn halted(process: *const DarwinProcess) bool {
-        const stopped = stoppedNow(process.sys, process.pid) orelse return !process.runs();
+    /// How it stands now. The kernel marks a process as stopped when the signal
+    /// is sent. Amid an exec that says nothing of what comes after: the answer
+    /// is of the program that is being replaced, and the new one runs.
+    pub fn standing(process: *const DarwinProcess) Standing {
         // Read by number: of this process only if it still has it.
-        return stopped or !process.runs();
+        const now = standingNow(process.sys, process.pid) orelse .running;
+        return if (process.runs()) now else .halted;
     }
 
     /// Whether the system still has it under its number: a zombie too, until
@@ -2283,9 +2591,13 @@ pub const DarwinForks = struct {
 /// Test builds only: what a test needs to show the watch has no window.
 pub const testing_hook = struct {
     pub var group_forces: aegis.Atomic(aegis.units.Count(Forks, usize)) = .init(.fromRaw(0));
-    /// `.full` makes every descendant walk fail as one too large to hold would.
+    /// `.full` makes every descendant walk fail as one too large to hold would,
+    /// `.unfinished` makes that of a signal find no end of the tree.
     pub var walk: aegis.Atomic(Walk) = .init(.normal);
-    pub const Walk = enum(u8) { normal, full };
+    pub const Walk = enum(u8) { normal, full, unfinished };
+    /// How often the whole process table was copied out.
+    pub var copies: aegis.Atomic(Copies) = .init(.fromRaw(0));
+    pub const Copies = aegis.units.Count(CopiedTable, usize);
     /// Called once `holdDescendants` has found a tree and proved none of it.
     pub var found: aegis.Atomic(?*const fn () void) = .init(null);
     /// How many of the next proofs of a descent find a parent ending.
@@ -2327,7 +2639,7 @@ pub const testing_hook = struct {
     /// A child held by `posix_spawn` is stopped (`SSTOP`), and one held by
     /// the fork path has not executed yet, so it is still this program.
     fn ranProgram(sys: door.System, pid: posix.pid_t) bool {
-        if (stoppedNow(sys, pid) orelse return true) return false;
+        if ((standingNow(sys, pid) orelse return true) == .halted) return false;
         var own: [4096]u8 = undefined;
         var its: [4096]u8 = undefined;
         const own_len = sys.call(libc.proc_pidpath, .{ sys.call(c.getpid, .{}), &own, own.len });
@@ -2585,6 +2897,7 @@ pub const test_access = if (builtin.is_test) struct {
     pub const parseLinuxStat = fixtureParseLinuxStat;
     pub const ended = fixtureEnded;
     pub const aliveWith = fixtureAliveWith;
+    pub const openWith = fixtureOpenWith;
     pub const captureStartedProcess = fixtureCaptureStartedProcess;
     pub const killHeld = fixtureKillHeld;
     pub const ProcBsdInfo = FixtureProcBsdInfo;
@@ -2625,6 +2938,7 @@ const fixtureProcessRelationLinux = processRelationLinux;
 const fixtureParseLinuxStat = parseLinuxStat;
 const fixtureEnded = LinuxRelation.ended;
 const fixtureAliveWith = LinuxProcess.aliveWith;
+const fixtureOpenWith = LinuxProcess.openWith;
 const fixtureCaptureStartedProcess = captureStartedProcess;
 const fixtureKillHeld = killHeld;
 const FixtureProcBsdInfo = ProcBsdInfo;
