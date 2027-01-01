@@ -1,12 +1,15 @@
 //! A cancel put at each cancelation point of a task in turn.
 //!
 //! The cancels are `std.Io.Threaded`'s own, a `Future.cancel` of the task, so
-//! what std does with one that lands in an await is part of what is tested. An
-//! `Io` made here is the test's own but for the calls a cancel can land in,
-//! which are counted on the task's thread.
+//! what std does with one that lands in an await is part of what is tested.
+//! The round's `Io` is a shakedown `FaultIo` that runs a hook at each call a
+//! cancel can land in, and then makes the call.
 
 const std = @import("std");
+const shakedown = @import("shakedown");
 const Io = std.Io;
+const IoCall = shakedown.IoCall;
+const IoPlan = shakedown.IoPlan;
 const testing = std.testing;
 const base = testing.io;
 
@@ -52,10 +55,18 @@ pub fn everyPoint(round: Round, others: Others) !void {
     }
 }
 
-/// The calls that are counted.
-const Call = enum { check, await, futex, sleep, operate, file_read, file_stat, dir_stat, dir_access };
+/// The calls a cancel can land in: those that return `error.Canceled`, and
+/// `await`, which hands the cancel on to the task it waits for.
+const points = blk: {
+    @setEvalBranchQuota(20_000);
+    var calls: []const IoCall = &.{.await};
+    for (std.enums.values(IoCall)) |call| if (shakedown.IoFault.fits(.cancel, call)) {
+        calls = calls ++ .{call};
+    };
+    break :blk calls;
+};
 
-const Outcome = union(enum) { not_reached, kept, lost: Call };
+const Outcome = union(enum) { not_reached, kept, lost: IoCall };
 
 const Plan = struct { target: usize, moment: Moment, others: Others };
 
@@ -64,34 +75,62 @@ fn cancelAt(round: Round, plan: Plan) !Outcome {
     // on Darwin std's unwinder waits for its lock at a cancelation point whose
     // cancel it drops: a loss of std's, which would be counted here.
     var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
-    run = .{ .plan = plan };
-    var task = try base.concurrent(whole, .{ round, safe.allocator() });
-    run.?.reached.waitUncancelable(base);
-    const outcome = task.cancel(base);
-    run = null;
+    const outcome = outcome: {
+        var run: Run = .{ .plan = plan };
+        var hooks: [points.len]Point = undefined;
+        var entries: [points.len]IoPlan.Entry = undefined;
+        for (points, &hooks, &entries) |call, *point, *entry| {
+            point.* = .{ .run = &run, .call = call };
+            entry.* = .{ .at = .{ .nth = .{ .call = call, .n = 1 } }, .fault = .{ .call = .{ .hook = &point.hook } }, .times = 0 };
+        }
+        const hooked = try shakedown.FaultIo.init(safe.allocator(), base, .{ .plan = &entries });
+        defer hooked.deinit();
+        var task = try base.concurrent(whole, .{ &run, round, hooked.io(), safe.allocator() });
+        run.reached.waitUncancelable(base);
+        break :outcome task.cancel(base);
+    };
     try testing.expectEqual(@as(usize, 0), safe.deinit());
     return outcome;
 }
 
-/// The round that runs: one at a time.
-var run: ?Run = null;
-
+/// One run of a round.
 const Run = struct {
     plan: Plan,
     /// Set by the round's thread before any other can read it.
     thread: std.Thread.Id = undefined,
     /// The round's thread's alone.
     seen: usize = 0,
-    met: ?Call = null,
+    met: ?IoCall = null,
     reached: Io.Event = .unset,
 };
 
-fn whole(round: Round, gpa: std.mem.Allocator) Outcome {
-    const now = &run.?;
-    now.thread = std.Thread.getCurrentId();
-    const result = round(io(), gpa);
-    const met = now.met orelse {
-        now.reached.set(base);
+/// A call's hook, which knows the call it is at.
+const Point = struct {
+    run: *Run,
+    call: IoCall,
+    hook: shakedown.Hook = .{ .run = at },
+
+    fn at(hook: *shakedown.Hook, _: Io) void {
+        const point: *Point = @fieldParentPtr("hook", hook);
+        const run = point.run;
+        if (std.Thread.getCurrentId() != run.thread) {
+            // Long enough for a spawn to fail meanwhile.
+            if (run.plan.others == .wait) _ = comes(.fromMilliseconds(300));
+            return;
+        }
+        defer run.seen += 1;
+        if (run.seen != run.plan.target) return;
+        run.met = point.call;
+        run.reached.set(base);
+        if (run.plan.moment == .before) std.debug.assert(comes(.fromSeconds(10)));
+    }
+};
+
+fn whole(run: *Run, round: Round, io: Io, gpa: std.mem.Allocator) Outcome {
+    run.thread = std.Thread.getCurrentId();
+    const result = round(io, gpa);
+    const met = run.met orelse {
+        run.reached.set(base);
         return .not_reached;
     };
     if (result) |_| {} else |err| if (err == error.Canceled) return .kept;
@@ -111,84 +150,4 @@ fn comes(patience: Io.Duration) bool {
         };
     }
     return false;
-}
-
-fn at(call: Call) void {
-    const now = &run.?;
-    if (std.Thread.getCurrentId() != now.thread) {
-        // Long enough for a spawn to fail meanwhile.
-        if (now.plan.others == .wait) _ = comes(.fromMilliseconds(300));
-        return;
-    }
-    defer now.seen += 1;
-    if (now.seen != now.plan.target) return;
-    now.met = call;
-    now.reached.set(base);
-    if (now.plan.moment == .before) std.debug.assert(comes(.fromSeconds(10)));
-}
-
-fn io() Io {
-    return .{ .userdata = base.userdata, .vtable = &counted };
-}
-
-const counted: Io.VTable = vtable: {
-    var table = Io.Threaded.global_single_threaded.io().vtable.*;
-    table.checkCancel = checkCancel;
-    table.await = await;
-    table.futexWait = futexWait;
-    table.sleep = sleep;
-    table.operate = operate;
-    table.fileReadPositional = fileReadPositional;
-    table.fileStat = fileStat;
-    table.dirStatFile = dirStatFile;
-    table.dirAccess = dirAccess;
-    // reactor knows `Threaded` by its `batchAwaitConcurrent`, and waits
-    // another way on an `Io` with another: that one stays. Each of its waits
-    // begins with a `checkCancel`.
-    break :vtable table;
-};
-
-fn checkCancel(userdata: ?*anyopaque) Io.Cancelable!void {
-    at(.check);
-    return base.vtable.checkCancel(userdata);
-}
-
-fn await(userdata: ?*anyopaque, future: *Io.AnyFuture, result: []u8, alignment: std.mem.Alignment) void {
-    at(.await);
-    return base.vtable.await(userdata, future, result, alignment);
-}
-
-fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
-    at(.futex);
-    return base.vtable.futexWait(userdata, ptr, expected, timeout);
-}
-
-fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
-    at(.sleep);
-    return base.vtable.sleep(userdata, timeout);
-}
-
-fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
-    at(.operate);
-    return base.vtable.operate(userdata, operation);
-}
-
-fn fileReadPositional(userdata: ?*anyopaque, file: Io.File, data: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
-    at(.file_read);
-    return base.vtable.fileReadPositional(userdata, file, data, offset);
-}
-
-fn fileStat(userdata: ?*anyopaque, file: Io.File) Io.File.StatError!Io.File.Stat {
-    at(.file_stat);
-    return base.vtable.fileStat(userdata, file);
-}
-
-fn dirStatFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
-    at(.dir_stat);
-    return base.vtable.dirStatFile(userdata, dir, path, options);
-}
-
-fn dirAccess(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.AccessOptions) Io.Dir.AccessError!void {
-    at(.dir_access);
-    return base.vtable.dirAccess(userdata, dir, path, options);
 }
