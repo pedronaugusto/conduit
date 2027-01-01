@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS, a cancel that arrives while a contained spawn fails is kept: the spawn returns its own error, and the task's next call that can be canceled returns `error.Canceled`. It was lost, and the task ran on.
+
 ## [0.16.0] - 2027-01-01
 
 ### Breaking

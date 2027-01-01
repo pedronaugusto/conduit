@@ -74,6 +74,7 @@ test {
     _ = @import("lineage_test.zig");
     _ = @import("record_test.zig");
     _ = @import("run_test.zig");
+    _ = @import("cancel_test.zig");
     _ = @import("orphans_test.zig");
     _ = @import("expect_test.zig");
     _ = @import("simulated_test.zig");

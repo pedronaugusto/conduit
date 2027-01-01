@@ -616,7 +616,7 @@ const Darwin = struct {
             const members = [_]reactor.Waitable{ .{ .readable = tracker.queue }, .{ .wake = &tracker.end } };
             const timeout: std.Io.Timeout = if (limit) |span| Deadline.within(span.toIoDuration()) else .none;
             _ = reactor.waitAny(io, members[0 .. @as(usize, 1) + @intFromBool(!ending)], timeout) catch |err| switch (err) {
-                // Nobody cancels the task but its own end: taken as one.
+                // Nobody cancels the task, as `destroy` keeps its caller's cancel: taken as its end.
                 error.Canceled => tracker.ending.store(.ending, .release),
                 error.Timeout => {},
                 error.Unsupported, error.Unexpected => tracker.lost(),
@@ -648,7 +648,14 @@ const Darwin = struct {
     /// gone when this returns.
     pub fn destroy(tracker: *Darwin, io: std.Io) void {
         _ = tracker.finish();
-        tracker.task.await(io);
+        {
+            // A cancel of the caller's that came while it waited here would be handed on to the
+            // task, which takes it for its end, and the caller would never hear of it. The wait
+            // is short: the task is told to end.
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            tracker.task.await(io);
+        }
         tracker.finished.deinit(io);
         tracker.end.deinit(io);
         _ = tracker.sys.call(c.close, .{tracker.queue});
