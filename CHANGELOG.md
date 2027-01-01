@@ -9,10 +9,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking
 
 - conduit is on reactor 0.14: a program that uses reactor beside it moves to it.
+- `Pty.master`, `Pty.readFile`, `Pty.writeFile`, `Pty.slaveFile`, `Pty.readHandle`, `Pty.writeHandle`, `Pty.slaveHandle`, `Pty.consoleOptions` and `Pty.simulatedSlave` take `*const Pty` and no longer `Pty`. Migration: `pty.master()` stays as it is; a call written `Pty.master(pty)` gives `&pty`.
 
 ### Added
 
 - `lint_rules`: in a program that imports conduit, glint's rule CD001 names each use of `std.process.spawn`, `std.process.run` and `std.process.Child`, and conduit's answer to it: `Child.spawn`, `run` and `Child`.
+
+### Fixed
+
+- The master of a `Pty` can be borrowed (`master`, `readFile`, `writeFile`, `readHandle`, `writeHandle`) while another task is in `closeSlave` or `releaseSlave`: none of these calls reads what those two write.
 
 ## [0.14.1] - 2026-12-31
 

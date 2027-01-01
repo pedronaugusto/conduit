@@ -79,21 +79,21 @@ pub const Pty = struct {
     sys: ?door.System = null,
 
     /// Borrows the reading handle, or null after the master closes.
-    pub fn readHandle(pty: Pty) ?Handle {
+    pub fn readHandle(pty: *const Pty) ?Handle {
         return pty.read;
     }
     /// Borrows the writing handle, or null after the master closes.
-    pub fn writeHandle(pty: Pty) ?Handle {
+    pub fn writeHandle(pty: *const Pty) ?Handle {
         return pty.write;
     }
     /// Borrows the terminal end, or null once it takes no further child: after
     /// it closes, and on Windows after `releaseSlave` too.
-    pub fn slaveHandle(pty: Pty) ?Slave {
+    pub fn slaveHandle(pty: *const Pty) ?Slave {
         if (is_windows) if (pty.geometryState()) |geometry| if (geometry.released) return null;
         return pty.slave;
     }
     /// The console options granted on Windows; empty on POSIX.
-    pub fn consoleOptions(pty: Pty) ConsoleOptions {
+    pub fn consoleOptions(pty: *const Pty) ConsoleOptions {
         return if (is_windows) pty.console else .{};
     }
 
@@ -234,7 +234,7 @@ pub const Pty = struct {
     }
 
     /// The terminal end a child spawned on a simulated pair is given.
-    pub fn simulatedSlave(pty: Pty) ?std.Io.File {
+    pub fn simulatedSlave(pty: *const Pty) ?std.Io.File {
         return if (pty.simulated_slave) |h| held.lend(h) else null;
     }
 
@@ -320,23 +320,25 @@ pub const Pty = struct {
     ///
     /// The files share the handles rather than duplicating them.
     ///
-    /// Asserts the master is still open.
-    pub fn master(pty: Pty) Master {
+    /// Asserts the master is still open. Safe to call while another task is in
+    /// `closeSlave` or `releaseSlave`, as `readFile`, `writeFile`, `readHandle`
+    /// and `writeHandle` are: none of them reads what those two write.
+    pub fn master(pty: *const Pty) Master {
         return .{ .read = .of(pty.readFile()), .write = .of(pty.writeFile()) };
     }
 
     /// The end to read, lent. Asserts it is still open. On Windows a pseudo
     /// console's is for overlapped reads, which the file says.
-    pub fn readFile(pty: Pty) std.Io.File {
+    pub fn readFile(pty: *const Pty) std.Io.File {
         return pty.readEnd(pty.read.?);
     }
 
-    fn readEnd(pty: Pty, handle: Handle) std.Io.File {
+    fn readEnd(pty: *const Pty, handle: Handle) std.Io.File {
         return .{ .handle = handle, .flags = .{ .nonblocking = is_windows and !pty.simulated } };
     }
 
     /// The end to write, lent. Asserts it is still open.
-    pub fn writeFile(pty: Pty) std.Io.File {
+    pub fn writeFile(pty: *const Pty) std.Io.File {
         return held.lend(pty.write.?);
     }
 
@@ -350,7 +352,7 @@ pub const Pty = struct {
     /// reads or writes.
     pub const slaveFile = if (!is_windows) slaveFileImpl else @compileError("Pty.slaveFile is POSIX-only: a pseudoconsole is not a stream");
 
-    fn slaveFileImpl(pty: Pty) std.Io.File {
+    fn slaveFileImpl(pty: *const Pty) std.Io.File {
         return held.lend(if (pty.simulated) pty.simulated_slave.? else pty.slave.?);
     }
 
@@ -1133,6 +1135,40 @@ pub const Pty = struct {
         }
         try resizing.await(io);
         try testing.expectEqual(a, try pty.size(std.testing.io));
+    }
+
+    test "the master is borrowed while another task closes the terminal end" {
+        // ThreadSanitizer says what is read here of what the close writes.
+        const io = testing.io;
+        var pty = try Pty.open(testing.allocator, io, .{});
+        defer pty.close(io);
+        var drain: Drain = .{};
+        defer drain.deinit(io);
+        try drain.start(io, pty.readFile());
+        const read = pty.readHandle();
+        const write = pty.writeHandle();
+        var closing = try io.concurrent(Pty.closeSlave, .{ &pty, io });
+        defer closing.await(io);
+        for (0..64) |_| {
+            const borrowed = pty.master();
+            try testing.expectEqual(read, borrowed.read.get().handle);
+            try testing.expectEqual(write, borrowed.write.get().handle);
+            try testing.expectEqual(read, pty.readFile().handle);
+            try testing.expectEqual(write, pty.writeFile().handle);
+            try testing.expectEqual(read, pty.readHandle());
+            try testing.expectEqual(write, pty.writeHandle());
+        }
+    }
+
+    test "no call takes a pair by value, which would read every field of it" {
+        inline for (comptime std.meta.declarations(Pty)) |name| {
+            // Not POSIX's alone, which are compile errors on Windows.
+            if (comptime is_windows and (std.mem.eql(u8, name, "slaveFile") or std.mem.eql(u8, name, "handOver"))) continue;
+            switch (@typeInfo(@TypeOf(@field(Pty, name)))) {
+                .@"fn" => |function| inline for (function.param_types) |param| try testing.expect(param != Pty),
+                else => {},
+            }
+        }
     }
 
     test "open uses the caller allocator until every end closes" {
