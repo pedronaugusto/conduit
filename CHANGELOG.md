@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- conduit is on reactor 0.14: a program that uses reactor beside it moves to it.
+
 ### Added
 
 - `lint_rules`: in a program that imports conduit, glint's rule CD001 names each use of `std.process.spawn`, `std.process.run` and `std.process.Child`, and conduit's answer to it: `Child.spawn`, `run` and `Child`.

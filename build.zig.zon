@@ -18,8 +18,8 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.13.2#25c61748ee1eebd0e077c09432c441a7ef044492",
-            .hash = "reactor-0.13.2-MjQ-WLCoIwA9MVmo-zlwmbltjeDQDRG8ycGDzXhv2D34",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.14.0#e4ca380c95ab2fac5ed0f88f65cf1a6b543f82ab",
+            .hash = "reactor-0.14.0-MjQ-WJf4JABnMpYxRzcRzkmFR8OEN2qfjZ-prSU6eh_x",
         },
     },
     .dev_dependencies = .{
