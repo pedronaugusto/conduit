@@ -627,13 +627,13 @@ test "Darwin lineage proves the captured birth parent rather than its pid" {
     });
     defer child.deinit(std.testing.io);
     defer reap(&child, std.testing.io);
-    const held = DarwinProcess.capture(leave(), child.state.spawned.pid()).?;
+    const held = DarwinProcess.born(leave(), child.state.spawned.pid()).?;
     var parent = DarwinProcess.capture(leave(), c.getpid()).?;
-    try std.testing.expect(held.childOf(&parent));
+    try std.testing.expect(held.of(&parent));
     parent.unique_id +%= 1;
-    try std.testing.expect(!held.childOf(&parent));
-    parent = held;
-    try std.testing.expect(!held.childOf(&parent));
+    try std.testing.expect(!held.of(&parent));
+    parent = held.process;
+    try std.testing.expect(!held.of(&parent));
 }
 
 //======================================================================

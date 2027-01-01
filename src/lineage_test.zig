@@ -5,9 +5,14 @@ const c = std.c;
 const testing = std.testing;
 const testing_hook = @import("lineage.zig").testing_hook;
 const supported = @import("lineage.zig").supported;
+const daemon = @import("testing/daemon.zig");
+const door = @import("door");
+const tree = @import("tree.zig");
+const child_exit = @import("exit.zig");
 const shakedown = @import("shakedown");
 const Child = @import("child.zig").Child;
-const Watchdog = @import("testing/support.zig").Watchdog;
+const support = @import("testing/support.zig");
+const Watchdog = support.Watchdog;
 test "a contained wait reports lost observation after reaping its held root" {
     if (!supported) return error.SkipZigTest;
     testing_hook.enumeration.store(.fail, .release);
@@ -65,4 +70,177 @@ test "a contained child's allocator is used by the spawn and the deinit alone" {
     }
     _ = try child.killWait(io, .zero);
     try probe.expectNone();
+}
+
+/// A shell script run as a child, which speaks a line at a time.
+const Script = struct {
+    child: Child,
+    buffer: [256]u8 = undefined,
+    stdout: std.Io.File.Reader = undefined,
+
+    fn start(script: *Script, descendants: Child.Descendants, text: []const u8) !void {
+        script.* = .{ .child = try Child.spawn(testing.allocator, testing.io, .{
+            .argv = &.{ "/bin/sh", "-c", text },
+            .descendants = descendants,
+            .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
+        }) };
+        script.stdout = script.child.stdoutReader(testing.io, &script.buffer).?;
+    }
+
+    fn deinit(script: *Script) void {
+        testing_hook.notes.store(.read, .release);
+        support.reap(&script.child, testing.io);
+        script.child.deinit(testing.io);
+        script.* = undefined;
+    }
+
+    fn line(script: *Script) ![]const u8 {
+        return (try script.stdout.interface.takeDelimiter('\n')) orelse error.EndOfStream;
+    }
+
+    fn say(script: *Script, text: []const u8) !void {
+        try script.child.stdinFile().?.writeStreamingAll(testing.io, text);
+    }
+
+    /// The process whose id the script says next.
+    fn process(script: *Script) !daemon.Process {
+        return daemon.Process.capture(try std.fmt.parseInt(Child.Id, try script.line(), 10));
+    }
+
+    /// Waits until the tracker watches `count` processes, the child one of
+    /// them, and has listed the children of each.
+    fn watched(script: *const Script, count: usize) !void {
+        const tracker = script.child.state.lineage.?;
+        const deadline: Deadline = .in(testing.io, .fromSeconds(10));
+        while (tracker.observed.load(.acquire).raw() < count) {
+            if (deadline.remainingMs(testing.io) == 0) return error.TestDescendantNotObserved;
+            try testing.io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+
+    /// Waits until the tracker knows `wanted`, by its unique id.
+    fn knows(script: *const Script, wanted: *const daemon.Process) !void {
+        const deadline: Deadline = .in(testing.io, .fromSeconds(5));
+        while (true) {
+            var known: std.ArrayList(tree.Process) = .empty;
+            defer known.deinit(testing.allocator);
+            try script.child.state.lineage.?.copyKnown(testing.allocator, &known);
+            for (known.items) |held| if (held.unique_id == wanted.held.process.unique_id) return;
+            if (deadline.remainingMs(testing.io) == 0) return error.TestDescendantNotTracked;
+            try testing.io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+
+    fn finish(script: *Script) !void {
+        script.child.closeStdin(testing.io);
+        const term = (try script.child.waitTimeout(testing.io, Deadline.within(.fromSeconds(10)))) orelse return error.TestChildDidNotExit;
+        try testing.expect(Child.succeeded(term));
+    }
+};
+
+// `set -m` gives each background process a group of its own, so that what ends
+// it is the tracker and not the signal to the child's group. Each orphan tells
+// its parent when it may end: an exec after that makes the kernel forget who
+// the parent was.
+
+/// A parent that reads a line, starts a process and ends once that sends it
+/// `USR1`. The process runs what stands between the two.
+const starts = "set -m; trap 'exit 0' USR1; read go <&3; /bin/sh -c '";
+const and_ends = "' & wait";
+
+/// Says its id, lets its parent end, and stays.
+const stays = "echo $$; kill -USR1 $PPID; while :; do /bin/sleep 60; done";
+
+test "a process whose parent forked it and ended before the tracker looked is found and ended" {
+    if (!supported) return error.SkipZigTest;
+    var script: Script = undefined;
+    try script.start(.contain, "exec 3<&0; (" ++ starts ++ stays ++ and_ends ++ ") & wait; echo ended; read x; exit 0");
+    defer script.deinit();
+    try script.watched(2);
+    testing_hook.notes.store(.held, .release);
+    try script.say("\n");
+    var orphan = try script.process();
+    defer orphan.end();
+    try testing.expectEqualStrings("ended", try script.line());
+    testing_hook.notes.store(.read, .release);
+    try script.knows(&orphan);
+    try script.finish();
+    try testing.expect(!orphan.alive());
+}
+
+test "what an orphan started is found with it" {
+    if (!supported) return error.SkipZigTest;
+    var script: Script = undefined;
+    try script.start(.contain, "exec 3<&0; (" ++ starts ++ "/bin/sleep 60 & echo $$; echo $!; kill -USR1 $PPID; wait" ++ and_ends ++ ") & wait; echo ended; read x; exit 0");
+    defer script.deinit();
+    try script.watched(2);
+    testing_hook.notes.store(.held, .release);
+    try script.say("\n");
+    var said: [2]?daemon.Process = @splat(null);
+    defer for (&said) |*one| if (one.*) |*held| held.end();
+    for (&said) |*one| one.* = try script.process();
+    try testing.expectEqualStrings("ended", try script.line());
+    testing_hook.notes.store(.read, .release);
+    for (&said) |*one| try script.knows(&one.*.?);
+    try script.finish();
+    for (&said) |*one| try testing.expect(!one.*.?.alive());
+}
+
+test "an orphan of the child itself is ended before the child's wait returns" {
+    if (!supported) return error.SkipZigTest;
+    const io = testing.io;
+    var script: Script = undefined;
+    try script.start(.contain, "exec 3<&0; " ++ starts ++ stays ++ and_ends);
+    defer script.deinit();
+    try script.watched(1);
+    testing_hook.notes.store(.held, .release);
+    try script.say("\n");
+    var orphan = try script.process();
+    defer orphan.end();
+    const deadline: Deadline = .in(io, .fromSeconds(10));
+    while (child_exit.ask(door.of(io).?, script.child.state.spawned) != .ended) {
+        if (deadline.remainingMs(io) == 0) return error.TestChildDidNotExit;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    testing_hook.notes.store(.read, .release);
+    try script.finish();
+    try testing.expect(!orphan.alive());
+}
+
+test "parents that end together cost one look for what they left" {
+    if (!supported) return error.SkipZigTest;
+    const count = 20;
+    var script: Script = undefined;
+    try script.start(.contain, "exec 3<&0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do (" ++ starts ++ stays ++ and_ends ++ ") & done; wait; echo ended; read x; exit 0");
+    defer script.deinit();
+    try script.watched(1 + count);
+    testing_hook.notes.store(.held, .release);
+    const before = testing_hook.looks.load(.acquire).raw();
+    var orphans: [count]?daemon.Process = @splat(null);
+    defer for (&orphans) |*one| if (one.*) |*held| held.end();
+    try script.say(&@as([count]u8, @splat('\n')));
+    for (&orphans) |*one| one.* = try script.process();
+    try testing.expectEqualStrings("ended", try script.line());
+    testing_hook.notes.store(.read, .release);
+    for (&orphans) |*one| try script.knows(&one.*.?);
+    try testing.expectEqual(before + 1, testing_hook.looks.load(.acquire).raw());
+    try script.finish();
+    for (&orphans) |*one| try testing.expect(!one.*.?.alive());
+}
+
+test "a child whose processes left nothing unlisted costs no look, nor does one that is not contained" {
+    if (!supported) return error.SkipZigTest;
+    const count = 20;
+    const text = "exec 3<&0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do (read go <&3) & done; wait; echo ended; read x; exit 0";
+    const before = testing_hook.looks.load(.acquire).raw();
+    for ([_]Child.Descendants{ .contain, .survive }) |descendants| {
+        var script: Script = undefined;
+        try script.start(descendants, text);
+        defer script.deinit();
+        if (descendants == .contain) try script.watched(1 + count);
+        try script.say(&@as([count]u8, @splat('\n')));
+        try testing.expectEqualStrings("ended", try script.line());
+        try script.finish();
+    }
+    try testing.expectEqual(before, testing_hook.looks.load(.acquire).raw());
 }

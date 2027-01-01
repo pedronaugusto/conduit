@@ -10,6 +10,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `Child.treeMemory`, with `Child.TreeMemory` and `Child.TreeMemoryError`: the memory of a child and every process below it, now and at its peak. It is the cgroup's own count on Linux where the memory controller is there and the sum of the resident sets where it is not, the sum of the footprints on macOS, the commit charge of the job on Windows and the sum of the resident sets on FreeBSD; `current_by` and `peak_by` say whether the system counted or conduit did, and a peak that the system does not keep is the highest figure any call has seen.
 
+### Fixed
+
+- On macOS, `.descendants = .contain` also ends a descendant whose parent ended before conduit had registered the child, with everything below it: it is found by its parent's unique id, which the kernel keeps. Two kinds can still escape, and the README names them: a process whose parent was never seen either, and an orphan that replaced its program after its parent had ended and before it was looked for.
+
 ## [0.15.0] - 2027-01-01
 
 ### Breaking

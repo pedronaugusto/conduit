@@ -195,9 +195,14 @@ unique id, a start time) or, in a cgroup, has to be listed again after the
 reading, and a figure read from a stranger that was given the number is
 dropped. A process that may not be asked about fails the whole answer, but for
 one of another user's under a `/proc` mounted with `hidepid`: it cannot be told
-from one that has ended, and the sum is without it. Nor can macOS name a
-descendant whose parent forked and ended before the tracker looked: it is in no
-list conduit keeps, so containment does not end it and the sum is without it.
+from one that has ended, and the sum is without it. A contained
+child on macOS has one list, which ending it and this sum both read: the
+descendants its tracker has seen, with those whose parent ended before they
+were listed, found by the parent's unique id that the kernel keeps with each
+process. Not in it, so neither ended nor counted, are a process whose parent
+the tracker never saw, and an orphan that replaced its program after its parent
+had ended and before the tracker looked, for the kernel then names launchd as
+its parent.
 
 **On Linux, orphans can be made this process's own, beneath the cgroup and
 the walk.** A process whose parent ends goes to `init`, or to the nearest

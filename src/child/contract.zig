@@ -433,10 +433,14 @@ pub const Descendants = enum {
     /// root's status; POSIX ends the cgroup or private process
     /// group before the final reap releases its identity. Darwin also ends
     /// descendants whose lineage was observed from before exec. This is
-    /// observation, without kernel enforcement: a fork followed by parent
-    /// exit before enumeration or registration can escape. The measured
-    /// window yielded 0/100 escapes with no added delay and 100/100 with
-    /// a 20 ms observer delay in one run; counts depend on scheduling.
+    /// observation, without kernel enforcement. One whose parent ended
+    /// before its registration is found by the parent's unique id, which the
+    /// kernel keeps with it. Two kinds can still escape: a process whose
+    /// parent was never seen either, and an orphan that replaced its
+    /// program (`exec`) after its parent had ended and before the look.
+    /// The first was measured with a parent that forks, ends and is reaped
+    /// at once: 0/100 escapes with no added delay and 99/100 with the
+    /// observer held back 20 ms, in one run; counts depend on scheduling.
     /// Linux uses a private subreaper supervisor per contained child,
     /// with or without a writable cgroup. It reaps the root and every
     /// adoptee before completion, preserving the root's exact status.

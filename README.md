@@ -222,7 +222,7 @@ including `output` and `Reaper`, follows the same policy.
 | --- | --- |
 | Linux with a writable cgroup | A private supervisor ends the cgroup and reaps its root and adoptees before completion. It also contains descendants that leave the cgroup. |
 | Linux without a writable cgroup | A private supervisor is the subreaper of this child alone. Normal exit, force and loss of the caller end and reap its tree, including detached orphans. |
-| macOS | Observation of lineage, without kernel enforcement. Ends the private group and observed descendants before reaping. The measured fork/registration window can let a fork followed by parent exit escape: 0/100 escapes with no added delay and 100/100 with a 20 ms observer delay in one run; counts depend on scheduling. A descendant that runs as another user, such as a `sudo`, cannot be ended and is waited for. |
+| macOS | Observation of lineage, without kernel enforcement. Ends the private group and observed descendants before reaping. A descendant whose parent ended before its registration is found by the parent's unique id, which the kernel keeps with it. Two kinds can still escape: one whose parent was never seen either, and an orphan that replaced its program (`exec`) before it was looked for. The first was measured with a parent that forks, ends and is reaped at once: 0/100 escapes with no added delay and 99/100 with the observer held back 20 ms, in one run; counts depend on scheduling. A descendant that runs as another user, such as a `sudo`, cannot be ended and is waited for. |
 | Windows | The Job Object retains descendants across separate consoles and intermediate exits; every contained wait ends its members and returns the root status once the Job counts no active process and each member's own handle says that it has ended. |
 | FreeBSD (64-bit) | A private supervisor is the reaper of this child's tree (`procctl(PROC_REAP_ACQUIRE)`): every descendant stays in that tree however it is reparented, and the kernel ends the whole of it at once (`PROC_REAP_KILL`) before the root's status is returned. |
 | Other POSIX systems | Ends the private group before reaping; descendants that leave it can escape. |
@@ -289,10 +289,22 @@ from its own page allocator; it does not use the caller's allocator from
 another thread. Startup failure refuses the spawn; an observation failure
 ends the held root and makes the wait fail with `Unexpected`.
 
-This is observed lineage, not a kernel container. A parent can fork and
-exit before the observer discovers or registers its child, including while
-cleanup runs. That child and an unobserved branch below it may escape.
-No names or scans of init's children are used to guess the lost edge.
+A parent can fork and exit before the observer has registered its child.
+The kernel keeps the unique id of the parent that started a process, whoever
+its parent is now, so when a known process has ended and may have had a child
+that no enumeration showed, the observer looks through the running processes
+for those that name it, and for theirs, until a look finds nothing new. One
+look answers for all that ended together; a process whose children were all
+listed while it ran costs none, and neither does a child that is not
+contained. What is found is in the one list that cleanup and `treeMemory` read.
+
+This is observed lineage, not a kernel container, and two kinds of process
+can still escape it, with whatever they start. One is a process whose parent
+the observer never saw, because that parent too had been started, had ended
+and been reaped before the observer looked. The other is an orphan that
+replaced its program after its parent had ended and before the observer
+looked: at an `exec` the kernel writes down the parent of that moment, which
+is then launchd. Neither is guessed at by name, pid or time.
 The native test measures immediate double-forks and repeats them with a
 controlled observer delay; successful runs do not prove the race absent.
 

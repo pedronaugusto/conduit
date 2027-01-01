@@ -141,6 +141,8 @@ pub extern "c" fn posix_spawn(
 pub extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, size: c_int) c_int;
 /// Signals the process an audit token (`[8]c_uint`) names, if it is still it.
 pub extern "c" fn proc_signal_with_audittoken(token: *[8]c_uint, sig: c_int) c_int;
+/// Every process, zombies too: the number written, or a negative number.
+pub extern "c" fn proc_listallpids(buffer: ?*anyopaque, buffersize: c_int) c_int;
 /// The immediate children of `ppid`: the number written, or a negative number.
 pub extern "c" fn proc_listchildpids(ppid: posix.pid_t, buffer: ?*anyopaque, buffersize: c_int) c_int;
 /// The members of process group `pgrpid`: the number written, or a negative

@@ -1448,13 +1448,28 @@ pub const DarwinProcess = struct {
         return .{ .pid = pid, .sys = sys, .unique_id = info.unique.unique_id.raw() };
     }
 
-    /// A lineage edge proved by kernel unique ids, even after reparenting.
-    /// Used only for candidates enumerated below the retained parent.
-    pub fn childOf(process: *const DarwinProcess, parent: *const DarwinProcess) bool {
-        const sys = process.sys;
-        var child: ProcUniqueInfo = undefined;
-        return sys.call(libc.proc_pidinfo, .{ process.pid, proc_pid_unique_info, 0, &child, @sizeOf(ProcUniqueInfo) }) == @sizeOf(ProcUniqueInfo) and
-            child.unique_id.eql(.fromRaw(process.unique_id)) and child.parent_unique_id.eql(.fromRaw(parent.unique_id));
+    /// A process and the one that started it, as one lookup says them.
+    pub const Birth = struct {
+        process: DarwinProcess,
+        parent_unique_id: u64,
+
+        /// A lineage edge proved by kernel unique ids: the kernel keeps the
+        /// parent's as it was at the fork, whoever the parent is now.
+        pub fn of(birth: *const Birth, parent: *const DarwinProcess) bool {
+            return birth.parent_unique_id == parent.unique_id;
+        }
+    };
+
+    /// The process at `pid`, one in its exit and a zombie too, and whose
+    /// child it was born.
+    pub fn born(sys: door.System, pid: posix.pid_t) ?Birth {
+        var info: ProcUniqueInfo = undefined;
+        const written = sys.call(libc.proc_pidinfo, .{ pid, proc_pid_unique_info, @backingInt(Look.all), &info, @sizeOf(ProcUniqueInfo) });
+        if (written != @sizeOf(ProcUniqueInfo)) return null;
+        return .{
+            .process = .{ .pid = pid, .sys = sys, .unique_id = info.unique_id.raw() },
+            .parent_unique_id = info.parent_unique_id.raw(),
+        };
     }
 
     /// The kernel refuses signal 0 through a token (`EINVAL`), so `alive`
@@ -1814,6 +1829,36 @@ pub fn observedChildrenOfDarwin(
         const child_count: usize = @intCast(count);
         if (child_count < capacity) {
             into.shrinkRetainingCapacity(first + child_count);
+            return;
+        }
+        into.shrinkRetainingCapacity(first);
+        capacity = (aegis.int.Checked(usize).init(capacity).mul(2) catch return error.OutOfMemory).raw();
+    }
+}
+
+/// Every process there is, zombies too, added to `into`. Darwin only.
+pub fn everyProcessOfDarwin(
+    sys: door.System,
+    gpa: std.mem.Allocator,
+    into: *std.ArrayList(posix.pid_t),
+) error{ OutOfMemory, SystemResources }!void {
+    const estimate = sys.call(libc.proc_listallpids, .{ null, 0 });
+    if (estimate <= 0) return error.SystemResources;
+    // Room for those that start meanwhile: only a list with room left is whole.
+    var capacity = (aegis.int.Checked(usize).init(@intCast(estimate)).add(64) catch return error.OutOfMemory).raw();
+    while (true) {
+        // The call takes the buffer's size as a c_int.
+        if (capacity > @as(usize, std.math.maxInt(c_int)) / @sizeOf(posix.pid_t)) return error.SystemResources;
+        const first = into.items.len;
+        try into.resize(gpa, first + capacity);
+        const count = sys.call(libc.proc_listallpids, .{ into.items[first..].ptr, @as(c_int, @intCast(capacity * @sizeOf(posix.pid_t))) });
+        if (count <= 0) {
+            into.shrinkRetainingCapacity(first);
+            return error.SystemResources;
+        }
+        const listed: usize = @intCast(count);
+        if (listed < capacity) {
+            into.shrinkRetainingCapacity(first + listed);
             return;
         }
         into.shrinkRetainingCapacity(first);
