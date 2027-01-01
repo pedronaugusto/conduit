@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.0] - 2027-01-01
+
 ### Breaking
 
 - `conduit.CaptureError` has `Unexpected`: `conduit.captureStarted` returns it for a process that runs and that the system refuses to hold, as a Linux sandbox without `pidfd_open` does, where it returned `null`, which reads as a process that has gone. Migration: a switch on it names it, and takes the process for one that still runs.
@@ -13,6 +15,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `Child.treeMemory`, with `Child.TreeMemory` and `Child.TreeMemoryError`: the memory of a child and every process below it, now and at its peak. It is the cgroup's own count on Linux where the memory controller is there and the sum of the resident sets where it is not, the sum of the footprints on macOS, the commit charge of the job on Windows and the sum of the resident sets on FreeBSD; `current_by` and `peak_by` say whether the system counted or conduit did, and a peak that the system does not keep is the highest figure any call has seen.
+
+### Changed
+
+- Developed on preflight 0.28.1.
 
 ### Fixed
 
@@ -1437,7 +1443,8 @@ First release. Requires Zig 0.16.0. POSIX only: Linux, macOS, the BSDs.
   terminal ioctls on a descriptor, for either end of a pair or for the
   program's own standard input.
 
-[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/conduit/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/pedronaugusto/conduit/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/pedronaugusto/conduit/compare/v0.14.1...v0.15.0
 [0.14.1]: https://github.com/pedronaugusto/conduit/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/pedronaugusto/conduit/compare/v0.13.2...v0.14.0
